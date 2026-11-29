@@ -1,6 +1,6 @@
 # VULNORA Prototype — Validation & Hardening Report
 
-**Date:** 2026-11-29 · **Scope:** the 3-day prototype in `~/workspace/vulnora` only. No architecture redesign, no new major features, no cloud AI, no DAST, no multi-tenancy, no auto-remediation. This is **not** a production-security claim.
+**Date:** 2026-11-29 · **Scope:** the Vulnora codebase in `~/workspace/vulnora` only. No architecture redesign, no new major features, no cloud AI, no DAST, no multi-tenancy, no auto-remediation. This is **not** a production-security claim.
 
 **Before → after (rerun, see §8):**
 

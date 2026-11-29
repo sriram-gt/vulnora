@@ -1,4 +1,4 @@
-# VULNORA — 3-Day Prototype Plan
+# VULNORA — Plan
 
 **Scope (binding, founder-approved 2026-11-29):** Local project scanning only, for individual developers / indie SaaS builders. First framework: Next.js + Supabase. Python CLI only (Go launcher deferred). No DAST, no cloud AI, no auto-remediation, no source uploads. No fake findings — every finding comes from a real scanner run or an explicitly labelled Vulnora check.
 
