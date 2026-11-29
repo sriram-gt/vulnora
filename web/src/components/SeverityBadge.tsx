@@ -11,3 +11,4 @@ export function SeverityBadge({ severity }: { severity: string }) {
 export function ConfidenceBadge({ confidence }: { confidence: string }) {
   return <span className="inline-block rounded-full border border-slate-600 px-2 py-0.5 text-xs text-slate-300">{confidence}</span>;
 }
+

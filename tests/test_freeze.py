@@ -134,3 +134,4 @@ def test_vite_binds_loopback_only():
     src = (REPO / "web" / "vite.config.ts").read_text()
     assert 'host: "127.0.0.1"' in src
     assert "0.0.0.0" not in src
+

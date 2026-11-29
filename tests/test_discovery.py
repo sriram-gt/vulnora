@@ -18,3 +18,4 @@ def test_clean_discovery():
     d = discover(CLEAN)
     assert d.is_nextjs and d.is_supabase
     assert not d.env_files or all("example" in e for e in d.env_files)
+

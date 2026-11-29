@@ -9,3 +9,4 @@ export async function createNote(title: string) {
   await supabaseServer.from("notes").insert({ title, user_id: "anyone" });
   return { ok: true };
 }
+

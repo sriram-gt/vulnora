@@ -8,3 +8,4 @@ export async function deleteNote(id: string) {
   await supabaseServer.from("notes").delete().eq("id", id).eq("user_id", user.id);
   return { ok: true };
 }
+

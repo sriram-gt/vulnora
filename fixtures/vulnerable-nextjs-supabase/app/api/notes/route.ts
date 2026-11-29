@@ -10,3 +10,4 @@ export async function GET() {
   const { data } = await supabaseServer.from("notes").select("*");
   return NextResponse.json(data);
 }
+

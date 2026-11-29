@@ -3,3 +3,4 @@ export default function Page({ searchParams }: { searchParams: { q?: string } })
   // SEEDED FLAW: user input rendered as raw HTML.
   return <div dangerouslySetInnerHTML={{ __html: q }} />;
 }
+

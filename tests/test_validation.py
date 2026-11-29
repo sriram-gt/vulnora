@@ -151,3 +151,4 @@ def test_server_rejects_bad_assessment_id():
     import app as server_app
     assert not server_app._AID_RE.match("../etc/passwd")
     assert server_app._AID_RE.match("4247e9ecf390")
+

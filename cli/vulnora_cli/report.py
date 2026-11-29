@@ -36,3 +36,4 @@ def render_html(assessment: dict) -> str:
 <p><i>How to read severity: severity is the vulnerability&rsquo;s severity (GHSA/CVSS where available), not proof it is exploitable in this application. Dependency findings mean the installed version is in the affected range; their reachability in this application is unproven unless app code is shown calling the vulnerable function. A critical dependency finding is therefore not a confirmed exploitable vulnerability. Confidence is about the evidence for the finding, not about exploitability.</i></p>
 <table><tr><th>Severity</th><th>Title</th><th>Category</th><th>Source</th><th>CWE/CVE</th><th>Confidence · Provenance</th><th>Evidence &amp; remediation</th></tr>{rows or '<tr><td colspan=7>No findings.</td></tr>'}</table>
 </body></html>"""
+

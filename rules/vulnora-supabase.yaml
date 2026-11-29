@@ -14,3 +14,4 @@ rules:
     # (Route Handlers / Server Actions) is the correct, intended use.
     pattern-either:
       - pattern: process.env.NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY
+

@@ -22,3 +22,4 @@ class AssessmentSummary(BaseModel):
     total: int
     by_severity: dict[str, int]
     scanner_status: dict[str, str]
+

@@ -117,3 +117,4 @@ vulnora/
 
 - [PLAN.md](PLAN.md) — scope, architecture decisions, and what was deferred
 - [VALIDATION.md](VALIDATION.md) — the full validation report: clean-fixture audit table, critical-finding deep dives, redaction and subprocess hardening, and the freeze corrections
+

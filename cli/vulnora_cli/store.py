@@ -78,3 +78,4 @@ def list_assessments(project: Path) -> list[dict]:
         except Exception:
             continue
     return out
+

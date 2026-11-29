@@ -10,3 +10,4 @@ Intentionally vulnerable Next.js + Supabase sample. Seeded flaws:
 7. ~~Fake AWS access key in `.env.local` (for Gitleaks)~~ — CORRECTED 2026-11-29: `.env.local` line 4 is literally `AWS_ACCESS_KEY_ID=<redacted>`; no `AKIA…` key exists in the file, so no AWS finding is correct for the current file. The two real seeded secrets are the anon and service-role Supabase JWTs (lines 2–3), which Gitleaks and Trivy both detect.
 
 All secrets are fake/seeded. Never use this fixture as a real app.
+

@@ -98,3 +98,4 @@ def discover(root: str | Path) -> Discovery:
                 d.supabase_client_files.append(rel)
     d.routes.sort(); d.server_actions.sort(); d.middleware.sort(); d.env_files.sort()
     return d
+

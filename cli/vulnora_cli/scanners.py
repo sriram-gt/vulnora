@@ -375,3 +375,4 @@ def run_osv(root: Path) -> tuple[list[Finding], str]:
 
 
 SCANNERS = {"gitleaks": run_gitleaks, "trivy": run_trivy, "osv-scanner": run_osv}
+

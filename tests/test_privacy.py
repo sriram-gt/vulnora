@@ -18,3 +18,4 @@ def test_mask_value():
 def test_no_raw_secret_in_redacted_env_line():
     line = "NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY=eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.abc1234567890abcdef"
     assert "service_role" not in redact_text(line).lower() or "REDACTED" in redact_text(line)
+

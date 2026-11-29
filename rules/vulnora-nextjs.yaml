@@ -38,3 +38,4 @@ rules:
       - pattern-either:
           - pattern: $DB.query(`...${$X}...`)
           - pattern: $DB.query("..." + $X + "...")
+

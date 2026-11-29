@@ -20,3 +20,4 @@ def test_dedupe_corrobates_across_scanners():
 def test_finding_validates():
     f = _f("R1")
     assert f.severity == Severity.high and f.status == "open"
+

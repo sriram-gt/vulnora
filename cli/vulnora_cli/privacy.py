@@ -87,3 +87,4 @@ def redact_finding_dict(obj):
 
 def is_secret_key(name: str) -> bool:
     return bool(re.search(r"(?i)(service_role|secret|password|private[_-]?key|api[_-]?key|token)", name))
+

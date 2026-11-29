@@ -108,3 +108,4 @@ def get_finding(assessment_id: str, finding_id: str) -> dict | None:
         return json.loads(row["data_json"]) if row else None
     finally:
         conn.close()
+

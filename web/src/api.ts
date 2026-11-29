@@ -65,3 +65,4 @@ export const api = {
     return r.json() as Promise<{ id: string; summary: { total: number } }>;
   },
 };
+

@@ -191,3 +191,4 @@ def run_checks(root: Path, disc: Discovery) -> list[Finding]:
                     remediation="Add WITH CHECK (auth.uid() = user_id) to INSERT/UPDATE/ALL policies.",
                     provenance=Provenance.vulnora_check))
     return out
+

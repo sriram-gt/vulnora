@@ -20,3 +20,4 @@ def test_vulnerable_has_expected_checks():
 def test_clean_has_no_vulnora_check_findings():
     d = discover(CLEAN)
     assert run_checks(CLEAN, d) == []
+

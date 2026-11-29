@@ -158,3 +158,4 @@ def import_assessment(aid: str, req: ScanRequest):
     data = _validate_assessment(json.loads(p.read_text()))
     store.save_assessment(data)
     return {"id": data["id"], "summary": data["summary"]}
+
