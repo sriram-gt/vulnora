@@ -1,0 +1,80 @@
+"""Local structured storage: <project>/.vulnora/assessments/<id>.json
+
+No cloud, no Postgres in the prototype. The JSON shape is the contract that
+the FastAPI server reads and that maps to Postgres later.
+"""
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .discovery import Discovery
+from .normalize import Finding
+from .privacy import redact_finding_dict
+
+
+def assessment_dir(project: Path) -> Path:
+    d = project / ".vulnora" / "assessments"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def save_assessment(project: Path, discovery: Discovery, findings: list[Finding],
+                    scanner_status: dict[str, str], target: str) -> dict:
+    aid = uuid.uuid4().hex[:12]
+    now = datetime.now(timezone.utc).isoformat()
+    # Defence-in-depth: re-redact every finding before it is written,
+    # so a scanner that returns a raw secret in a field the runners did
+    # not expect cannot persist it. Idempotent.
+    data = {
+        "id": aid,
+        "project": str(project.resolve()),
+        "project_name": project.resolve().name,
+        "target": target,
+        "created_at": now,
+        "discovery": discovery.to_dict(),
+        "scanner_status": {k: redact_finding_dict(v) for k, v in scanner_status.items()},
+        "findings": [redact_finding_dict(f.model_dump(mode="json")) for f in findings],
+        "summary": {
+            "total": len(findings),
+            "by_severity": {s: sum(1 for f in findings if f.severity.value == s)
+                            for s in ("critical", "high", "medium", "low", "info")},
+            "by_scanner": {s: sum(1 for f in findings if f.source_scanner == s)
+                           for s in sorted({f.source_scanner for f in findings})},
+        },
+    }
+    path = assessment_dir(project) / f"{aid}.json"
+    path.write_text(json.dumps(data, indent=2))
+    return data
+
+
+def load_assessment(project: Path, aid: str) -> dict | None:
+    # Validate the id and confine the path inside the assessments dir:
+    # an aid containing "../" previously read arbitrary files.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", aid or ""):
+        return None
+    p = (assessment_dir(project) / f"{aid}.json").resolve()
+    if not p.is_relative_to(assessment_dir(project).resolve()):
+        return None
+    if not p.exists():
+        return None
+    data = json.loads(p.read_text())
+    return redact_finding_dict(data)
+
+
+def list_assessments(project: Path) -> list[dict]:
+    out = []
+    d = project / ".vulnora" / "assessments"
+    if not d.exists():
+        return out
+    # Newest first by modification time, not by filename: assessment ids
+    # are random hex, so alphabetical order is not chronological.
+    for p in sorted(d.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        try:
+            out.append(json.loads(p.read_text()))
+        except Exception:
+            continue
+    return out

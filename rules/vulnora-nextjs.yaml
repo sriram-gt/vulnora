@@ -1,0 +1,40 @@
+# Vulnora-owned Semgrep rules — Next.js. NOT Semgrep registry rules.
+# Licence: Vulnora-owned, written for this prototype. Do not ship registry rules.
+rules:
+  - id: vulnora-nextjs-dangerously-set-inner-html
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: "dangerouslySetInnerHTML renders raw HTML — XSS if the value is user-controlled."
+    metadata:
+      category: xss
+      cwe: "CWE-79"
+      owasp: "A03:2025"
+      impact: "Stored/reflected XSS if attacker-controlled data reaches this sink."
+      remediation: "Render text with React escaping, or sanitize with a vetted sanitizer and an allowlist."
+    patterns:
+      - pattern-regex: "dangerouslySetInnerHTML"
+  - id: vulnora-nextjs-eval
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: "eval() executes a string as code."
+    metadata:
+      category: code-injection
+      cwe: "CWE-94"
+      owasp: "A03:2025"
+      impact: "Code injection if the string is attacker-controlled."
+      remediation: "Do not use eval(); use JSON.parse or a safe alternative."
+    pattern: eval($X)
+  - id: vulnora-nextjs-sql-string-concat
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "SQL query built by string interpolation/concatenation — possible SQL injection."
+    metadata:
+      category: sqli
+      cwe: "CWE-89"
+      owasp: "A03:2025"
+      impact: "SQL injection if user input reaches the query."
+      remediation: "Use parameterized queries / an ORM with bound parameters."
+    patterns:
+      - pattern-either:
+          - pattern: $DB.query(`...${$X}...`)
+          - pattern: $DB.query("..." + $X + "...")

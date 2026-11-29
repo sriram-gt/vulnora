@@ -1,0 +1,103 @@
+"""Vulnora CLI prototype.
+
+  python -m vulnora_cli scan <path> [--scanners gitleaks,semgrep,trivy,osv-scanner]
+  python -m vulnora_cli report <assessment-id> --project <path>
+  python -m vulnora_cli serve [--port 8000]
+
+Local only. No source leaves the machine. Scanner-unavailable is recorded,
+never faked. The server binds 127.0.0.1 only — there is no option to bind
+another address.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from vulnora_cli.checks_nextjs_supabase import run_checks
+from vulnora_cli.discovery import discover
+from vulnora_cli.normalize import dedupe, sort_findings
+from vulnora_cli.report import render_html
+from vulnora_cli.scanners import run_gitleaks, run_osv, run_semgrep, run_trivy
+from vulnora_cli.store import list_assessments, load_assessment, save_assessment
+
+RULES_DIR = Path(__file__).resolve().parents[2] / "rules"
+
+ISOLATION_WARNING = ("WARNING: Scanner isolation is NOT implemented in this prototype. "
+                     "Do not scan arbitrary untrusted repositories.")
+
+
+def cmd_scan(args) -> int:
+    print(ISOLATION_WARNING)
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"error: not a directory: {root}", file=sys.stderr)
+        return 2
+    disc = discover(root)
+    print(f"Discovered: frameworks={disc.frameworks or ['none']} "
+          f"nextjs={disc.is_nextjs} supabase={disc.is_supabase} "
+          f"routes={len(disc.routes)} actions={len(disc.server_actions)} "
+          f"migrations={len(disc.migration_files)}")
+    findings, status = [], {}
+    wanted = set(args.scanners.split(",")) if args.scanners else {"gitleaks", "semgrep", "trivy", "osv-scanner"}
+    if "gitleaks" in wanted:
+        f, s = run_gitleaks(root); findings += f; status["gitleaks"] = s; print(f"  gitleaks: {len(f)} findings ({s})")
+    if "semgrep" in wanted:
+        f, s = run_semgrep(root, RULES_DIR); findings += f; status["semgrep"] = s; print(f"  semgrep: {len(f)} findings ({s})")
+    if "trivy" in wanted:
+        f, s = run_trivy(root); findings += f; status["trivy"] = s; print(f"  trivy: {len(f)} findings ({s})")
+    if "osv-scanner" in wanted:
+        f, s = run_osv(root); findings += f; status["osv-scanner"] = s; print(f"  osv-scanner: {len(f)} findings ({s})")
+    # Vulnora-owned checks (always run for Next.js/Supabase projects)
+    if disc.is_nextjs or disc.is_supabase:
+        vc = run_checks(root, disc)
+        findings += vc; status["vulnora-check"] = "ok"
+        print(f"  vulnora-check: {len(vc)} findings (ok)")
+    findings = sort_findings(dedupe(findings))
+    data = save_assessment(root, disc, findings, status, target=str(root))
+    by_sev = data["summary"]["by_severity"]
+    print(f"Assessment {data['id']}: {len(findings)} findings "
+          f"(critical={by_sev['critical']} high={by_sev['high']} medium={by_sev['medium']} low={by_sev['low']} info={by_sev['info']})")
+    print(f"Stored: {root}/.vulnora/assessments/{data['id']}.json")
+    return 0
+
+
+def cmd_report(args) -> int:
+    root = Path(args.project).resolve()
+    data = load_assessment(root, args.assessment)
+    if not data:
+        print(f"error: assessment {args.assessment} not found under {root}/.vulnora/assessments", file=sys.stderr)
+        return 2
+    outdir = root / ".vulnora" / "reports"
+    outdir.mkdir(parents=True, exist_ok=True)
+    (outdir / f"{data['id']}.json").write_text(json.dumps(data, indent=2))
+    (outdir / f"{data['id']}.html").write_text(render_html(data))
+    print(f"Report: {outdir}/{data['id']}.html  ({data['summary']['total']} findings)")
+    return 0
+
+
+def cmd_serve(args) -> int:
+    import uvicorn
+    server_dir = Path(__file__).resolve().parents[2] / "server"
+    sys.path.insert(0, str(server_dir))
+    # Loopback only by construction: no --host option exists, so no code
+    # path in this prototype can bind any address other than 127.0.0.1.
+    uvicorn.run("app:app", host="127.0.0.1", port=args.port, reload=False)
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="vulnora", description="Vulnora prototype — local-first security auditing")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("scan"); s.add_argument("path"); s.add_argument("--scanners", default=""); s.set_defaults(fn=cmd_scan)
+    r = sub.add_parser("report"); r.add_argument("assessment"); r.add_argument("--project", required=True); r.set_defaults(fn=cmd_report)
+    v = sub.add_parser("serve"); v.add_argument("--port", type=int, default=8000); v.set_defaults(fn=cmd_serve)
+    args = p.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

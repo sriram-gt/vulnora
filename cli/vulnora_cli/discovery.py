@@ -1,0 +1,100 @@
+"""Project / framework discovery — pure local file reading, no network."""
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+SKIP_DIRS = {".git", "node_modules", ".next", ".vulnora", "__pycache__", "dist", "build", ".venv", "venv"}
+
+
+@dataclass
+class Discovery:
+    root: str
+    languages: list[str] = field(default_factory=list)
+    frameworks: list[str] = field(default_factory=list)
+    package_manager: str = ""
+    dependencies: dict[str, str] = field(default_factory=dict)
+    is_nextjs: bool = False
+    is_supabase: bool = False
+    has_supabase_migrations: bool = False
+    env_files: list[str] = field(default_factory=list)
+    routes: list[str] = field(default_factory=list)       # app/**/route.ts, page.tsx
+    server_actions: list[str] = field(default_factory=list)  # files containing 'use server'
+    middleware: list[str] = field(default_factory=list)
+    migration_files: list[str] = field(default_factory=list)
+    supabase_client_files: list[str] = field(default_factory=list)
+
+    def to_dict(self):
+        return {k: v for k, v in self.__dict__.items()}
+
+
+def _iter_files(root: Path):
+    # Skip symlinked dirs/files: a symlink inside an untrusted project
+    # could otherwise pull in files outside it (e.g. ~/.aws/credentials
+    # linked as a .ts/.env file) and their contents into findings.
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames
+                       if d not in SKIP_DIRS and not (Path(dirpath) / d).is_symlink()]
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            if p.is_symlink():
+                continue
+            yield p
+
+
+def discover(root: str | Path) -> Discovery:
+    root = Path(root).resolve()
+    d = Discovery(root=str(root))
+    pkg_path = root / "package.json"
+    if pkg_path.exists():
+        try:
+            pkg = json.loads(pkg_path.read_text())
+        except Exception:
+            pkg = {}
+        deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+        d.dependencies = {k: str(v) for k, v in deps.items()}
+        if "next" in deps:
+            d.is_nextjs = True
+            d.frameworks.append(f"next@{deps['next']}")
+        if "react" in deps:
+            d.frameworks.append(f"react@{deps['react']}")
+        if "@supabase/supabase-js" in deps or "@supabase/ssr" in deps:
+            d.is_supabase = True
+            d.frameworks.append("supabase")
+        if (root / "package-lock.json").exists():
+            d.package_manager = "npm"
+        elif (root / "pnpm-lock.yaml").exists():
+            d.package_manager = "pnpm"
+        elif (root / "yarn.lock").exists():
+            d.package_manager = "yarn"
+        d.languages.append("typescript" if any((root / f).exists() for f in ("tsconfig.json",)) else "javascript")
+    # Supabase config / migrations even without the JS client
+    if (root / "supabase").exists():
+        d.is_supabase = True
+        mig = root / "supabase" / "migrations"
+        if mig.exists():
+            d.has_supabase_migrations = True
+            d.migration_files = sorted(str(p.relative_to(root)) for p in mig.glob("*.sql"))
+    for f in _iter_files(root):
+        rel = str(f.relative_to(root))
+        if f.name.startswith(".env"):
+            d.env_files.append(rel)
+        if re.search(r"app/.*/(route|page)\.(ts|tsx|js|jsx)$", rel) or rel.endswith("middleware.ts") or rel.endswith("middleware.js"):
+            if "middleware" in f.name:
+                d.middleware.append(rel)
+            else:
+                d.routes.append(rel)
+        if f.suffix in (".ts", ".tsx", ".js", ".jsx"):
+            try:
+                text = f.read_text(errors="ignore")
+            except Exception:
+                continue
+            if "'use server'" in text or '"use server"' in text:
+                d.server_actions.append(rel)
+            if "supabase" in text.lower() and ("createClient" in text or "from(" in text or "auth" in text):
+                d.supabase_client_files.append(rel)
+    d.routes.sort(); d.server_actions.sort(); d.middleware.sort(); d.env_files.sort()
+    return d

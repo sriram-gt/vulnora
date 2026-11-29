@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+node_modules/
+web/dist/
+server/data/
+*.pyc
+tools/*.tar.gz
+
+# export exclusions — secrets, generated outputs, caches, binaries
+.env
+.env.local
+.env.*.local
+.vulnora/
+server/data/
+tools/
+.pytest_cache/
+*.tsbuildinfo
+web/dist/

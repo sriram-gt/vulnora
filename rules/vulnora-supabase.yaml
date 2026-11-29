@@ -1,0 +1,16 @@
+# Vulnora-owned Semgrep rules — Supabase client usage. NOT registry rules.
+rules:
+  - id: vulnora-supabase-service-role-in-code
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "Service-role key referenced in code — it bypasses RLS; it must stay server-only."
+    metadata:
+      category: secret
+      cwe: "CWE-798"
+      owasp: "A07:2025"
+      impact: "Anyone who obtains the key gets full database access."
+      remediation: "Keep the service-role key server-only and rotate it if it was ever shipped to a client."
+    # Only the NEXT_PUBLIC_ form is flagged: a server-only SUPABASE_SERVICE_ROLE_KEY
+    # (Route Handlers / Server Actions) is the correct, intended use.
+    pattern-either:
+      - pattern: process.env.NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY
