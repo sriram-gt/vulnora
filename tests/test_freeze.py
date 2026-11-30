@@ -94,7 +94,8 @@ def test_cli_scan_prints_isolation_warning(monkeypatch, tmp_path, capsys):
     # means no failures, so the scan still exits 0.
     monkeypatch.setattr(cli_main, "run_all_scanners",
                         lambda root, rules, wanted=None, max_workers=None,
-                        extra_tasks=None, tmpdir=None, total_timeout=None: {})
+                        extra_tasks=None, tmpdir=None, total_timeout=None,
+                        cache=None, cache_keys=None: {})
     rc = cli_main.main(["scan", str(tmp_path)])
     assert rc == 0
     assert WARNING in capsys.readouterr().out

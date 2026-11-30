@@ -25,7 +25,8 @@ def assessment_dir(project: Path) -> Path:
 def save_assessment(project: Path, discovery: Discovery, findings: list[Finding],
                     scanner_status: dict[str, str], target: str,
                     scanner_details: dict[str, dict] | None = None,
-                    incomplete_scanners: list[str] | None = None) -> dict:
+                    incomplete_scanners: list[str] | None = None,
+                    cache_summary: dict | None = None) -> dict:
     aid = uuid.uuid4().hex[:12]
     now = datetime.now(timezone.utc).isoformat()
     # Defence-in-depth: re-redact every finding before it is written,
@@ -57,6 +58,10 @@ def save_assessment(project: Path, discovery: Discovery, findings: list[Finding]
                                    for k, v in scanner_details.items()}
     if incomplete_scanners is not None:
         data["incomplete_scanners"] = list(incomplete_scanners)
+    # Phase 3 (additive): which scanners ran fresh and which were served
+    # from the cache. A reader that does not understand it is unaffected.
+    if cache_summary is not None:
+        data["cache"] = cache_summary
     path = assessment_dir(project) / f"{aid}.json"
     path.write_text(json.dumps(data, indent=2))
     return data

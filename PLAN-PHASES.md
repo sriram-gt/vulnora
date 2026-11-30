@@ -30,7 +30,17 @@ the frozen prototype plan; this file is the forward plan.
   - Implementation: `ScannerResult` dataclass (findings/status/detail/duration_s/report_bytes/retries); `scanner_status` strings unchanged for backward compatibility, structured fields added as `scanner_details` + `incomplete_scanners` in the assessment JSON; pre-flight temp-dir check (`VULNORA_MIN_TMP_MB`, default 500, fallback `.vulnora/tmp`); exit codes 0/2/3 + `--no-fail-on-error`; report validation + bounded retry (max 2, backoff 2 s/4 s + jitter, transient-network only); cumulative 600 s deadline enforced by terminating tracked process groups (`start_new_session` + `killpg`, SIGTERM → SIGKILL, reaped); `prlimit` limits unchanged.
   - Operational note: on this VM `/tmp` is a 512 MB tmpfs and the 500 MB floor leaves ~11 MB of headroom, so the fallback engaged during two validation runs (free space dipped under 500 MB) — the fallback worked correctly and the scan results were identical (54 findings). On machines with a small `/tmp`, expect the fallback to engage; lower `VULNORA_MIN_TMP_MB` if that is unwanted.
 - **Corrected baselines going forward:** vulnerable **54 (8/21/21/4)**, clean **0**, tests **96 passed** (was 50 before Phase 2).
-- **Phase 3 — NOT STARTED.** Awaiting explicit user approval. Nothing in this update changes the roadmap or audit findings below; only the status and the Phase 1/Phase 2 sections carry completion notes.
+- **Phase 3 — COMPLETE.** Implemented and validated 2026-11-30 on branch `feature/scanner-caching`; user-approved as complete. Actual results:
+  - Tests: **138 passed, 0 failed** (`pytest tests/ -q`, 96 pre-existing + 42 new in `tests/test_cache.py`).
+  - Vulnerable fixture: **54 findings (8/21/21/4)**, clean fixture: **0 findings** — identical in cold, warm, `--no-cache`, and every invalidation scenario; cached findings equal fresh findings exactly (ids and full content, apart from first_seen/last_seen timestamps).
+  - Benchmarks (wall clock, Trivy DB warm, real CLI): vulnerable cold **5.92 s** → warm **0.26 s** (~23×); clean cold **3.96 s** → warm **0.25 s** (~16×). Invalidation is per-scanner: a source change re-runs 4 scanners (OSV hits, 5.02 s); a lockfile change re-runs 4 (vulnora-check hits, 4.79 s); a rule change re-runs only Semgrep (4 hit, 2.02 s). `--no-cache` vulnerable 4.91 s / clean 3.38 s. Pre-cache baseline (synced main): vulnerable parallel 4.08 s, sequential 5.72 s; clean parallel 3.27 s, sequential 4.39 s. Cold-with-cache costs ~0.6 s of key building on a first-ever scan (parallel version queries) and ~0.01 s once the versions cache is warm.
+  - Cache: 5 entries per fixture after a cold scan (vulnerable ~290 KB with orphaned keys from the benchmark, ~225 KB for the live keys; clean ~8 KB). Old keys are kept (reverting a file re-hits them) and can be removed with `--clear-cache` or `Cache.cleanup()`.
+  - Failure behaviour unchanged: Gitleaks removed + `--no-cache` → exit 3, `unavailable`, 54 findings, PARTIAL; with a warm cache the same run also exits 3 — the missing binary makes the version component "unknown", so the key differs and the stale entry is never served. Server verified live: two `POST /api/scans` on clean return 200, 0 findings, `partial: false` (second in 0.6 s, served from cache). Dashboard build passes.
+  - **Real bug found and fixed during testing:** the first cold scan reported **57 findings, not 54** — Gitleaks matched the 64-hex cache keys and content hashes in the new `.vulnora/cache/*.json` files with its `generic-api-key` rule (4 spurious findings from Vulnora's own cache files). Fixed by scoping: `_is_vulnora_managed()` drops findings whose asset is inside `.vulnora/` in `run_gitleaks`, `run_semgrep`, and `_parse_trivy` — the same scoping discovery already applies (`SKIP_DIRS`). This is scoping, not suppression: no project file is affected, and baselines are 54 before and after. Also fixed in the same pass: `semgrep --version` costs ~1.3 s, so the version now comes from package metadata in-process (falling back to `--version`), and version queries run concurrently.
+  - Implementation: new `cli/vulnora_cli/cache.py` (`Cache`, `CacheKey`, `build_cache_keys`, content hashing, atomic writes + flock, versions cache, Trivy DB metadata, OSV TTL); `ScannerResult` gains `cached`/`cache_status`/`cache_key`; `run_all_scanners` gains `cache`/`cache_keys` (lookup-before-run, store-only-on-`ok`); `save_assessment` gains an additive `cache` summary; CLI gains `--no-cache`, `--clear-cache`, `--cache-info`. OSV TTL default 24 h (`VULNORA_OSV_CACHE_TTL_HOURS`); Trivy DB `UpdatedAt` is part of the key (no caching at all when DB metadata is unreadable).
+  - Known limitations: orphaned entries accumulate until `--clear-cache`/`cleanup()`; a cache hit bypasses the binary-availability check only in the sense that a *valid* entry is served — a missing binary changes the version component, so it invalidates instead (verified); retry classification and the `/tmp` notes from Phase 2 still apply.
+- **Corrected baselines going forward:** vulnerable **54 (8/21/21/4)**, clean **0**, tests **138 passed** (was 96 before Phase 3).
+- **Phase 4 — NOT STARTED.** Awaiting explicit user approval. Nothing in this update changes the roadmap or audit findings below; only the status and the Phase 1–3 sections carry completion notes.
 
 ## Phase 0 baselines (measured 2026-11-30, this audit)
 
@@ -481,7 +491,9 @@ error paths), `cli/vulnora_cli/__main__.py` (exit codes, summary),
 incremental scanning must not cache a failed scanner's empty result
 as "clean").
 
-## Phase 3 — Caching
+## Phase 3 — Caching (COMPLETE 2026-11-30)
+
+**Status:** implemented, validated, and user-approved as complete. See the Status section at the top of this file for the actual test results, benchmark results, and corrected baselines. The plan text below is preserved as written.
 
 **Goal:** don't re-run a scanner whose inputs haven't changed.
 
