@@ -1,0 +1,714 @@
+# VULNORA — Phased Plan (Phases 0–10)
+
+Written 2026-11-30 as the Phase 0 audit deliverable, on local branch
+`feature/parallel-scanners` at `1600181` ("Sync with GitHub bc7b244").
+This file plans the work. It does **not** change scope: the prototype freeze
+(2026-11-29, see `VALIDATION.md`) still stands, and no phase below is
+approved for implementation until the user approves it. `PLAN.md` remains
+the frozen prototype plan; this file is the forward plan.
+
+## Status (updated 2026-11-30)
+
+- **Phase 0 — COMPLETE.** Audit done 2026-11-30; baselines measured and recorded below (§0, §0.1, §0.2). Audit findings in the "Phase 0 audit" section are unchanged.
+- **Phase 1 — COMPLETE.** Implemented and validated 2026-11-30 on branch `feature/parallel-scanners` (local commit `96c00c1`); user-approved as complete. Actual results:
+  - Tests: **50 passed, 0 failed** (`pytest tests/ -q`, 41 original + 9 new in `tests/test_parallel.py`).
+  - Vulnerable fixture: **54 findings (8 critical / 21 high / 21 medium / 4 low)** — identical in every parallel and sequential run; per-scanner raw Gitleaks 2, Semgrep 2, Trivy 43, OSV 41, Vulnora checks 9; post-dedupe Gitleaks 2, Semgrep 2, Trivy 41, Vulnora 9. Parallel and sequential assessments identical (finding ids and full merged content).
+  - Clean fixture: **0 findings** in every run, all scanners `ok`.
+  - Benchmarks (wall clock, Trivy DB warm, real CLI, 2 runs each): vulnerable **4.21 s / 4.13 s parallel vs 5.97 s / 5.54 s sequential** (Phase 0 baseline 6.69 s); clean **3.30 s / 3.55 s parallel vs 4.50 s / 4.37 s sequential** (Phase 0 baseline 4.20 s). About 1.4× on these small fixtures. Independent re-run by the main agent: vulnerable 54 in ~5.0 s, clean 0 in ~3.5 s.
+  - Determinism: 3 parallel runs produce identical finding-id sets; parallel ids == sequential ids.
+  - Failure handling verified end-to-end (Gitleaks binary temporarily removed, then restored): scan completed, total still 54, failure visible in `scanner_status`.
+  - Implementation: `ThreadPoolExecutor` + `prlimit` (not processes or `preexec_fn`); `--max-workers` flag > `VULNORA_MAX_WORKERS` env > default 4, clamped to [1, 8]; canonical-order re-assembly before `dedupe()`.
+- **Corrected baselines going forward:** vulnerable **54 (8/21/21/4)**, clean **0**, tests **50 passed** (was 41 before Phase 1). The directive's "51" was the pre-validation count; see §0.1.
+- **Phase 2 — NOT STARTED.** Awaiting explicit user approval. Nothing in this update changes the roadmap or audit findings below; only the status and the Phase 1 section carry completion notes.
+
+## Phase 0 baselines (measured 2026-11-30, this audit)
+
+| Check | Directive baseline | Measured | Verdict |
+|---|---|---|---|
+| `pytest tests/ -q` | 41 passed, 0 failed | **41 passed in 0.72 s** | ✅ matches |
+| Clean fixture `fixtures/clean-nextjs-supabase` | 0 findings total | **0 findings** (Gitleaks 0, Semgrep 0, Trivy 0, OSV 0, Vulnora checks 0), all scanners `ok` | ✅ matches |
+| Vulnerable fixture `fixtures/vulnerable-nextjs-supabase` | 51 (6 crit / 20 high / 21 med / 4 low; Gitleaks 0, Semgrep 2, Trivy 41, OSV 41, Vulnora 8) | **54 (8 crit / 21 high / 21 med / 4 low)** — raw: Gitleaks 2, Semgrep 2, Trivy 43, OSV 41, Vulnora 9; post-dedupe by scanner: Gitleaks 2, Semgrep 2, Trivy 41, Vulnora 9 (OSV 41 all merged into Trivy findings; 2 Trivy secrets merged into Gitleaks) | ⚠️ **DISCREPANCY — see §0.1** |
+
+### §0.1 Baseline discrepancy: vulnerable 54, not 51
+
+The directive's "51" is the **pre-validation** count (`VALIDATION.md` §3:
+51 = 5 crit / 21 / 21 / 4, before the validation fixes). The frozen,
+validated baseline is **53** (7 / 21 / 21 / 4; Gitleaks 2, Semgrep 2,
+Trivy 41, Vulnora-check 8). The current 54 differs from the frozen 53
+by **exactly +1**, fully explained by the synced `bc7b244` change:
+
+- `cli/vulnora_cli/checks_nextjs_supabase.py`: the service-role
+  client-code check now also matches `lib/supabase-client.*` and runs
+  inside the `NEXT_PUBLIC_` exposure branch. The vulnerable fixture's
+  `lib/supabase-client.ts` references a service-role key, so it now
+  emits one additional critical `VULNORA-NEXTJS-003` finding
+  ("Service-role key referenced in client-side code"). Verified:
+  the pre-`bc7b244` predicate (`app/` / `components` / `lib/client`)
+  does **not** match `lib/supabase-client.ts`; the new predicate does.
+  The other 8 Vulnora-check findings are identical to the freeze.
+- The directive's "Gitleaks 0" is also stale: Gitleaks has reported 2
+  findings (service-role JWT critical, anon JWT high, from the
+  git-ignored `fixtures/vulnerable-nextjs-supabase/.env.local`) since
+  the validation pass (`VALIDATION.md` §10: "gitleaks 2").
+
+**Corrected baselines going forward: vulnerable 54 (8/21/21/4),
+clean 0, tests 41 passed.** Nothing was "fixed" to reach these numbers;
+no fixture was repaired, no finding suppressed, no severity changed.
+Latest assessment ids from this audit: vulnerable `84f7fe436ba2` (54),
+clean `9af9b999bb02` (0).
+
+### §0.2 Baseline timings (wall clock, `time.perf_counter` around the CLI)
+
+Trivy DB was **warm** for every run (`~/.cache/trivy/db`,
+downloaded 2026-11-29 18:04, `UpdatedAt` 2026-11-29 12:59 UTC,
+`NextUpdate` 2026-11-30 12:59 UTC; the `--skip-db-update` path was
+used). A cold first run adds a DB download (not measured here).
+Timings include Python startup, discovery, and the always-on
+Vulnora checks (~0.3–0.5 s of the total).
+
+| Run | Run 1 | Run 2 |
+|---|---|---|
+| Full vulnerable scan | ~7.4 s | **6.69 s** |
+| Full clean scan | 7.13 s (all `ok`) | 6.31 s — ⚠️ see note; clean rerun **4.20 s** (all `ok`) |
+| Gitleaks only (vuln. fixture) | 0.94 s | 0.98 s |
+| Semgrep only | 1.94 s | 1.96 s |
+| Trivy only | 1.64 s | 1.66 s |
+| OSV-Scanner only | 1.72 s | 1.50 s |
+| Vulnora checks | not isolated; in-process, sub-second (full scan minus scanner sum ≈ 0.45 s incl. startup/discovery/store) | — |
+
+Note on the clean 6.31 s run: Semgrep, Trivy and OSV all failed at once
+with `error: could not parse <scanner> report: Expecting value: line 1
+column 1 (char 0)` while the CLI still exited 0 and stored a 0-finding
+assessment. Root cause was the audit itself: an earlier `cp -r` of the
+repo filled the 512 MB `/tmp` tmpfs, so the scanners' temp report files
+came out empty. After clearing `/tmp`, the rerun was clean (4.20 s,
+all `ok`). This is itself a Phase 0 finding — see audit §B3: a failed
+scanner is indistinguishable in totals from a genuinely clean scan.
+
+Per-scanner totals are roughly additive on these tiny fixtures
+(sum ≈ 6.2 s vs full ≈ 6.7 s), so parallelisation gains here are
+small in absolute terms; the gain scales with repo size, where
+Semgrep and Trivy dominate. The value of Phase 1 is throughput and
+wall-clock on real projects, plus the reliability work in Phase 2.
+
+---
+
+## Phase 0 audit (concise)
+
+### Working components
+
+- **CLI scan pipeline** (`cli/vulnora_cli/__main__.py`, 104 lines):
+  sequential discovery → 4 scanners → Vulnora checks → dedupe/sort →
+  JSON store. Clean, readable, honest statuses. Exit code 0 even when
+  a scanner errors (see B3).
+- **Discovery** (`discovery.py`): framework/env/route/action/migration
+  inventory, symlink-safe walk, skips `.git`/`node_modules`/`.next`/
+  `.vulnora`. Correctly identifies both fixtures.
+- **Scanner runners** (`scanners.py`, 378 lines): subprocess list-form
+  only, minimal env (PATH/HOME/TMPDIR + proxy vars), POSIX rlimits
+  (CPU 600 s, file size 100 MB, 256 fds), 20 MB stdout / 5 MB stderr
+  caps, per-scanner timeouts (180 s; Trivy retry 300 s). Missing binary
+  → `scanner-unavailable`, never faked. Trivy↔OSV corroboration via CVE
+  alias as canonical rule id; Trivy secrets merge into Gitleaks.
+- **Normalization** (`normalize.py`): Pydantic v2 `Finding` schema,
+  fingerprint `(rule_id | asset | line)` — scanner-independent, so
+  cross-scanner duplicates merge and corroborate. `dedupe()` unions
+  evidence (max 5), keeps earliest `first_seen`.
+- **Privacy** (`privacy.py`): fixed `***REDACTED***` mask (no prefix),
+  labelled-key + JWT + high-entropy redaction, defence-in-depth
+  re-redaction in `store.py`, `server/db.py`, `report.py`. No raw
+  secret observed in any assessment JSON produced by this audit.
+- **Vulnora checks** (`checks_nextjs_supabase.py`): 9 findings on the
+  vulnerable fixture, 0 on clean; auth-call allowlist, GET-only-if-
+  privileged-client rule, `WITH CHECK (true)` detection. All
+  evidenced with file:line.
+- **Server** (`server/app.py`, `server/db.py`): loopback-only
+  (`127.0.0.1`, no `--host`), CORS restricted to `127.0.0.1:5173` /
+  `localhost:5173`, single-scan semaphore (429 if busy), path
+  confinement + optional `VULNORA_SCAN_ROOTS` allowlist, assessment
+  import validates against the Pydantic model and re-redacts, imports
+  the exact file the scan wrote (not newest-by-mtime). SQLite schema
+  mirrors the CLI JSON contract.
+- **Dashboard** (`web/src/`): React + TS + Vite + Tailwind; Dashboard /
+  Projects / AssessmentDetail / FindingDetail all read the real API
+  (`web/src/api.ts`); severity ≠ exploitability labelling present in
+  UI, HTML report, and README; isolation warning in CLI, report,
+  and dashboard (pinned by `tests/test_freeze.py`).
+- **Tests**: 41 passed; `test_freeze.py` pins the freeze corrections
+  (CVE-2026-75604 verdict, reachability wording, loopback-only,
+  isolation warning). `test_validation.py` (154 lines) covers the
+  validation pass.
+
+### Technical debt
+
+1. **No test runs a real scanner end-to-end.** `test_freeze.py` mocks
+   all four scanners; the remaining tests are unit-level (discovery,
+   normalize, privacy, checks). The 54/0 baselines are therefore
+   verified only by manual CLI runs, not by CI. There is no test that
+   asserts fixture counts.
+2. **`PLAN.md` still says "vulnerable 51 / clean 30"** in places and
+   `README.md` "Verified results" still shows the frozen 53/30 table;
+   both are now stale against the synced `bc7b244` state (54/0).
+   The clean-fixture dependency story changed completely (next 14.2.32
+   → 15.5.29 etc.) and no doc records the new 0-finding clean result
+   except this file.
+3. **Duplicated redaction/validation logic** across CLI store, server
+   import, and report rendering (defence-in-depth by design, but three
+   call sites to keep in sync). `schemas.py` is a thin re-export.
+4. **Hardcoded scanner set and paths**: scanner names, `TIMEOUT=180`,
+   and the `SCANNERS` dict in `scanners.py` (which omits Semgrep —
+   `run_semgrep` is not in it, a latent inconsistency) are scattered;
+   no per-scanner config object exists for Phase 1 to hang
+   concurrency/timeout settings on.
+5. **Dashboard is minimal**: only `SeverityBadge.tsx` exists as a
+   component; `PLAN.md` names a `FindingTable.tsx` that was never
+   created (tables are inlined in pages). No pagination, filtering,
+   or search on findings; no scan progress UI (the scan button just
+   shows "Scanning…" until the 900 s server timeout or a result).
+6. **`Discovery` re-reads every `.ts/.tsx/.js/.jsx` file twice**
+   (once for `use server`, once for supabase-client detection is the
+   same pass — actually one pass; but `run_checks` re-reads every
+   route/action/migration file again, and `_line_no` scans text
+   linearly per finding). Fine at fixture scale, wasteful at repo scale.
+
+### Performance bottlenecks
+
+1. **Sequential execution** (`__main__.py::cmd_scan`): Gitleaks →
+   Semgrep → Trivy → OSV → checks, strictly serial. Sum-of-parts
+   ≈ full-scan time on fixtures; on real repos Semgrep (whole-tree
+   parse) and Trivy (DB load + filesystem walk) dominate and the
+   serial sum is the wall clock. This is what Phase 1 parallelises.
+2. **Trivy DB load on every run**: `--skip-db-update` avoids the
+   network, but Trivy still loads the ~1.8 GB `trivy.db` from
+   `~/.cache` per invocation. A cold DB (first run, or after
+   `NextUpdate` passes) triggers a download inside the scan.
+3. **OSV-Scanner is network-bound** (`api.osv.dev` per lockfile) with
+   no local cache; its time is almost entirely round-trips.
+4. **Semgrep startup**: ~2 s on a 6-file fixture — dominated by
+   interpreter + rule load, not scanning. Per-run fixed cost.
+5. **No caching anywhere**: every scan re-runs every scanner over the
+   whole tree, re-parses every report, and rewrites a fresh assessment
+   (new random id each time — no stable assessment identity across
+   runs, so "first_seen/last_seen" never actually spans runs; see
+   Architecture §A3).
+
+### Reliability weaknesses
+
+- **B1 — Scanner failure is silent in the headline numbers.**
+  `cmd_scan` prints the per-scanner status but exits 0 and stores a
+  normal assessment even when a scanner errors (demonstrated in §0.2:
+  three scanners failed, total still "0 findings"). A user reading
+  only the total cannot tell "clean" from "scanners broken". The
+  `scanner_status` map is the only signal, and the dashboard shows it
+  only as a string.
+- **B2 — Shared `/tmp` (`tempfile.TemporaryDirectory`) is a single
+  point of failure.** All four scanners write reports there; a full
+  or unwriteable TMPDIR fails them all at once (demonstrated).
+  No pre-flight disk-space check, no fallback directory, no
+  per-scanner temp dir isolation.
+- **B3 — No cumulative timeout.** Per-scanner 180 s (Trivy retry
+  300 s) but no overall scan budget; four slow scanners + server
+  900 s timeout can stack. The server's single-scan semaphore means
+  one hung scan blocks all dashboard scans with 429 until it dies.
+- **B4 — Trivy retry logic is report-existence-based, not
+  error-aware**: if the first run writes a partial/empty report, the
+  retry never triggers and parsing fails instead. (Same pattern in
+  Semgrep/OSV: `out.exists()` is checked, but an empty file passes
+  the check and fails at `json.loads`.)
+- **B5 — `preexec_fn=_limits` + `subprocess.run` in a threaded
+  server**: `preexec_fn` is unsafe with threads (documented CPython
+  caveat) and the server triggers scans via `subprocess.run` from a
+  request thread. Works today (single-scan semaphore), but it is a
+  known footgun for Phase 1/2.
+- **B6 — OSV non-zero exit handling is asymmetric**: `_rc != 0 and
+  not findings` errors only when nothing was parsed; a partial
+  failure that still yields findings is reported `ok`.
+- **B7 — No retry/backoff for transient network failures**
+  (OSV API, Trivy DB download); a single TLS/proxy blip fails the
+  scanner for the whole assessment.
+
+### Security limitations (preserved, not fixed here)
+
+- **No scanner isolation** (stated everywhere: CLI warning, README,
+  HTML report, dashboard). Scanners run as the CLI user with full
+  filesystem access. Do not scan untrusted repos. Phase 9 must not
+  weaken the warnings while isolation is absent.
+- **No API authentication**: loopback-only is not authentication;
+  any local process/user reaching `127.0.0.1:8000` can trigger scans
+  (`POST /api/scans`) and read findings. `_check_target` denies
+  `/etc /proc /sys /dev /root` but allows any other local path by
+  default unless `VULNORA_SCAN_ROOTS` is set.
+- **Redaction is pattern-based, not a guarantee** (VALIDATION.md §4):
+  unlabelled short secrets and formats no pattern covers can leak.
+  `redact_text` runs regexes over every string recursively —
+  correct, but a new scanner field that carries a secret in a
+  non-string type or an encoded form would bypass it.
+- **Path traversal / SSRF surface is narrow but present**: `store.py`
+  validates assessment ids; server import confines paths; discovery
+  skips symlinks. No DAST, so no SSRF from scanning — but Trivy/OSV
+  make network calls to fixed endpoints only.
+- **Secrets in fixture**: `.env.local` in the vulnerable fixture
+  contains real-looking JWTs (git-ignored, never committed). Anyone
+  copying the fixture copies live-format secrets. Rotate/retire them
+  if they were ever real.
+
+### Architectural inconsistencies
+
+- **A1 — `SCANNERS` dict omits Semgrep** (`scanners.py` bottom:
+  `{"gitleaks", "trivy", "osv-scanner"}`) while `__main__.py`
+  calls `run_semgrep` directly. Any generic "run all scanners"
+  loop built on `SCANNERS` would silently drop Semgrep.
+- **A2 — Fingerprint ignores `source_scanner` by design, but
+  `dedupe()` "first wins" on title/description**: for merged
+  Trivy+OSV findings the surviving title/description/CVSS is
+  Trivy's (it runs first); OSV's fixed-version/CWE are dropped when
+  they differ. Corroboration is recorded only as a confidence flag.
+- **A3 — Finding identity is not stable across runs**: `id` is a
+  content fingerprint (good), but `save_assessment` mints a new
+  random assessment id per run and `first_seen`/`last_seen` are
+  always "now" — there is no cross-run finding history, so a
+  finding can never age, and "resolved" status cannot survive a
+  rescan. The server stores assessments by id, so the same project
+  accumulates duplicate assessments.
+- **A4 — Two stores, no sync**: CLI writes `<project>/.vulnora/
+  assessments/*.json`; server writes `server/data/vulnora.db`
+  (git-ignored). The dashboard only sees what was imported/scanned
+  via the API. CLI scans are invisible to the dashboard until
+  imported. No single source of truth.
+- **A5 — Severity mapping is per-scanner and lossy**: Semgrep
+  ERROR→high / WARNING→medium / INFO→low (except service-role→
+  critical special case); OSV severity comes from
+  `database_specific.severity` with a `medium` default when absent.
+  Two scanners can disagree on severity for the same CVE and the
+  merge keeps the first (Trivy's GHSA-based) value silently.
+- **A6 — `run_checks` is always-on but ungated by scanner
+  selection**: `--scanners gitleaks` still runs all Vulnora checks.
+  That is intentional for now, but it means per-scanner timings and
+  `--scanners` filtering are not pure, and a future `--no-checks`
+  flag does not exist.
+- **A7 — `Finding` has no `applicability` / `reachability` fields
+  in the schema** even though the dashboard/report prose discusses
+  them; they live only in free-text descriptions and VALIDATION.md.
+  Phase 7 (risk engine) needs them as first-class fields.
+
+### Normalization / dedupe — the known limitation (Phase 5 input)
+
+The fingerprint `(rule_id | asset | line)` merges well for
+dependency findings (line `None`) and per-secret/per-policy splits,
+but it **cannot merge findings that describe the same underlying
+issue with different rule ids, assets, or lines**:
+
+1. **Service-role exposure is counted 3×** on the vulnerable
+   fixture: Gitleaks `jwt` on `.env.local` (critical), Semgrep
+   `vulnora-supabase-service-role-in-code` on
+   `lib/supabase-client.ts` (critical), Vulnora-check
+   `VULNORA-NEXTJS-003` on `.env.local` (critical) **and** on
+   `lib/supabase-client.ts` (critical, the new bc7b244 one).
+   Same root cause (a service-role key shipped to the browser),
+   four findings, three rule ids, two assets. `dedupe()` cannot
+   merge them: different `rule_id` ⇒ different fingerprint.
+   (VALIDATION.md §3 row 1 already flagged the 3× counting; the
+   bc7b244 change makes it 4×.)
+2. **RLS findings overlap**: `VULNORA-SUPABASE-001` (RLS disabled
+   on `notes`) + `VULNORA-SUPABASE-002` (`USING (true)`) +
+   2× `VULNORA-SUPABASE-003` (no `WITH CHECK`) all concern the
+   same table/policy set in `001_init.sql`. They are distinct
+   checks with distinct remediations, so merging them outright
+   would lose information — Phase 5 needs *grouping/related-
+   findings*, not just deduping.
+3. **Duplicate titles**: the two `SUPABASE-003` findings have
+   identical titles and differ only by evidence line; a UI that
+   groups by title would collapse them incorrectly.
+4. **Trivy secret findings are intentionally aliased to rule
+   `jwt`** to merge with Gitleaks — a special-case hack in
+   `run_trivy` that works only because both scanners report the
+   same file:line. Any line-number drift (e.g. Trivy `StartLine`
+   vs Gitleaks `StartLine` differing by one) would silently
+   un-merge them.
+5. **First-wins merge drops data**: see A2/A5. A merged finding
+   keeps one scanner's CVSS, fixed version, and remediation; the
+   other's are lost except for extra evidence excerpts (max 5).
+
+### What would block or interact with parallel execution (Phase 1)
+
+- **Shared mutable state: none in the scan path** — each runner
+  writes to its own `TemporaryDirectory`, returns a fresh list.
+  Safe to parallelise as-is. The only shared writes are the final
+  `save_assessment` (single-threaded, after join) and the
+  per-runner `print` calls (interleaved output only).
+- **`/tmp` contention**: four scanners writing temp reports
+  concurrently increases the blast radius of a full TMPDIR (B2).
+  Give each scanner its own temp dir (already the case per call)
+  and add a pre-flight space check.
+- **`preexec_fn=_limits` is not thread-safe** (B5): under
+  `ThreadPoolExecutor`, `subprocess.run(preexec_fn=...)` can
+  deadlock or mis-apply limits. Phase 1 must either use processes
+  (`ProcessPoolExecutor` / `concurrent.futures` with spawn) or
+  drop `preexec_fn` in favour of `resource` limits set in the
+  child via `subprocess.Popen(..., preexec_fn=...)` only from a
+  non-threaded parent — or set limits once per worker process.
+- **Trivy DB lock**: two concurrent Trivy invocations (or a Trivy
+  run racing a DB update) can contend on `~/.cache/trivy/db`.
+  Phase 1 runs one Trivy per scan, so this is a cross-scan hazard
+  (CLI + dashboard scan at once), not an intra-scan one — but the
+  server's single-scan semaphore already serialises that path.
+- **OSV + Trivy both hit the network**; concurrent network use is
+  fine, but proxy env is inherited per child — no shared socket
+  state.
+- **Determinism of `dedupe()`**: first-wins depends on input
+  order. Parallel completion order is nondeterministic, so the
+  surviving title/description/CVSS for merged findings could vary
+  run to run unless Phase 1 sorts scanner results into a fixed
+  order before `dedupe()` (e.g. canonical scanner order:
+  gitleaks, semgrep, trivy, osv-scanner, vulnora-check).
+- **Error aggregation**: today a scanner error is a string in
+  `status`; in parallel, exceptions must be captured per scanner
+  (not raised out of the pool) and reported the same way, or one
+  scanner's crash must not cancel the others.
+- **Server semaphore**: `POST /api/scans` already serialises scans;
+  Phase 1 changes intra-scan parallelism only and must keep the
+  900 s server timeout in mind (parallel scans shorten the window,
+  they don't remove the cap).
+
+---
+
+## Phase 1 — Parallel scanners (COMPLETE 2026-11-30)
+
+**Status:** implemented, validated, and user-approved as complete. See the Status section at the top of this file for the actual test results, benchmark results, and corrected baselines. The plan text below is preserved as written; the acceptance criteria are ticked against the measured results.
+
+**Goal:** run Gitleaks, Semgrep, Trivy, and OSV-Scanner concurrently;
+Vulnora checks run concurrently too (they are pure local file reads)
+or immediately after discovery, whichever is simpler and safe.
+
+**Files:** `cli/vulnora_cli/__main__.py` (`cmd_scan` orchestration),
+`cli/vulnora_cli/scanners.py` (runners; `_run`, `_limits`, `SCANNERS`
+dict — fix the missing Semgrep entry, A1), `cli/vulnora_cli/normalize.py`
+(dedupe input ordering).
+
+**Work:**
+1. Introduce a per-scanner config object (name, runner, timeout,
+   enabled) to replace the scattered `if "x" in wanted` blocks and
+   the incomplete `SCANNERS` dict.
+2. Execute runners in a pool. Prefer `ProcessPoolExecutor` (or a
+   dedicated worker process per scanner) over threads, because of
+   the `preexec_fn` thread-safety problem (B5); if threads are
+   chosen, remove `preexec_fn` first and re-implement limits another
+   way. Cap workers at 4 (one per scanner); do not spawn unbounded
+   workers.
+3. Collect results in **canonical scanner order** before `dedupe()`
+   so merged findings are deterministic regardless of completion
+   order (see "parallel execution" note above).
+4. Per-scanner exception capture: a crashing runner records
+   `error: <redacted detail>` in `status` and yields `[]`, never
+   cancels the other scanners.
+5. Keep `--scanners` filtering and the always-on Vulnora checks
+   behaviour (A6) unchanged unless the user approves a `--no-checks`
+   flag.
+6. Preserve the isolation warning, statuses, and output format.
+
+**Acceptance criteria (explicit) — all met 2026-11-30:**
+- [x] `pytest tests/ -q` — **50 passed, 0 failed** (41 original + 9 new; no regressions).
+- [x] Vulnerable fixture: **54 findings (8/21/21/4)** with the same
+  per-scanner raw counts (Gitleaks 2, Semgrep 2, Trivy 43, OSV 41,
+  Vulnora 9) and the same post-dedupe by-scanner counts (Gitleaks 2,
+  Semgrep 2, Trivy 41, Vulnora 9). Identical finding ids to the
+  sequential run.
+- [x] Clean fixture: **0 findings**, all scanners `ok`.
+- [x] Full vulnerable scan wall clock is **strictly less** than the
+  sequential baseline (6.69 s, run 2) on the same machine, measured
+  over 2 runs; per-scanner timings reported. Parallel 4.21 s / 4.13 s
+  vs sequential 5.97 s / 5.54 s; clean 3.30 s / 3.55 s vs 4.50 s / 4.37 s.
+- [x] Determinism: 3 consecutive parallel runs produce identical
+  finding-id sets and identical merged-finding content (byte-
+  identical assessment JSON apart from assessment id/timestamps).
+- [x] One scanner failing (e.g. binary removed / simulated) does
+  not cancel the others; the assessment records that scanner's
+  error status and the remaining findings are complete.
+- [x] No application-code change outside `__main__.py`,
+  `scanners.py`, `normalize.py` (ordering only), and tests. No
+  fixture changes. No severity/count changes. (Implementation note:
+  threads + `prlimit` were chosen over `ProcessPoolExecutor`; see the
+  Status section.)
+
+**Depends on:** Phase 0 (this audit). **Blocks:** Phase 2 (the pool
+and timeout machinery it introduces is what Phase 2 hardens).
+
+## Phase 2 — Reliability / process management
+
+**Goal:** a failed scanner is visible, bounded, and recoverable;
+a broken environment cannot masquerade as a clean scan.
+
+**Files:** `cli/vulnora_cli/scanners.py` (`_run`, `_limits`, per-runner
+error paths), `cli/vulnora_cli/__main__.py` (exit codes, summary),
+`server/app.py` (scan timeout/semaphore).
+
+**Work:**
+- Pre-flight checks: TMPDIR exists/writable/has free space (B2);
+  fail fast with a clear error before any scanner runs.
+- Distinguish "no findings" from "scanner failed" in the CLI
+  summary and exit code: non-zero exit (or a distinct exit code)
+  when any *requested* scanner errors, while still writing the
+  assessment with per-scanner statuses (B1). Dashboard surfaces
+  `scanner_status` per scanner, not as a single string.
+- Empty/partial report files are treated as errors and trigger the
+  Trivy-style retry where applicable (B4); add a cumulative scan
+  budget (e.g. overall timeout) on top of per-scanner timeouts (B3).
+- Replace `preexec_fn` with a thread-safe limiting mechanism
+  (follow-on from Phase 1's choice); add retry with backoff for
+  transient OSV/Trivy network failures (B7); make OSV partial-
+  failure handling symmetric (B6).
+- Server: keep the single-scan semaphore; surface per-scanner
+  progress/errors to the dashboard instead of a single
+  "Scanning…" state (needs Phase 8 API work — coordinate).
+
+**Depends on:** Phase 1. **Blocks:** Phases 3–5 (caching and
+incremental scanning must not cache a failed scanner's empty result
+as "clean").
+
+## Phase 3 — Caching
+
+**Goal:** don't re-run a scanner whose inputs haven't changed.
+
+**Files:** new cache module (e.g. `cli/vulnora_cli/cache.py`),
+`scanners.py` (cache key per scanner), `store.py` (cache location
+under `.vulnora/`), `discovery.py` (input hashing).
+
+**Work:**
+- Cache key = hash of (scanner name + version, rule files for
+  Semgrep/Vulnora checks, lockfile + relevant source files for
+  Trivy/OSV, source tree hash for Gitleaks/Semgrep). Store raw
+  scanner outputs (redacted) under `.vulnora/cache/`.
+- Never cache an error/empty result as a success (Phase 2 statuses
+  gate the cache write). Cache invalidation is explicit and logged.
+- Trivy DB freshness: record DB `UpdatedAt` in the cache key /
+  assessment so a stale DB is visible.
+
+**Depends on:** Phases 1–2. **Blocks:** Phase 4.
+
+## Phase 4 — Incremental scanning
+
+**Goal:** rescan only what changed; findings persist across runs.
+
+**Files:** `store.py` (stable finding identity across runs),
+`normalize.py` (`first_seen`/`last_seen` spanning runs),
+`discovery.py` (changed-file detection), `server/db.py` (status
+transitions).
+
+**Work:**
+- Stable assessment identity per project (not a new random id per
+  run) and cross-run finding history: `first_seen` preserved,
+  `last_seen` updated, findings absent in a rescan marked
+  `resolved` (not deleted) — fixes A3.
+- Changed-file detection (git status / mtime + content hash) to
+  select which scanners need a full run vs. a scoped run; fall
+  back to full scan when the change set can't be determined.
+- Human-set finding status (`acknowledged` / `false-positive` /
+  `resolved`) survives rescans (schema already has `status`).
+
+**Depends on:** Phases 2–3. **Blocks:** Phases 5, 7 (risk engine
+needs finding history).
+
+## Phase 5 — Finding normalization / dedup
+
+**Goal:** one underlying issue, one finding (grouped, not duplicated);
+no information lost in a merge.
+
+**Files:** `cli/vulnora_cli/normalize.py` (fingerprint, `dedupe`),
+`scanners.py` (rule-id aliasing — replace the Trivy `jwt` hack),
+`checks_nextjs_supabase.py` (check identity), new grouping model.
+
+**Work:**
+- Introduce a **canonical issue key** separate from the per-scanner
+  fingerprint: e.g. service-role exposure keyed by (secret identity,
+  exposure channel) so Gitleaks `jwt` + Semgrep service-role +
+  Vulnora `VULNORA-NEXTJS-003` on the same key merge into one
+  finding with per-source evidence. This resolves the 4× counting
+  in the audit (§Normalization, item 1) without deleting evidence.
+- Add **finding groups / related findings** for overlapping but
+  distinct checks (RLS disabled vs `USING (true)` vs missing
+  `WITH CHECK` on the same table) — group, don't merge (item 2).
+- Merge rule: union *all* fields (CVSS from every source, fixed
+  versions, remediations), not first-wins (A2/A5); record
+  disagreements (e.g. severity differs by source) explicitly.
+- Make the Trivy↔Gitleaks secret merge robust to line-number drift
+  (match on file + rule + key name, not file:line alone) (item 4).
+- Add regression tests asserting the vulnerable fixture's
+  service-role findings collapse to the intended count and that the
+  two `SUPABASE-003` findings stay distinct (item 3).
+
+**Depends on:** Phases 1, 4 (needs stable finding identity).
+**Blocks:** Phases 6–7 (remediation and risk need clean groups).
+
+## Phase 6 — Remediation intelligence
+
+**Goal:** findings come with verified, applicable fixes — never a
+generic "upgrade and re-scan".
+
+**Files:** `normalize.py` (remediation fields), `checks_*` (check-
+specific remediation), new remediation module, `report.py`,
+dashboard FindingDetail.
+
+**Work:**
+- Per-finding remediation ranked by applicability to *this*
+  project (exact package + installed/fixed version; exact file:line
+  patch context for Vulnora checks). No auto-remediation and no
+  code changes without explicit human approval (standing rule).
+- Verify fixed versions against the lockfile / registry before
+  recommending them; flag when no fixed version exists.
+- Track remediation state per finding across runs (ties to Phase 4).
+
+**Depends on:** Phase 5. **Blocks:** Phase 7 (risk scoring uses
+remediation availability as a factor).
+
+## Phase 7 — Risk engine
+
+**Goal:** separate severity, applicability, reachability, and
+confidence as first-class data — stop relying on prose.
+
+**Files:** `normalize.py` (new `applicability`, `reachability`
+fields — fixes A7), `scanners.py` (CVSS provenance), new risk
+module, `report.py`, dashboard.
+
+**Work:**
+- Schema: `applicability` (applicable / not-applicable-in-config /
+  unknown), `reachability` (proven / unproven / unreachable),
+  `confidence` (already present) as structured fields with
+  evidence, not prose. Migrate the VALIDATION.md CVE-2026-75604
+  verdict into this model.
+- Scoring: risk = f(severity, applicability, reachability,
+  confidence, exposure) — documented, deterministic, no LLM.
+- Reachability v1: dependency reachability stays "unproven"
+  unless a call-graph/static check proves use; do not claim
+  otherwise.
+
+**Depends on:** Phases 4–6. **Blocks:** Phase 8 (dashboard
+visualises risk, not raw severity).
+
+## Phase 8 — Dashboard / reporting (incl. premium UI/UX transformation)
+
+**Goal:** the dashboard becomes the primary way to understand risk;
+reporting becomes shareable and honest. **The premium UI/UX
+transformation lives here and in later milestones — it is NOT
+started in Phase 0/1.**
+
+**Files:** `web/src/pages/*`, `web/src/components/*` (incl. the
+missing `FindingTable.tsx` from `PLAN.md`), `web/src/api.ts`,
+`server/app.py` (progress/streaming endpoints), `cli/vulnora_cli/report.py`.
+
+**Work (functional, first):**
+- Scan progress: streaming/progress endpoint for a running scan
+  (per-scanner state), replacing the opaque "Scanning…" button;
+  per-scanner status surfaced (Phase 2).
+- Finding list: pagination, severity/scanner/category filters,
+  full-text search, stable sort; finding groups from Phase 5
+  rendered as one row with expandable sources.
+- Risk view: applicability/reachability/confidence columns from
+  Phase 7; the severity-≠-exploitability explainer stays prominent.
+- Reports: HTML/PDF/JSON export with the same honesty labelling;
+  assessment history/diff view across runs (Phase 4).
+- Reconcile the two stores (A4): one source of truth for
+  assessments (CLI JSON vs server SQLite) before adding features
+  on top of either.
+
+**Work (premium UI/UX transformation, later milestone within/after
+Phase 8 — not started now):**
+- Visual direction per the standing product brief: AMOLED black +
+  deep navy, electric-blue primary, violet secondary, restrained
+  gradients, premium typography, minimal information-dense layouts,
+  subtle glass effects.
+- Every interface element must connect to real backend
+  functionality: no fake charts, no hardcoded scan results, no
+  non-functional buttons, no placeholder interactions.
+- Milestones: (a) design tokens + layout shell; (b) findings
+  experience (table → grouped risk view); (c) assessment history
+  and trends; (d) polish/accessibility pass. Each milestone is
+  demoed against real scan data before the next begins.
+
+**Depends on:** Phases 2, 4, 5, 7. **Blocks:** Phase 10 (release).
+
+## Phase 9 — Security hardening
+
+**Goal:** close the known gaps without breaking the local-first
+contract; never weaken a warning until the gap is actually closed.
+
+**Files:** `server/app.py` (auth), `scanners.py` (isolation),
+`discovery.py` (path handling), `privacy.py` (redaction coverage).
+
+**Work:**
+- **Scanner isolation** (the headline gap): run scanners in a
+  sandbox (container / namespace / restricted user) with
+  read-only project access and no credentials in scope; keep the
+  isolation warning until isolation is proven, then remove it.
+- **API authentication**: local token auth for `127.0.0.1:8000`
+  (loopback-only stays; auth is added on top, not instead).
+  Default-deny scan roots: `VULNORA_SCAN_ROOTS` becomes required
+  or defaults to the user's home, not "any local path".
+- Redaction: extend coverage beyond regex (structured secret
+  detection on new scanner fields; tests with adversarial
+  fixtures); audit the fixture `.env.local` secrets (rotate if
+  ever real).
+- Dependency hygiene: pin/verify scanner binaries (checksum
+  verification for `tools/`), `pip` hash-checking for Semgrep.
+- Threat-model the server scan endpoint again after isolation
+  lands (path confinement, resource limits per scan, output caps).
+
+**Depends on:** Phases 1–2 (process management must be solid
+before sandboxing). **Blocks:** Phase 10 (no release without it).
+
+## Phase 10 — Testing / benchmarking / release
+
+**Goal:** the baselines in §0 are enforced by tests, not by memory;
+a release checklist exists and is followed.
+
+**Files:** `tests/*` (new: end-to-end scanner tests, fixture-count
+tests, benchmark harness), `README.md` / `VALIDATION.md` (updated
+baselines), new `BENCHMARKS.md`.
+
+**Work:**
+- **End-to-end tests that run the real scanners** against both
+  fixtures and assert the §0.1 counts (54 / 0) and per-scanner
+  breakdowns — closes the Phase 0 debt item 1. Tests must fail if
+  a scanner upgrade changes counts, so the change is reviewed
+  deliberately, not absorbed silently.
+- Determinism tests for parallel scans (Phase 1 criterion).
+- Benchmark harness: per-scanner and full-scan timings on fixtures
+  plus a larger real-world repo; record Trivy DB warm/cold
+  separately; publish results in `BENCHMARKS.md` per release.
+- Update `README.md` "Verified results" and `PLAN.md` counts to the
+  corrected baselines (54/0) and record the `bc7b244` explanation.
+- Release checklist: tests green, fixtures at expected counts,
+  docs current, no secrets in repo or reports, isolation warning
+  state matches reality, `npm run build` passes.
+
+**Depends on:** all prior phases. **Blocks:** any release claim.
+
+---
+
+## Dependency summary
+
+```
+Phase 0 (audit, this file) ──► Phase 1 (parallel scanners)
+  ──► Phase 2 (reliability) ──► Phase 3 (caching) ──► Phase 4 (incremental)
+  ──► Phase 5 (normalization/dedup) ──► Phase 6 (remediation)
+  ──► Phase 7 (risk engine) ──► Phase 8 (dashboard + premium UI/UX)
+  ──► Phase 9 (hardening) ──► Phase 10 (testing/benchmarking/release)
+```
+
+Phases 3–4 can be sketched in parallel with Phase 5 design, but
+neither should be implemented before Phase 2 lands (caching a failed
+scan as "clean" is the failure mode to avoid). The premium UI/UX
+transformation is scoped to Phase 8 and later milestones only.
+
+## Standing rules (apply to every phase)
+
+- Privacy-first: local scanning by default; no source uploads; no
+  silent cloud AI; findings-only sync.
+- Never repair/upgrade fixture vulnerabilities; clean fixture stays
+  clean; never silently suppress findings or change severity.
+- Never expose secrets; redaction is re-verified per phase.
+- No auto-remediation or code changes without explicit human
+  approval, bound to the exact patch and project state.
+- No implementation without user approval per phase; a freeze
+  means only what was specified.
+- Scanner isolation is NOT implemented and the API is loopback-only
+  — preserve both statements until Phase 9 actually closes them.
