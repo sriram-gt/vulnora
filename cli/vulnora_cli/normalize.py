@@ -71,6 +71,17 @@ class Finding(BaseModel):
     impact: str = ""
     remediation: str = ""
     status: str = "open"  # open | acknowledged | resolved | false-positive (human-set only)
+    # Phase 4 (audit §5.1/§14a): automated lifecycle, human-disposition
+    # mirror, contributing scanners, line-drift investigation metadata.
+    # All declared Pydantic fields with defaults so they survive
+    # model_validate and Phase 3 cache round-trips (correction A).
+    lifecycle: str = "existing"  # new | existing | resolved | reappeared
+    disposition: str = "open"  # mirror of status, plus "unknown" (corrupt-recovery)
+    disposition_unrecoverable: bool = False
+    sources: list[str] = Field(default_factory=list)
+    possible_previous_id: Optional[str] = None  # D2, investigation-only
+    # §7.4 assessment-surface flag: manually-resolved finding reappeared.
+    reappeared_despite_manual_resolution: bool = False
     provenance: Provenance
     first_seen: str
     last_seen: str
@@ -130,7 +141,14 @@ def dedupe(findings: list[Finding]) -> list[Finding]:
             # corroborate if a second independent scanner agrees
             if existing.source_scanner != f.source_scanner:
                 existing.confidence = Confidence.corroborated
+            # Phase 4 (correction A): record every contributing scanner,
+            # sorted for determinism — safe resolution (§14e) needs it.
+            merged = sorted(set(existing.sources or [existing.source_scanner])
+                            | set(f.sources or [f.source_scanner]))
+            existing.sources = merged
         else:
+            # Unmerged findings get sources == [source_scanner].
+            f.sources = list(f.sources) if f.sources else [f.source_scanner]
             by_id[f.id] = f
     return list(by_id.values())
 

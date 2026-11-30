@@ -1,0 +1,398 @@
+"""Phase 4 tests: change detection, state.json, scoped Semgrep (D6).
+
+Covers audit §8/§9/§14f/§14i (incremental). Unit tests use synthetic
+projects; fixture tests use a copy of the vulnerable fixture (never the
+real fixture). No real secrets are used.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
+
+from vulnora_cli import history as history_mod
+from vulnora_cli import state as state_mod
+from vulnora_cli.cache import Cache, build_cache_keys
+from vulnora_cli.discovery import discover
+from vulnora_cli.normalize import Confidence, Finding, Provenance, Severity
+from vulnora_cli.scanners import (
+    STATUS_OK, ScannerResult, run_all_scanners, run_semgrep,
+)
+from vulnora_cli import __main__ as main_mod
+
+REPO = Path(__file__).resolve().parents[1]
+RULES = REPO / "rules"
+VULN = REPO / "fixtures" / "vulnerable-nextjs-supabase"
+
+
+@contextmanager
+def fixture_copy(tmp_path: Path):
+    """Copy of the vulnerable fixture, removed on exit (see
+    test_history.py: /tmp headroom above the 500 MB pre-flight floor
+    is only ~12 MB)."""
+    copy = tmp_path / "vulnerable-nextjs-supabase"
+    shutil.copytree(VULN, copy)
+    try:
+        yield copy
+    finally:
+        shutil.rmtree(copy, ignore_errors=True)
+
+
+def make_project(tmp_path: Path, name: str = "proj") -> Path:
+    root = tmp_path / name
+    (root / "app").mkdir(parents=True)
+    (root / "package.json").write_text(json.dumps({
+        "name": name, "dependencies": {"next": "14.0.0", "react": "18.2.0"}}))
+    (root / "package-lock.json").write_text(json.dumps(
+        {"name": name, "lockfileVersion": 3, "packages": {}}))
+    (root / "app" / "page.ts").write_text("export default function Page() { return 1; }\n")
+    (root / "lib").mkdir()
+    (root / "lib" / "a.ts").write_text("export const x = 1;\n")
+    return root
+
+
+def make_finding(rule="RULE-1", asset="app/page.ts", scanner="semgrep"):
+    from vulnora_cli.normalize import Evidence
+    return Finding.new(
+        title=f"{rule}", description="test", category="test",
+        severity=Severity.high, confidence=Confidence.single_source,
+        source_scanner=scanner, rule_id=rule, asset=asset,
+        evidence=[Evidence(file=asset, line=10, excerpt="x",
+                           scanner_rule_id=rule)],
+        provenance=Provenance.deterministic)
+
+
+# --- snapshot / diff ---------------------------------------------------------
+def test_snapshot_diff_added_modified_deleted(tmp_path):
+    root = make_project(tmp_path)
+    before = state_mod.snapshot(root)
+    (root / "app" / "new.ts").write_text("export const n = 1;\n")
+    (root / "lib" / "a.ts").write_text("export const x = 2;\n")
+    (root / "app" / "page.ts").unlink()
+    after = state_mod.snapshot(root)
+    d = state_mod.diff(before, after)
+    assert d["added"] == ["app/new.ts"]
+    assert d["modified"] == ["lib/a.ts"]
+    assert d["deleted"] == ["app/page.ts"]
+    assert d["renamed"] == []
+
+
+def test_snapshot_diff_rename(tmp_path):
+    root = make_project(tmp_path)
+    before = state_mod.snapshot(root)
+    content = (root / "lib" / "a.ts").read_text()
+    (root / "lib" / "a.ts").unlink()
+    (root / "lib" / "b.ts").write_text(content)
+    d = state_mod.diff(before, state_mod.snapshot(root))
+    assert d["renamed"] == [["lib/a.ts", "lib/b.ts"]]
+    assert d["added"] == [] and d["deleted"] == []
+
+
+def test_snapshot_diff_ambiguous_duplicate_content_no_rename(tmp_path):
+    root = make_project(tmp_path)
+    before = state_mod.snapshot(root)
+    content = (root / "lib" / "a.ts").read_text()
+    (root / "lib" / "a.ts").unlink()
+    (root / "lib" / "b.ts").write_text(content)
+    (root / "lib" / "c.ts").write_text(content)
+    d = state_mod.diff(before, state_mod.snapshot(root))
+    assert d["renamed"] == []  # ambiguous: no guessing
+    assert d["added"] == ["lib/b.ts", "lib/c.ts"]
+    assert d["deleted"] == ["lib/a.ts"]
+
+
+def test_snapshot_diff_rename_with_changes_is_added_plus_deleted(tmp_path):
+    root = make_project(tmp_path)
+    before = state_mod.snapshot(root)
+    (root / "lib" / "a.ts").unlink()
+    (root / "lib" / "b.ts").write_text("export const x = 99;\n")
+    d = state_mod.diff(before, state_mod.snapshot(root))
+    assert d["renamed"] == []
+    assert d["added"] == ["lib/b.ts"]
+    assert d["deleted"] == ["lib/a.ts"]
+
+
+def test_snapshot_no_mtime_behavior(tmp_path):
+    """Touching mtime only (no content change) detects no change."""
+    root = make_project(tmp_path)
+    before = state_mod.snapshot(root)
+    now = time.time() + 100000
+    for p in root.rglob("*"):
+        if p.is_file():
+            os.utime(p, (now, now))
+    d = state_mod.diff(before, state_mod.snapshot(root))
+    assert d == {"added": [], "modified": [], "deleted": [], "renamed": []}
+
+
+def test_snapshot_hashing_failure_raises(tmp_path, monkeypatch):
+    root = make_project(tmp_path)
+    monkeypatch.setattr(state_mod, "hash_file",
+                        lambda p: (_ for _ in ()).throw(OSError("unreadable")))
+    with pytest.raises(OSError):
+        state_mod.snapshot(root)
+
+
+def test_snapshot_skips_vulnora_dir(tmp_path):
+    root = make_project(tmp_path)
+    (root / ".vulnora").mkdir()
+    (root / ".vulnora" / "history.json").write_text("{}")
+    snap = state_mod.snapshot(root)
+    assert not any(k.startswith(".vulnora") for k in snap)
+
+
+# --- state.json round-trip ---------------------------------------------------
+def test_state_round_trip_and_corrupt(tmp_path):
+    root = make_project(tmp_path)
+    disc = discover(root)
+    cache = Cache(root)
+    keys = build_cache_keys(root, RULES, disc, cache)
+    pid = history_mod.project_id_for(root)
+    state = state_mod.build_state(root, pid, "aabbccddeeff", keys, disc)
+    assert state["format_version"] == 1
+    assert state["project_id"] == pid
+    assert state["assessment_type"] == "repository"
+    assert state["rules_hash"] != ""
+    assert state["lockfiles_hash"] != ""
+    assert set(state["versions"]) >= {"gitleaks", "semgrep", "trivy", "osv-scanner"}
+    assert state["discovery_fingerprint"] != ""
+    assert state["files"] == state_mod.snapshot(root)
+    with history_mod.acquire_history_lock(root):
+        state_mod.save_state(root, state)
+    loaded, status = state_mod.load_state(root)
+    assert status == "ok"
+    assert loaded["files"] == state["files"]
+    assert loaded["checksum"] == state["checksum"]
+    # Corrupt the file -> "corrupt" (never raises).
+    (root / ".vulnora" / "state.json").write_text("{not json")
+    _, status = state_mod.load_state(root)
+    assert status == "corrupt"
+    # Missing file -> "missing".
+    (root / ".vulnora" / "state.json").unlink()
+    _, status = state_mod.load_state(root)
+    assert status == "missing"
+
+
+# --- Semgrep audit gate (D6 / §14f) -----------------------------------------
+def test_semgrep_audit_gate_passes_for_audited_pack():
+    assert main_mod._semgrep_audit_ok(RULES) is True
+
+
+def test_semgrep_audit_gate_fails_for_tampered_pack(tmp_path):
+    tampered = tmp_path / "rules"
+    shutil.copytree(RULES, tampered)
+    (tampered / "vulnora-nextjs.yaml").write_text(
+        (tampered / "vulnora-nextjs.yaml").read_text()
+        + "\n# tampered\n")
+    assert main_mod._semgrep_audit_ok(tampered) is False
+
+
+def test_semgrep_audit_gate_fails_without_audit_file(tmp_path):
+    rules = tmp_path / "rules"
+    shutil.copytree(RULES, rules)
+    (rules / "FILE-LOCALITY-AUDIT.md").unlink()
+    assert main_mod._semgrep_audit_ok(rules) is False
+
+
+# --- Scoped Semgrep ----------------------------------------------------------
+def test_scoped_vs_full_equivalence_on_fixture():
+    """§14f(3): scoped findings are identical to the full-run findings
+    for the same target files (same ids, same rule/asset/line)."""
+    full = run_semgrep(VULN, RULES)
+    assert full.status == STATUS_OK
+    targets = ["lib/supabase-client.ts", "app/page.tsx"]
+    scoped = run_semgrep(VULN, RULES, targets=targets)
+    assert scoped.status == STATUS_OK
+    assert scoped.scoped is True
+    assert full.scoped is False
+    expected = [f for f in full.findings if f.asset in targets]
+    assert {f.id for f in scoped.findings} == {f.id for f in expected}
+    assert sorted((f.rule_id, f.asset) for f in scoped.findings) == \
+        sorted((f.rule_id, f.asset) for f in expected)
+
+
+def test_scoped_results_not_cached(tmp_path):
+    """D6: a scoped run stores nothing; a later cache lookup is a miss."""
+    root = make_project(tmp_path)
+    (root / "app" / "evil.ts").write_text("eval(userInput);\n")
+    cache = Cache(root)
+    disc = discover(root)
+    keys = build_cache_keys(root, RULES, disc, cache)
+    results = run_all_scanners(root, RULES, wanted={"semgrep"},
+                               cache=cache, cache_keys=keys,
+                               semgrep_targets=["app/evil.ts"])
+    sem = results["semgrep"]
+    assert sem.status == STATUS_OK
+    assert sem.scoped is True
+    assert any(f.rule_id.endswith("vulnora-nextjs-eval") for f in sem.findings)
+    lookup = cache.lookup(keys["semgrep"])
+    assert lookup.status == "miss"
+
+
+def test_scoped_run_only_scopes_semgrep(tmp_path, monkeypatch):
+    """Gitleaks/Trivy/OSV are never scoped; checks always run whole."""
+    import vulnora_cli.scanners as scanners
+    seen: dict[str, dict] = {}
+
+    def fake(name):
+        def run(*a, **k):
+            seen[name] = {"args": a, "kwargs": k}
+            return ScannerResult(status=STATUS_OK, findings=[])
+        return run
+
+    monkeypatch.setattr(scanners, "run_gitleaks", fake("gitleaks"))
+    monkeypatch.setattr(scanners, "run_trivy", fake("trivy"))
+    monkeypatch.setattr(scanners, "run_osv", fake("osv-scanner"))
+    monkeypatch.setattr(scanners, "run_semgrep", fake("semgrep"))
+    checks_ran = []
+    results = run_all_scanners(
+        tmp_path, RULES, wanted={"gitleaks", "semgrep", "trivy", "osv-scanner"},
+        cache=None, cache_keys={},
+        extra_tasks={"vulnora-check": lambda: checks_ran.append(True) or ScannerResult(status=STATUS_OK)},
+        semgrep_targets=["app/page.ts"])
+    assert set(results) == {"gitleaks", "semgrep", "trivy", "osv-scanner", "vulnora-check"}
+    assert seen["semgrep"]["kwargs"].get("targets") == ["app/page.ts"]
+    assert results["semgrep"].scoped is False  # fake does not set it; real runner does
+    assert checks_ran == [True]  # checks always run whole
+
+
+# --- OSV TTL ------------------------------------------------------------------
+def test_osv_ttl_expiry_invalidates(tmp_path):
+    root = make_project(tmp_path)
+    cache = Cache(root, osv_ttl_hours=24)
+    disc = discover(root)
+    keys = build_cache_keys(root, RULES, disc, cache)
+    key = keys["osv-scanner"]
+    result = ScannerResult(status=STATUS_OK, findings=[make_finding(
+        rule="CVE-2020-1", asset="package-lock.json", scanner="osv-scanner")])
+    assert cache.store(key, result) is True
+    assert cache.lookup(key).status == "hit"
+    # Backdate the entry past the TTL -> invalidated, never served stale.
+    entry_path = cache.dir / f"osv-scanner-{key.key[:24]}.json"
+    entry = json.loads(entry_path.read_text())
+    entry["_cache_created_epoch"] = time.time() - 25 * 3600
+    entry_path.write_text(json.dumps(entry))
+    lookup = cache.lookup(key)
+    assert lookup.status == "invalidated"
+    assert "expired" in lookup.reason
+
+
+# --- cmd_scan wiring: scoped gate both ways -----------------------------------
+def _fake_run_all_scanners(captured):
+    def fake(root, rules_dir, wanted=None, max_workers=None, extra_tasks=None,
+             tmpdir=None, total_timeout=None, cache=None, cache_keys=None,
+             semgrep_targets=None):
+        captured["semgrep_targets"] = semgrep_targets
+        captured["wanted"] = wanted
+        # Mimic the real contract: a semgrep result exists when semgrep
+        # was wanted, and it is scoped exactly when targets were passed.
+        if wanted is None or "semgrep" in wanted:
+            return {"semgrep": ScannerResult(
+                status=STATUS_OK, scoped=semgrep_targets is not None)}
+        return {}
+    return fake
+
+
+def _latest_assessment(root: Path) -> dict:
+    files = sorted((root / ".vulnora" / "assessments").glob("*.json"),
+                   key=lambda p: p.stat().st_mtime)
+    return json.loads(files[-1].read_text())
+
+
+def test_cmd_scan_scoped_wiring(tmp_path, monkeypatch):
+    """Scan 1 (no state) -> full; modify a file -> scan 2 scoped on the
+    changed file with scan_mode incremental; tampered pack -> full."""
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
+    root = make_project(tmp_path)
+    captured: dict = {}
+    monkeypatch.setattr(main_mod, "run_all_scanners",
+                        _fake_run_all_scanners(captured))
+    assert main_mod.main(["scan", str(root)]) == 0
+    assert captured["semgrep_targets"] is None
+    data1 = _latest_assessment(root)
+    assert data1["scan_mode"] == "full"
+    assert data1["change_summary"]["fallback_reason"] == "no-prior-state"
+    assert (root / ".vulnora" / "state.json").is_file()
+    assert (root / ".vulnora" / "history.json").is_file()
+    # Modify one file -> scoped Semgrep on exactly that file.
+    (root / "lib" / "a.ts").write_text("export const x = 2;\n")
+    assert main_mod.main(["scan", str(root)]) == 0
+    assert captured["semgrep_targets"] == ["lib/a.ts"]
+    data2 = _latest_assessment(root)
+    assert data2["scan_mode"] == "incremental"
+    assert data2["change_summary"]["added"] == []
+    assert data2["change_summary"]["modified"] == ["lib/a.ts"]
+    assert data2["change_summary"]["fallback_full_scan"] is False
+    assert data2["previous_assessment_id"] == data1["id"]
+    # Tampered pack hash -> full scan with the audit fallback reason.
+    monkeypatch.setattr(main_mod, "_semgrep_audit_ok", lambda rules_dir: False)
+    (root / "lib" / "a.ts").write_text("export const x = 3;\n")
+    assert main_mod.main(["scan", str(root)]) == 0
+    assert captured["semgrep_targets"] is None
+    data3 = _latest_assessment(root)
+    assert data3["scan_mode"] == "full"
+    assert data3["change_summary"]["fallback_reason"] == "semgrep-scope-audit"
+
+
+def test_cmd_scan_corrupt_state_falls_back_to_full(tmp_path, monkeypatch):
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
+    root = make_project(tmp_path)
+    monkeypatch.setattr(main_mod, "run_all_scanners",
+                        _fake_run_all_scanners({}))
+    assert main_mod.main(["scan", str(root)]) == 0
+    (root / ".vulnora" / "state.json").write_text("{corrupt")
+    assert main_mod.main(["scan", str(root)]) == 0
+    data = _latest_assessment(root)
+    assert data["scan_mode"] == "full"
+    assert data["change_summary"]["fallback_reason"] == "corrupt-state"
+    assert data["change_summary"]["added"] == []
+
+
+# --- Real fixture: warm scan + delete-a-secret resolution ---------------------
+def test_warm_scan_all_existing_first_seen_preserved(tmp_path, monkeypatch):
+    """Second scan on the vulnerable fixture: observed findings all
+    existing (0 new), first_seen preserved; the stale backfilled pile
+    (110 - 54) resolves under full coverage."""
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
+    with fixture_copy(tmp_path) as copy:
+        assert main_mod.main(["scan", str(copy)]) == 0
+        with history_mod.acquire_history_lock(copy):
+            h1, _ = history_mod.load_history(copy)
+        first_seen = {fid: rec["first_seen"] for fid, rec in h1["findings"].items()}
+        assert main_mod.main(["scan", str(copy)]) == 0
+        data = _latest_assessment(copy)
+        assert data["summary"]["total"] == 54
+        ls = data["lifecycle_summary"]
+        assert ls["new"] == 0 and ls["existing"] == 54
+        assert ls["resolved"] == len(h1["findings"]) - 54  # stale pile reconciles
+        assert ls["reappeared"] == 0
+        with history_mod.acquire_history_lock(copy):
+            h2, _ = history_mod.load_history(copy)
+        for fid, seen in first_seen.items():
+            if fid in {f["id"] for f in data["findings"]}:
+                assert h2["findings"][fid]["first_seen"] == seen
+
+
+def test_delete_secret_file_resolves_its_findings(tmp_path, monkeypatch):
+    """Deleting .env.local from a COPY of the fixture resolves exactly
+    the findings whose asset is .env.local (and nothing else)."""
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
+    with fixture_copy(tmp_path) as copy:
+        assert main_mod.main(["scan", str(copy)]) == 0
+        data1 = _latest_assessment(copy)
+        env_ids = {f["id"] for f in data1["findings"] if f["asset"] == ".env.local"}
+        assert len(env_ids) >= 1
+        (copy / ".env.local").unlink()
+        assert main_mod.main(["scan", str(copy)]) == 0
+        data2 = _latest_assessment(copy)
+        assert data2["summary"]["total"] == 54 - len(env_ids)
+        resolved_ids = {f["id"] for f in data2.get("resolved", [])}
+        assert env_ids <= resolved_ids
+        assert data2["lifecycle_summary"]["new"] == 0

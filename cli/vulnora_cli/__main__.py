@@ -19,12 +19,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from vulnora_cli.cache import CACHE_DISABLED, Cache, build_cache_keys
+from vulnora_cli import history as history_mod
+from vulnora_cli import state as state_mod
+from vulnora_cli.cache import CACHE_DISABLED, Cache, build_cache_keys, hash_dir_files
 from vulnora_cli.checks_nextjs_supabase import run_checks
 from vulnora_cli.discovery import discover
 from vulnora_cli.normalize import dedupe, sort_findings
@@ -37,9 +41,25 @@ from vulnora_cli.scanners import (
 from vulnora_cli.store import list_assessments, load_assessment, save_assessment
 
 RULES_DIR = Path(__file__).resolve().parents[2] / "rules"
+FILE_LOCALITY_AUDIT = RULES_DIR / "FILE-LOCALITY-AUDIT.md"
 
 ISOLATION_WARNING = ("WARNING: Scanner isolation is NOT implemented in this prototype. "
                      "Do not scan arbitrary untrusted repositories.")
+
+
+def _semgrep_audit_ok(rules_dir: Path) -> bool:
+    """D6 gate: scoped Semgrep only when the rule pack matches the hash
+    recorded in rules/FILE-LOCALITY-AUDIT.md (pack-hash: <sha256>).
+    A missing audit file, an unparsable hash, or any pack change forces
+    a full Semgrep scan until the audit is re-run and re-recorded."""
+    try:
+        text = (Path(rules_dir) / "FILE-LOCALITY-AUDIT.md").read_text()
+    except OSError:
+        return False
+    m = re.search(r"pack-hash:\s*([0-9a-f]{64})", text)
+    if not m:
+        return False
+    return m.group(1) == hash_dir_files(Path(rules_dir))
 
 
 def _print_cache_info(cache: Cache) -> None:
@@ -90,6 +110,36 @@ def cmd_scan(args) -> int:
     print(f"Temp directory: {tmp_choice.path} ({tmp_choice.source})")
     total_timeout = resolve_scan_timeout(getattr(args, "scan_timeout", None))
     wanted = set(args.scanners.split(",")) if args.scanners else {"gitleaks", "semgrep", "trivy", "osv-scanner"}
+    # Phase 4: project identity (D1) and the change-detection baseline
+    # (§8). The snapshot is taken BEFORE the scanners run; the scanners
+    # only write under .vulnora/, which discovery skips, so the tree
+    # they see is the tree snapshotted here.
+    project_id = history_mod.project_id_for(root)
+    change_summary: dict = {"added": [], "modified": [], "deleted": [],
+                            "renamed": [], "scanners_invalidated": [],
+                            "fallback_full_scan": False, "fallback_reason": None}
+    prev_state = None
+    try:
+        prev_state, state_status = state_mod.load_state(root)
+    except Exception:
+        prev_state, state_status = None, "corrupt"
+    fallback_reason: str | None = None
+    if prev_state is None:
+        fallback_reason = ("no-prior-state" if state_status == "missing"
+                           else "corrupt-state")
+    elif prev_state.get("project_id") != project_id:
+        fallback_reason = "project-identity-mismatch"
+    current_snapshot: dict[str, str] | None = None
+    if fallback_reason is None:
+        try:
+            current_snapshot = state_mod.snapshot(root)
+        except OSError:
+            fallback_reason = "hashing-failure"
+    if fallback_reason is None and prev_state is not None and current_snapshot is not None:
+        change_summary.update(state_mod.diff(prev_state["files"], current_snapshot))
+    if fallback_reason is not None:
+        change_summary["fallback_full_scan"] = True
+        change_summary["fallback_reason"] = fallback_reason
     # Vulnora-owned checks (always run for Next.js/Supabase projects) run as
     # a fifth task in the same pool — pure local file reads, safe to parallelise.
     extra_tasks = {}
@@ -102,18 +152,43 @@ def cmd_scan(args) -> int:
     # --no-cache disables reads AND writes for this scan.
     cache_keys = build_cache_keys(root, RULES_DIR, disc, _cache) \
         if _cache.enabled else {}
+    # Keep the pre-scoping keys for state.json: the scoped run still
+    # used the rules, and state records the run's inputs.
+    cache_keys_for_state = dict(cache_keys)
+    # Phase 4 (D6): scoped Semgrep ONLY if all of: no fallback, the
+    # audited rule pack is unchanged, and changed+added files are
+    # non-empty. Scoped targets are the changed + added files
+    # (repo-relative). Otherwise Semgrep runs full. An audit failure is
+    # itself a full-scan fallback (reason "semgrep-scope-audit", §14f).
+    semgrep_targets: list[str] | None = None
+    if fallback_reason is None:
+        changed_added = sorted(set(change_summary["added"]) | set(change_summary["modified"]))
+        if not changed_added:
+            pass  # nothing changed: full Semgrep (usually a cache hit)
+        elif not _semgrep_audit_ok(RULES_DIR):
+            change_summary["fallback_full_scan"] = True
+            change_summary["fallback_reason"] = "semgrep-scope-audit"
+        elif "semgrep" in wanted:
+            semgrep_targets = changed_added
+            cache_keys["semgrep"] = None  # scoped results are never cached
     # Phase 1: scanners run concurrently (ThreadPoolExecutor; the work is in
     # subprocesses). Results come back in canonical scanner order, so dedupe()
     # sees the same input order as the old sequential run. One failed scanner
     # records its error status and yields [], never cancelling the others.
     # Phase 2: results are structured ScannerResults; a cumulative deadline
     # terminates still-running scanner process groups (see scanners.py).
+    # semgrep_targets is passed only when set, so the run_all_scanners
+    # call seam keeps its old signature for the common (full) path.
+    scan_kwargs: dict = {}
+    if semgrep_targets is not None:
+        scan_kwargs["semgrep_targets"] = semgrep_targets
     results = run_all_scanners(
         root, RULES_DIR, wanted=wanted,
         max_workers=resolve_max_workers(getattr(args, "max_workers", None)),
         extra_tasks=extra_tasks, tmpdir=tmp_choice.path,
         total_timeout=total_timeout,
-        cache=_cache, cache_keys=cache_keys)
+        cache=_cache, cache_keys=cache_keys,
+        **scan_kwargs)
     findings = []
     failed = []
     cache_summary: dict[str, list[str] | bool] = {"hit": [], "miss": [],
@@ -125,6 +200,8 @@ def cmd_scan(args) -> int:
             line = f"  {name}: {len(r.findings)} findings ({r.status_string()})"
             if r.cached:
                 line += " [cached]"
+            if r.scoped:
+                line += " [scoped]"
             if r.retries:
                 line += f" [retries: {r.retries}]"
             line += f" [{r.duration_s:.1f}s]"
@@ -136,12 +213,56 @@ def cmd_scan(args) -> int:
     if _cache.enabled:
         print("Cache: " + ", ".join(
             f"{len(cache_summary[s])} {s}" for s in ("hit", "miss", "invalidated")))
+    # Scanners whose cache entry was invalidated this run (§8).
+    change_summary["scanners_invalidated"] = sorted(
+        n for n, r in results.items() if r.cache_status == "invalidated")
     findings = sort_findings(dedupe(findings))
     status_strings = {n: r.status_string() for n, r in results.items()}
     details = {n: r.to_dict() for n, r in results.items()}
+    # Phase 4: lifecycle/history under the history lock (apply_scan
+    # handles backfill / corrupt-history recovery / project-id mismatch
+    # and returns the enriched findings, the resolved array, and the
+    # lifecycle summary). `wanted` for coverage is the requested
+    # scanners plus vulnora-check when it ran (the --scanners filter
+    # never names it, but it always runs whole when applicable).
+    aid = uuid.uuid4().hex[:12]
+    coverage_wanted = set(wanted)
+    if "vulnora-check" in results:
+        coverage_wanted.add("vulnora-check")
+    scan = history_mod.apply_scan(root, project_id, aid, findings, results,
+                                  coverage_wanted, semgrep_targets)
+    for warning in scan["warnings"]:
+        print(f"WARNING: {warning}")
+    semgrep_scoped = bool(semgrep_targets) and "semgrep" in results \
+        and bool(results["semgrep"].scoped)
+    scan_mode = "incremental" if semgrep_scoped else "full"
+    if scan["recovery_happened"]:
+        # Corrupt history falls back to full-scan semantics (§14c);
+        # the assessment records "full" with the reason set.
+        scan_mode = "full"
+        if not change_summary["fallback_full_scan"]:
+            change_summary["fallback_full_scan"] = True
+            change_summary["fallback_reason"] = "corrupt-history"
     data = save_assessment(root, disc, findings, status_strings, target=str(root),
                            scanner_details=details, incomplete_scanners=failed,
-                           cache_summary=cache_summary)
+                           cache_summary=cache_summary, aid=aid,
+                           project_id=project_id, assessment_type="repository",
+                           previous_assessment_id=scan["previous_assessment_id"],
+                           scan_mode=scan_mode, change_summary=change_summary,
+                           lifecycle_summary=scan["lifecycle_summary"],
+                           resolved=scan["resolved"],
+                           history_recovery=scan["history_recovery"])
+    # Phase 4: state.json is written AFTER a successful assessment save
+    # (exit 0 or 3 — this point is only reached on those paths), under
+    # the history lock. A state-save failure warns but never fails the
+    # scan; the next run simply falls back to a full scan.
+    try:
+        new_state = state_mod.build_state(root, project_id, aid, cache_keys_for_state, disc)
+        with history_mod.acquire_history_lock(root):
+            state_mod.save_state(root, new_state)
+    except Exception as e:
+        print(f"WARNING: could not write state.json ({e}); next scan will "
+              f"fall back to a full scan.")
     by_sev = data["summary"]["by_severity"]
     summary = (f"Assessment {data['id']}: {len(findings)} findings "
                f"(critical={by_sev['critical']} high={by_sev['high']} medium={by_sev['medium']} low={by_sev['low']} info={by_sev['info']})")
@@ -153,9 +274,40 @@ def cmd_scan(args) -> int:
         print(summary + f" — PARTIAL: {', '.join(failed)} failed")
     else:
         print(summary)
+    ls = scan["lifecycle_summary"]
+    print(f"Lifecycle: new={ls['new']} existing={ls['existing']} "
+          f"resolved={ls['resolved']} reappeared={ls['reappeared']} "
+          f"coverage_gap={ls['coverage_gap']} (scan_mode={scan_mode})")
+    if scan["history_recovery"]:
+        print(f"WARNING: history recovery: {scan['history_recovery']['warning']}")
     print(f"Stored: {root}/.vulnora/assessments/{data['id']}.json")
     if failed and not getattr(args, "no_fail_on_error", False):
         return 3
+    return 0
+
+
+def cmd_history_acknowledge_recovery(args) -> int:
+    """vulnora history acknowledge-recovery — the narrow exception to
+    PATCH-only disposition writes (§7.3/§14d).
+
+    PATCH is the ordinary disposition write path; this command exists
+    exclusively to explicitly recover an unrecoverable "unknown"
+    disposition after corrupt-history recovery; it is not a general
+    status-management command; all ordinary disposition changes go
+    through PATCH.
+    """
+    root = Path(args.project).resolve()
+    try:
+        record = history_mod.acknowledge_recovery(
+            root, args.finding, args.status)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:
+        print(f"error: could not acknowledge recovery: {e}", file=sys.stderr)
+        return 2
+    print(f"Recovery acknowledged for finding {args.finding}: disposition "
+          f"set to {record['disposition']} (was 'unknown').")
     return 0
 
 
@@ -203,6 +355,21 @@ def main(argv=None) -> int:
     s.set_defaults(fn=cmd_scan)
     r = sub.add_parser("report"); r.add_argument("assessment"); r.add_argument("--project", required=True); r.set_defaults(fn=cmd_report)
     v = sub.add_parser("serve"); v.add_argument("--port", type=int, default=8000); v.set_defaults(fn=cmd_serve)
+    # Phase 4 (§7.3/§14d): the single narrow CLI exception to PATCH-only
+    # disposition writes. PATCH is the ordinary disposition write path;
+    # this command exists exclusively to explicitly recover an
+    # unrecoverable "unknown" disposition after corrupt-history recovery;
+    # it is not a general status-management command; all ordinary
+    # disposition changes go through PATCH.
+    h = sub.add_parser("history", description="History recovery operations. PATCH is the ordinary disposition write path; 'history acknowledge-recovery' exists exclusively to explicitly recover an unrecoverable 'unknown' disposition after corrupt-history recovery; it is not a general status-management command; all ordinary disposition changes go through PATCH.")
+    hsub = h.add_subparsers(dest="history_cmd", required=True)
+    ha = hsub.add_parser("acknowledge-recovery", description="Explicitly re-set an unrecoverable 'unknown' disposition after corrupt-history recovery. PATCH is the ordinary disposition write path; this command exists exclusively to explicitly recover an unrecoverable 'unknown' disposition after corrupt-history recovery; it is not a general status-management command; all ordinary disposition changes go through PATCH.")
+    ha.add_argument("--project", required=True, help="project root path")
+    ha.add_argument("--finding", required=True, help="finding id (16 hex characters)")
+    ha.add_argument("--status", required=True,
+                    choices=["acknowledged", "false-positive", "resolved", "open"],
+                    help="disposition to set (never 'unknown')")
+    ha.set_defaults(fn=cmd_history_acknowledge_recovery)
     args = p.parse_args(argv)
     return args.fn(args)
 

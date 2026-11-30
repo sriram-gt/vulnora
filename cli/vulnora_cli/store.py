@@ -26,8 +26,17 @@ def save_assessment(project: Path, discovery: Discovery, findings: list[Finding]
                     scanner_status: dict[str, str], target: str,
                     scanner_details: dict[str, dict] | None = None,
                     incomplete_scanners: list[str] | None = None,
-                    cache_summary: dict | None = None) -> dict:
-    aid = uuid.uuid4().hex[:12]
+                    cache_summary: dict | None = None,
+                    aid: str | None = None,
+                    project_id: str | None = None,
+                    assessment_type: str = "repository",
+                    previous_assessment_id: str | None = None,
+                    scan_mode: str = "full",
+                    change_summary: dict | None = None,
+                    lifecycle_summary: dict | None = None,
+                    resolved: list[Finding] | None = None,
+                    history_recovery: dict | None = None) -> dict:
+    aid = aid or uuid.uuid4().hex[:12]
     now = datetime.now(timezone.utc).isoformat()
     # Defence-in-depth: re-redact every finding before it is written,
     # so a scanner that returns a raw secret in a field the runners did
@@ -62,6 +71,25 @@ def save_assessment(project: Path, discovery: Discovery, findings: list[Finding]
     # from the cache. A reader that does not understand it is unaffected.
     if cache_summary is not None:
         data["cache"] = cache_summary
+    # Phase 4 (additive, §5.1/§14a): project identity, lifecycle and
+    # recovery context. summary.total still counts observed findings
+    # ONLY — the resolved array is separate and never counted.
+    if project_id is not None:
+        data["project_id"] = project_id
+    data["assessment_type"] = assessment_type
+    # Null on first scan / after backfill (§14a) — always written, so a
+    # reader can distinguish "first scan" from "field absent".
+    data["previous_assessment_id"] = previous_assessment_id
+    data["scan_mode"] = scan_mode
+    if change_summary is not None:
+        data["change_summary"] = change_summary
+    if lifecycle_summary is not None:
+        data["lifecycle_summary"] = lifecycle_summary
+    if resolved is not None:
+        data["resolved"] = [redact_finding_dict(f.model_dump(mode="json"))
+                            for f in resolved]
+    if history_recovery is not None:
+        data["history_recovery"] = history_recovery
     path = assessment_dir(project) / f"{aid}.json"
     path.write_text(json.dumps(data, indent=2))
     return data
@@ -78,7 +106,19 @@ def load_assessment(project: Path, aid: str) -> dict | None:
     if not p.exists():
         return None
     data = json.loads(p.read_text())
-    return redact_finding_dict(data)
+    # Re-redact ONLY the payloads that can carry a secret (findings,
+    # resolved, scanner_details, history_recovery). Whole-dict
+    # redaction destroys long filesystem paths — the generic
+    # high-entropy rule treats a long '/'-separated path as a token
+    # whenever it contains a digit — and the 64-hex project_id, so a
+    # `vulnora report` on such a project came out with both `project`
+    # and `project_id` destroyed. Mirrors
+    # server.db.redact_assessment_payload.
+    out = dict(data)
+    for key in ("findings", "resolved", "scanner_details", "history_recovery"):
+        if key in data and data[key] is not None:
+            out[key] = redact_finding_dict(data[key])
+    return out
 
 
 def list_assessments(project: Path) -> list[dict]:

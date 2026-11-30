@@ -40,7 +40,17 @@ the frozen prototype plan; this file is the forward plan.
   - Implementation: new `cli/vulnora_cli/cache.py` (`Cache`, `CacheKey`, `build_cache_keys`, content hashing, atomic writes + flock, versions cache, Trivy DB metadata, OSV TTL); `ScannerResult` gains `cached`/`cache_status`/`cache_key`; `run_all_scanners` gains `cache`/`cache_keys` (lookup-before-run, store-only-on-`ok`); `save_assessment` gains an additive `cache` summary; CLI gains `--no-cache`, `--clear-cache`, `--cache-info`. OSV TTL default 24 h (`VULNORA_OSV_CACHE_TTL_HOURS`); Trivy DB `UpdatedAt` is part of the key (no caching at all when DB metadata is unreadable).
   - Known limitations: orphaned entries accumulate until `--clear-cache`/`cleanup()`; a cache hit bypasses the binary-availability check only in the sense that a *valid* entry is served — a missing binary changes the version component, so it invalidates instead (verified); retry classification and the `/tmp` notes from Phase 2 still apply.
 - **Corrected baselines going forward:** vulnerable **54 (8/21/21/4)**, clean **0**, tests **138 passed** (was 96 before Phase 3).
-- **Phase 4 — NOT STARTED.** Awaiting explicit user approval. Nothing in this update changes the roadmap or audit findings below; only the status and the Phase 1–3 sections carry completion notes.
+- **Phase 4 — COMPLETE.** Implemented and validated 2026-11-30 on branch `feature/incremental-scanning`; implementation authorized by the user after approval of the revised design (audit `PLAN-PHASE4-AUDIT.md`, 2,077 lines, §14 governs; decisions D1–D8, corrections A–E, clarifications C1–C3). Actual results:
+  - Tests: **226 passed, 0 failed** (`pytest tests/ -q`, 138 pre-existing + 88 new: 29 in `tests/test_history.py`, 19 in `tests/test_incremental.py`, 15 in `tests/test_recovery.py`, 25 in `tests/test_server_phase4.py`).
+  - Vulnerable fixture: **54 findings (8/21/21/4)**, clean fixture: **0 findings** — identical in cold, warm, `--no-cache`, and every invalidation scenario. First Phase 4 scan on a project with existing assessments: **new=0, existing=54** (backfill from the 66-assessment pile; `first_seen` preserved from the earliest assessment). Warm repeat: 54 existing, 0 new, 5 cache hits.
+  - Benchmarks (wall clock, Trivy DB warm, real CLI): vulnerable cold **4.33 s** → warm **0.29 s** (~15×); clean cold **3.76 s** → warm **0.25 s**; `--no-cache` vulnerable 3.67 s. One-file-change incremental scan 3.49 s — Phase 4's primary value is history, not speed: Gitleaks/Trivy/OSV still run full (only Semgrep scopes), so the incremental win is bounded by the full-run scanners, exactly as the audit predicted (§9, §12).
+  - 12 fixture scenarios verified end-to-end (incremental vs fresh full-scan equivalence wherever complete coverage is claimed): initial full scan (54, backfilled as existing); repeat unchanged (54 existing, first_seen verbatim); modify one source file (incremental, Semgrep scoped, line-shifted finding carries `possible_previous_id`, old id resolves, diff vs full = exactly the 1 out-of-scope Semgrep finding); add a file (new eval finding detected; diff vs full = exactly the 2 out-of-scope Semgrep findings); delete a file (deleted file's 3 history records all resolve — empty Semgrep target set falls back to a full Semgrep run); modify lockfile (dependency findings identical; diff vs full = exactly the 2 out-of-scope Semgrep findings); modify a rule (pack-hash mismatch → full Semgrep, `fallback_reason="semgrep-scope-audit"`); change a custom check (findings identical); scanner failure (Gitleaks removed → exit 3, findings preserved, nothing resolved); incomplete assessment (`--scan-timeout 1 --no-cache` → exit 3, 0 resolved, 96 coverage gaps); revert a changed file (old finding reappears); reintroduce a resolved finding (2 reappeared).
+  - Server verified live: `POST /api/scans` on a vulnerable copy returns 54, `partial: false`; PATCH `.../status` → 200, disposition `acknowledged` in `history.json` and SQLite, consistency check reports consistent; rescan preserves the disposition in the new assessment and in the old assessment view (project-level overlay). Dashboard build passes.
+  - **Real bugs found and fixed during testing:** (1) `save_history` initially re-redacted the whole history dict — the generic hex-token pattern destroyed the 64-hex `project_id`, breaking D1 identity on the next load. Fixed: redact findings only, never the header. (2) The server's `save_assessment`/`_validate_assessment` redacted the whole assessment dict, so a digit-containing `project` path (e.g. `/tmp/p4srv`) became `***REDACTED***` and PATCH returned 503 "project directory absent". Fixed by redacting only the secret-carrying payloads (`findings`, `resolved`, `scanner_details`, `history_recovery`) via `db.redact_assessment_payload`. Both fixes have regression tests.
+  - **Spec-grounded findings (not deviations):** backfill unions all accumulated assessments, so history carries **110 records** for the vulnerable fixture (56 stale records from older lockfile/DB states resolve on the next full-coverage scan, per rule 4 — the second scan shows `resolved=56`); corrupt-history recovery resolves nothing by design (§5.2); a deleted file's Semgrep findings resolve because an empty target set falls back to a full Semgrep run; an incremental scan legitimately observes fewer findings than a full scan (out-of-scope Semgrep findings stay `existing` with `coverage_gap`, never resolved).
+  - Implementation: new `cli/vulnora_cli/history.py` (`project_id_for`, `acquire_history_lock` on stable `.vulnora/history.lock`, checksum, backfill, corrupt-history recovery, lifecycle engine, `acknowledge_recovery`), new `cli/vulnora_cli/state.py` (content-hash snapshot/diff, `state.json`); `Finding` gains `lifecycle`/`disposition`/`disposition_unrecoverable`/`sources`/`possible_previous_id`/`reappeared_despite_manual_resolution` (all declared Pydantic fields; `dedupe()` populates `sources` as the sorted union); `ScannerResult.scoped`, `run_semgrep(targets=…)`, scoped Semgrep only when the rule-pack audit passes (`rules/FILE-LOCALITY-AUDIT.md`, pack hash `089707b6…08ffe`, all 5 rules file-local); server migrations 1–8 with `schema_version`, `projects`, `finding_history`, PATCH endpoint (403/409/503/200 in the §7.3 order), `GET`/`POST /api/projects/{id}/history-consistency`, `list_findings` ordered by `created_at`, disposition overlay in finding views.
+  - Known limitations: the `/tmp` 512 MB tmpfs leaves ~11 MB above the 500 MB pre-flight floor (tests set `VULNORA_MIN_TMP_MB=10` where needed; the full suite also passes without the override when /tmp is clean); backfill timestamps are historical approximations; a cache hit bypasses the binary only when the key matches (missing binary invalidates); the dashboard does not yet surface lifecycle/disposition (Phase 8).
+- **Corrected baselines going forward:** vulnerable **54 (8/21/21/4)**, clean **0**, tests **226 passed** (was 138 before Phase 4).
 
 ## Phase 0 baselines (measured 2026-11-30, this audit)
 
@@ -513,25 +523,38 @@ under `.vulnora/`), `discovery.py` (input hashing).
 
 **Depends on:** Phases 1–2. **Blocks:** Phase 4.
 
-## Phase 4 — Incremental scanning
+## Phase 4 — Incremental scanning (COMPLETE 2026-11-30)
 
 **Goal:** rescan only what changed; findings persist across runs.
+Implemented per `PLAN-PHASE4-AUDIT.md` §14 (D1–D8, corrections A–E,
+clarifications C1–C3); see the status entry above for measured
+results (226 tests, 54/0 baselines, 12 scenarios, benchmarks).
 
-**Files:** `store.py` (stable finding identity across runs),
-`normalize.py` (`first_seen`/`last_seen` spanning runs),
-`discovery.py` (changed-file detection), `server/db.py` (status
-transitions).
+**Files:** `cli/vulnora_cli/history.py` (new: project identity,
+stable `history.lock`, checksum, backfill, corrupt-history recovery,
+lifecycle engine, `acknowledge_recovery`), `cli/vulnora_cli/state.py`
+(new: content-hash snapshot/diff, `state.json`),
+`cli/vulnora_cli/normalize.py` (new `Finding` fields + `sources`
+via `dedupe()`), `cli/vulnora_cli/scanners.py` (scoped Semgrep),
+`cli/vulnora_cli/store.py` (additive Phase 4 assessment fields),
+`cli/vulnora_cli/__main__.py` (scan wiring, `history
+acknowledge-recovery`), `rules/FILE-LOCALITY-AUDIT.md` (Semgrep
+file-locality audit: all 5 rules file-local, SCOPED-OK),
+`server/db.py` (migrations 1–8, `finding_history`, import merge,
+ordering fix, disposition overlay), `server/app.py` (PATCH endpoint,
+history-consistency GET/POST), `tests/test_history.py`,
+`tests/test_incremental.py`, `tests/test_recovery.py`,
+`tests/test_server_phase4.py`.
 
-**Work:**
-- Stable assessment identity per project (not a new random id per
-  run) and cross-run finding history: `first_seen` preserved,
-  `last_seen` updated, findings absent in a rescan marked
-  `resolved` (not deleted) — fixes A3.
-- Changed-file detection (git status / mtime + content hash) to
-  select which scanners need a full run vs. a scoped run; fall
-  back to full scan when the change set can't be determined.
-- Human-set finding status (`acknowledged` / `false-positive` /
-  `resolved`) survives rescans (schema already has `status`).
+**Work done:**
+- Deterministic project identity `sha256("vulnora-project-v1|repository|" + resolved path)` (D1); different paths are different identities, never merged, no auto-rebind on move/copy (adoption is a future phase).
+- Cross-run finding history in `.vulnora/history.json`: `first_seen` preserved, `last_seen` updated, absent findings marked `resolved` (never deleted) — fixes A3; lifecycle (`new`/`existing`/`resolved`/`reappeared`) separate from human disposition (project-level, survives rescans, scans never overwrite it).
+- First-scan backfill from existing assessment JSONs (correction B): the 54 vulnerable-fixture findings appear as `existing`, not new.
+- Content-hash changed-file detection (no mtime shortcut, Git optional, never authoritative); full-scan fallback on any uncertainty; scoped Semgrep only when the audited rule pack is unchanged (D6), never cached, never resolving outside the target set; Gitleaks/Trivy/OSV full-run-or-cache; checks always full.
+- Strict safe resolution (§14e): only `ok` coverage resolves, per scanner in `sources`; failed/timeout/invalid/unavailable/not-applicable/omitted/out-of-scope findings never resolve (coverage_gap instead).
+- Corrupt-history recovery (C2): corrupt file preserved as `history.json.corrupt.<timestamp>`, recoverable dispositions restored verbatim, unrecoverable marked `"unknown"` (never silently reset to `open`), PATCH on them returns 409, explicit `vulnora history acknowledge-recovery` is the only recovery path.
+- Server mirror-on-import (D4): `history.json` authoritative, SQLite a projection; idempotent, out-of-order-safe imports; PATCH in the §7.3 order (403/409/503/200) with the stable lock; `history_checksum` crash detection + repair via the consistency endpoint.
+- **§7.3 wording fix (Stage 0):** the audit said both "PATCH is the only writer of disposition / no new CLI status command" and defined `acknowledge-recovery`. Clarified (audit only, architecture unchanged): PATCH is the ordinary write path; `acknowledge-recovery` is a narrowly scoped exception exclusively for `unknown` dispositions.
 
 **Depends on:** Phases 2–3. **Blocks:** Phases 5, 7 (risk engine
 needs finding history).

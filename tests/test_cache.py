@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -179,6 +180,36 @@ def test_trivy_not_cached_when_db_metadata_unavailable(tmp_path, monkeypatch):
     c = Cache(root)
     monkeypatch.setattr(cache_mod, "get_trivy_db_metadata", lambda: None)
     keys = build_cache_keys(root, RULES, discover(root), c)
+    assert keys["trivy"] is None
+    assert keys["gitleaks"] is not None
+
+
+def test_trivy_db_corrupt_metadata_disables_cache(tmp_path, monkeypatch):
+    """§2 (review): a present-but-corrupt Trivy DB metadata file must
+    refuse caching outright. The first existing metadata file is
+    authoritative for the DB Trivy will use, so it must not fall
+    through to another location's metadata or to a possibly-stale
+    `trivy version` line — even one that reports an UpdatedAt."""
+    root = make_project(tmp_path)
+    dbdir = tmp_path / "trivy-cache" / "db"
+    dbdir.mkdir(parents=True)
+    (dbdir / "metadata.json").write_text("{corrupt json")
+    monkeypatch.setenv("TRIVY_CACHE_DIR", str(tmp_path / "trivy-cache"))
+    monkeypatch.setattr(cache_mod, "resolve_tool", lambda name: "/bin/true")
+    real_run = cache_mod.subprocess.run
+
+    def _fake_run(cmd, *a, **k):
+        # Only `trivy version` is faked (stale UpdatedAt); anything else
+        # runs for real, so version probing for other scanners is unaffected.
+        if cmd and "version" in cmd:
+            return SimpleNamespace(
+                stdout="Version: 0.1.0\nUpdatedAt: 2020-01-01T00:00:00Z\n",
+                stderr="")
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(cache_mod.subprocess, "run", _fake_run)
+    assert cache_mod.get_trivy_db_metadata() is None
+    keys = build_cache_keys(root, RULES, discover(root), Cache(root))
     assert keys["trivy"] is None
     assert keys["gitleaks"] is not None
 
