@@ -90,9 +90,11 @@ def test_cli_scan_prints_isolation_warning(monkeypatch, tmp_path, capsys):
 
     # Phase 1: scanners run behind run_all_scanners, not as four separate
     # imports in __main__ — patch that seam instead (same behaviour pinned).
+    # Phase 2: run_all_scanners returns {name: ScannerResult}; no scanners
+    # means no failures, so the scan still exits 0.
     monkeypatch.setattr(cli_main, "run_all_scanners",
                         lambda root, rules, wanted=None, max_workers=None,
-                        extra_tasks=None: ({}, {}))
+                        extra_tasks=None, tmpdir=None, total_timeout=None: {})
     rc = cli_main.main(["scan", str(tmp_path)])
     assert rc == 0
     assert WARNING in capsys.readouterr().out

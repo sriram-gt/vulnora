@@ -21,7 +21,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
 
 from vulnora_cli import scanners
 from vulnora_cli.normalize import Confidence, Finding, Provenance, Severity, dedupe
-from vulnora_cli.scanners import CANONICAL_ORDER, SCANNER_SPECS, run_all_scanners, resolve_max_workers
+from vulnora_cli.scanners import (
+    CANONICAL_ORDER, SCANNER_SPECS, ScannerResult, run_all_scanners,
+    resolve_max_workers,
+)
+
+
+def _results_maps(results):
+    """Split {name: ScannerResult} into the old (findings, status-string) maps."""
+    findings = {n: r.findings for n, r in results.items()}
+    status = {n: r.status_string() for n, r in results.items()}
+    return findings, status
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO / "fixtures" / "vulnerable-nextjs-supabase"
@@ -54,16 +64,18 @@ class _Tracker:
             self.current -= 1
 
 
-def _sleepy_runner(name, tracker, delay, findings=None, status="ok", fail=None):
-    # Signature matches the spec lambdas (root) and the direct semgrep call
-    # (root, rules_dir): accept both.
-    def run(root, rules_dir=None):
+def _sleepy_runner(name, tracker, delay, findings=None, status="ok", detail="", fail=None):
+    # Signature matches the spec runners (root, rules_dir, tmpdir,
+    # deadline): accept all, ignore the extras. Returns ScannerResult
+    # (Phase 2); `status` is a canonical status, `detail` its detail.
+    def run(root, rules_dir=None, tmpdir=None, deadline=None):
         tracker.enter(name)
         try:
             time.sleep(delay)
             if fail is not None:
                 raise fail
-            return list(findings or []), status
+            return ScannerResult(findings=list(findings or []),
+                                 status=status, detail=detail)
         finally:
             tracker.exit(name)
     return run
@@ -91,7 +103,7 @@ def patched_scanners(monkeypatch):
 def test_scanners_run_in_parallel(patched_scanners):
     tracker = patched_scanners
     start = time.perf_counter()
-    findings, status = run_all_scanners(ROOT, RULES, max_workers=4)
+    findings, status = _results_maps(run_all_scanners(ROOT, RULES, max_workers=4))
     elapsed = time.perf_counter() - start
     # Sequential would take ~4 x 0.3 = 1.2 s; parallel must be well under that.
     assert elapsed < 0.9, f"scanners did not overlap: {elapsed:.2f}s for 4 x 0.3s runners"
@@ -123,11 +135,12 @@ def test_one_scanner_failure_does_not_kill_assessment(monkeypatch):
                         _sleepy_runner("semgrep", tracker, 0.0,
                                        [_finding("rule-1", asset="a.ts", line=5, scanner="semgrep")]))
     monkeypatch.setattr(scanners, "run_trivy",
-                        _sleepy_runner("trivy", tracker, 0.0, status="error: simulated trivy failure"))
+                        _sleepy_runner("trivy", tracker, 0.0, status="failed",
+                                       detail="simulated trivy failure"))
     monkeypatch.setattr(scanners, "run_osv",
                         _sleepy_runner("osv-scanner", tracker, 0.0,
                                        [_finding("CVE-2026-0002", scanner="osv-scanner")]))
-    findings, status = run_all_scanners(ROOT, RULES, max_workers=4)
+    findings, status = _results_maps(run_all_scanners(ROOT, RULES, max_workers=4))
     # Crashed runner: error status recorded, zero findings — NOT reported clean.
     assert status["gitleaks"].startswith("error:"), status["gitleaks"]
     assert findings["gitleaks"] == []
@@ -155,7 +168,7 @@ def test_canonical_order_despite_completion_order(monkeypatch):
                                        [_finding(title="trivy jwt", scanner="trivy", **shared)]))
     monkeypatch.setattr(scanners, "run_semgrep", _sleepy_runner("semgrep", tracker, 0.0))
     monkeypatch.setattr(scanners, "run_osv", _sleepy_runner("osv-scanner", tracker, 0.0))
-    findings, _ = run_all_scanners(ROOT, RULES, max_workers=4)
+    findings, _ = _results_maps(run_all_scanners(ROOT, RULES, max_workers=4))
     combined = []
     for name in CANONICAL_ORDER:
         combined += findings.get(name, [])
@@ -184,7 +197,7 @@ def test_determinism_across_parallel_runs(monkeypatch):
                                        [_finding("CVE-2026-0002", title="o", scanner="osv-scanner")]))
     snapshots = []
     for _ in range(3):
-        findings, status = run_all_scanners(ROOT, RULES, max_workers=4)
+        findings, status = _results_maps(run_all_scanners(ROOT, RULES, max_workers=4))
         combined = []
         for name in CANONICAL_ORDER:
             combined += findings.get(name, [])
@@ -208,14 +221,15 @@ def test_extra_tasks_run_in_pool(monkeypatch):
         tracker.enter("vulnora-check")
         try:
             time.sleep(0.3)
-            return [_finding("VULNORA-NEXTJS-003", asset="lib/x.ts", line=2,
-                             title="checks finding", scanner="vulnora-check")], "ok"
+            return ScannerResult(findings=[_finding("VULNORA-NEXTJS-003", asset="lib/x.ts", line=2,
+                                                    title="checks finding", scanner="vulnora-check")],
+                                 status="ok")
         finally:
             tracker.exit("vulnora-check")
 
     start = time.perf_counter()
-    findings, status = run_all_scanners(ROOT, RULES, max_workers=4,
-                                        extra_tasks={"vulnora-check": checks})
+    findings, status = _results_maps(run_all_scanners(ROOT, RULES, max_workers=4,
+                                                      extra_tasks={"vulnora-check": checks}))
     elapsed = time.perf_counter() - start
     assert elapsed < 1.2, f"checks task did not overlap: {elapsed:.2f}s"
     assert len(findings["vulnora-check"]) == 1
