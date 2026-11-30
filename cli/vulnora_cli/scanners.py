@@ -11,12 +11,56 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from .normalize import Confidence, Evidence, Finding, Provenance, Severity
 from .privacy import redact_secret_value, redact_text
 
 TIMEOUT = 180
+
+# Concurrency: one worker per scanner by default (4 scanners), plus the
+# Vulnora checks task when applicable. Bounded — never unbounded.
+# Precedence: explicit argument > VULNORA_MAX_WORKERS env var > default.
+DEFAULT_MAX_WORKERS = 4
+MAX_WORKERS_LIMIT = 8
+
+
+def resolve_max_workers(explicit: int | None = None) -> int:
+    """Resolve the scanner concurrency limit, clamped to [1, MAX_WORKERS_LIMIT]."""
+    n = DEFAULT_MAX_WORKERS
+    if explicit is not None:
+        try:
+            n = int(explicit)
+        except (TypeError, ValueError):
+            n = DEFAULT_MAX_WORKERS
+    elif os.environ.get("VULNORA_MAX_WORKERS"):
+        try:
+            n = int(os.environ["VULNORA_MAX_WORKERS"])
+        except ValueError:
+            n = DEFAULT_MAX_WORKERS
+    return max(1, min(MAX_WORKERS_LIMIT, n))
+
+
+@dataclass(frozen=True)
+class ScannerSpec:
+    """Per-scanner config (Phase 1): name, runner, timeout.
+
+    Replaces the scattered `if "x" in wanted` blocks and the old
+    SCANNERS dict, which omitted Semgrep (PLAN-PHASES.md A1).
+    Runners take (root, rules_dir) and return (findings, status).
+    """
+    name: str
+    runner: Callable[[Path, Path], tuple[list[Finding], str]]
+    timeout: int = TIMEOUT
+
+
+# Canonical scanner order. dedupe() is first-wins and order-dependent, so
+# parallel results are ALWAYS re-assembled in this order before dedupe —
+# never in completion order — or merged findings would vary run to run.
+CANONICAL_ORDER = ("gitleaks", "semgrep", "trivy", "osv-scanner", "vulnora-check")
 
 
 def _rel(root: Path, path: str) -> str:
@@ -68,21 +112,33 @@ def resolve_tool(name: str) -> str | None:
     return None
 
 
-def _limits():
-    # Best-effort POSIX resource limits for scanner children (no sandbox
-    # in the prototype — see VALIDATION.md). No-op on Windows.
-    try:
-        import resource
-        resource.setrlimit(resource.RLIMIT_CPU, (600, 660))
-        # No RLIMIT_AS: Go scanners (Trivy, Gitleaks, OSV-Scanner) reserve
-        # large virtual address space and are killed by a 2 GB AS cap.
-        # RSS is bounded indirectly by the per-scanner timeout and the
-        # output cap in _run; container isolation is the real fix
-        # (see VALIDATION.md, remaining limitations).
-        resource.setrlimit(resource.RLIMIT_FSIZE, (100 * 1024**2, 100 * 1024**2 + 1024**2))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
-    except Exception:
-        pass
+def _limit_prefix() -> list[str]:
+    """Thread-safe resource limits for scanner children, via prlimit(1).
+
+    WHY prlimit instead of preexec_fn (PLAN-PHASES.md B5): preexec_fn runs
+    Python code in the child between fork() and exec(), which CPython
+    documents as unsafe in a multi-threaded process — fork() in a threaded
+    parent can deadlock on a lock held by another thread. Phase 1 runs
+    scanners from a ThreadPoolExecutor, so preexec_fn had to go. prlimit
+    is a separate exec'd binary that applies the same rlimits to the
+    scanner process, and subprocess.run without preexec_fn uses
+    posix_spawn on Linux, which is thread-safe. Same limits as the old
+    _limits(): CPU 600/660 s, file size 100 MB (+1 MB hard), 256 fds.
+    Fallback: if prlimit is absent, scanners run without rlimits;
+    per-scanner timeouts and the output caps in _run still bound the run.
+    """
+    prlimit = shutil.which("prlimit")
+    if not prlimit:
+        return []
+    return [prlimit,
+            "--cpu=600:660",
+            f"--fsize={100 * 1024**2}:{100 * 1024**2 + 1024**2}",
+            "--nofile=256:256",
+            "--"]
+
+
+# Resolved once at import; prlimit is a fixed system binary.
+_PRLIMIT_PREFIX = _limit_prefix()
 
 
 def _run(cmd: list[str], timeout: int = TIMEOUT):
@@ -102,8 +158,8 @@ def _run(cmd: list[str], timeout: int = TIMEOUT):
         if k in os.environ:
             env[k] = os.environ[k]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           env=env, preexec_fn=_limits)
+        r = subprocess.run(_PRLIMIT_PREFIX + cmd, capture_output=True, text=True,
+                           timeout=timeout, env=env)
         if len(r.stdout) > 20_000_000 or len(r.stderr) > 5_000_000:
             return -3, r.stdout[:20_000_000], "output too large, truncated"
         return r.returncode, r.stdout, r.stderr
@@ -374,5 +430,72 @@ def run_osv(root: Path) -> tuple[list[Finding], str]:
     return findings, "ok"
 
 
-SCANNERS = {"gitleaks": run_gitleaks, "trivy": run_trivy, "osv-scanner": run_osv}
+SCANNER_SPECS = [
+    # All runners resolve via module globals at call time (not bound at
+    # import): tests monkeypatch run_* to inject fakes, and every spec
+    # behaves the same way. Do NOT bind run_semgrep directly here — the
+    # old code did, which silently ignored a patched run_semgrep.
+    ScannerSpec("gitleaks", lambda root, rules_dir: run_gitleaks(root)),
+    ScannerSpec("semgrep", lambda root, rules_dir: run_semgrep(root, rules_dir)),
+    ScannerSpec("trivy", lambda root, rules_dir: run_trivy(root)),
+    ScannerSpec("osv-scanner", lambda root, rules_dir: run_osv(root)),
+]
+
+# Backwards-compatible name -> runner map (now complete: Semgrep included).
+SCANNERS = {spec.name: spec.runner for spec in SCANNER_SPECS}
+
+
+def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None,
+                     max_workers: int | None = None,
+                     extra_tasks: dict[str, Callable[[], tuple[list[Finding], str]]] | None = None
+                     ) -> tuple[dict[str, list[Finding]], dict[str, str]]:
+    """Run the wanted scanners concurrently; return (findings, status) in canonical order.
+
+    - `wanted`: scanner names to run; None means all four. Unknown names ignored.
+    - `max_workers`: concurrency cap (see resolve_max_workers); None = default/env.
+    - `extra_tasks`: additional zero-arg tasks run in the same pool, e.g.
+      {"vulnora-check": lambda: (run_checks(root, disc), "ok")}.
+    - ThreadPoolExecutor, not processes: scanner work happens in subprocesses,
+      so threads only wait on them — no fork-safety issue (see _limit_prefix).
+      Each runner already uses its own TemporaryDirectory, so there is no
+      shared temp-dir contention between concurrent scanners.
+    - Per-scanner exception capture: a crashing runner records
+      "error: <redacted detail>" in status and yields [], and NEVER cancels
+      the other scanners. A failed scanner is therefore visible in the
+      assessment status, never silently reported as a zero-finding clean run.
+    - Results are re-assembled in CANONICAL_ORDER before return, so the
+      caller can feed them to dedupe() (first-wins) deterministically
+      regardless of completion order.
+    """
+    tasks: dict[str, Callable[[], tuple[list[Finding], str]]] = {}
+    for spec in SCANNER_SPECS:
+        if wanted is None or spec.name in wanted:
+            tasks[spec.name] = (lambda spec=spec: spec.runner(root, rules_dir))
+    for name, fn in (extra_tasks or {}).items():
+        tasks[name] = fn
+
+    workers = resolve_max_workers(max_workers)
+    results: dict[str, tuple[list[Finding], str]] = {}
+    if not tasks:
+        return {}, {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(fn): name for name, fn in tasks.items()}
+        for fut in as_completed(futures):
+            name = futures[fut]
+            try:
+                findings, status = fut.result()
+            except Exception as e:  # one scanner's crash must not kill the rest
+                findings, status = [], f"error: {redact_text(str(e))[:200]}"
+            results[name] = (findings, status)
+
+    findings_by_name: dict[str, list[Finding]] = {}
+    status: dict[str, str] = {}
+    for name in CANONICAL_ORDER:
+        if name in results:
+            findings_by_name[name], status[name] = results[name]
+    # Any non-canonical task name (should not happen) still surfaces.
+    for name, (f, s) in results.items():
+        if name not in findings_by_name:
+            findings_by_name[name], status[name] = f, s
+    return findings_by_name, status
 
