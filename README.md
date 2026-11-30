@@ -71,7 +71,7 @@ cd web && npm install && npm run dev
 # Vite on http://127.0.0.1:5173 — proxies /api to :8000
 
 # 6. Tests
-.venv/bin/python -m pytest tests/ -q   # 96 passed
+.venv/bin/python -m pytest tests/ -q   # 138 passed
 cd web && npm run build
 ```
 
@@ -122,6 +122,67 @@ are never retried. Retry counts are recorded per scanner in
 that is a normal successful outcome, not a failure. Any other non-zero exit
 (e.g. `127` on a network failure, which writes a valid-looking *empty*
 report) marks OSV `failed` while preserving any valid findings parsed.
+
+## Scanner cache
+
+Repeated scans of an unchanged project reuse validated scanner results
+instead of re-running the scanners. The cache lives in the scanned
+project's own `<project>/.vulnora/cache/` directory — local only, never
+uploaded, never shared between projects.
+
+**How it works:** each scanner's result is stored under a cache key that
+is a content hash of everything that can change that scanner's results.
+A second scan with identical inputs serves all five results from the
+cache (a warm scan takes ~0.3 s on the fixtures, vs ~4–6 s cold). The
+assessment records per-scanner `cached` / `cache_status` in
+`scanner_details` and a top-level `cache` summary (`hit` / `miss` /
+`invalidated` / `disabled`), and the CLI prints `[cached]` next to a
+cached scanner — a cached result is never reported as freshly executed.
+
+**Cache key composition (per scanner):**
+
+| Scanner | Key includes |
+|---|---|
+| Gitleaks | Source-tree content hash, config (`.gitleaks.toml` if present), version, arguments |
+| Semgrep | Source-tree content hash, Vulnora-owned rules (`rules/`), version, arguments |
+| Trivy | Source-tree content hash, lockfiles, vulnerability-database `UpdatedAt`, version, arguments |
+| OSV-Scanner | Lockfiles/manifests, version, arguments (plus the TTL below) |
+| Vulnora checks | Checked files' content, discovery result, check-implementation hash |
+
+Keys are content hashes, never modification times. Only a result with
+status `ok` is ever stored — failed, timed-out, unavailable, and
+`invalid_output` results are never cached, and a cache miss is never
+zero findings: the scanner simply runs.
+
+**Freshness:** Trivy entries are invalidated exactly when the
+vulnerability database updates (its `UpdatedAt` is part of the key); if
+the DB metadata cannot be read at all, Trivy results are not cached.
+OSV is network-backed, so an unchanged lockfile does not prove the
+intelligence is unchanged: OSV entries expire after a conservative TTL
+of **24 hours** (`VULNORA_OSV_CACHE_TTL_HOURS` to change it).
+
+**Controls:**
+
+| Flag | Meaning |
+|---|---|
+| `--no-cache` | Disable cache reads and writes for this scan. |
+| `--clear-cache` | Delete the project's local cache and exit without scanning. |
+| `--cache-info` | Print cache statistics (entry count, size, format version, per-scanner entries, last activity) and exit without scanning. |
+
+**Privacy:** cached entries hold only already-redacted normalized
+findings — never raw scanner output and never unredacted secrets. A
+cache failure (corrupt entry, interrupted write, unreadable directory)
+never prevents a normal scan: the entry is discarded and the scanner
+runs. Writes are atomic (temp file + rename) and lock-guarded, so
+concurrent scans cannot leave a partial entry.
+
+**Known limitations:** superseded entries are kept (reverting a file
+re-hits the old key) and accumulate until `--clear-cache` or cleanup;
+a missing scanner binary changes the version component of the key, so
+a stale entry is never served for a scanner that can no longer run.
+Scanners never report findings from Vulnora's own `.vulnora/`
+directory (assessments, reports, cache) — it is out of scope, the same
+way discovery skips it.
 
 ## Verified results
 

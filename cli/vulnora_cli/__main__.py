@@ -1,6 +1,6 @@
 """Vulnora CLI prototype.
 
-  python -m vulnora_cli scan <path> [--scanners gitleaks,semgrep,trivy,osv-scanner] [--max-workers N] [--scan-timeout SECONDS] [--no-fail-on-error]
+  python -m vulnora_cli scan <path> [--scanners gitleaks,semgrep,trivy,osv-scanner] [--max-workers N] [--scan-timeout SECONDS] [--no-fail-on-error] [--no-cache] [--clear-cache] [--cache-info]
   python -m vulnora_cli report <assessment-id> --project <path>
   python -m vulnora_cli serve [--port 8000]
 
@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from vulnora_cli.cache import CACHE_DISABLED, Cache, build_cache_keys
 from vulnora_cli.checks_nextjs_supabase import run_checks
 from vulnora_cli.discovery import discover
 from vulnora_cli.normalize import dedupe, sort_findings
@@ -41,12 +42,39 @@ ISOLATION_WARNING = ("WARNING: Scanner isolation is NOT implemented in this prot
                      "Do not scan arbitrary untrusted repositories.")
 
 
+def _print_cache_info(cache: Cache) -> None:
+    """Print --cache-info output: entry count, size, format, scanners,
+    last activity."""
+    info = cache.info()
+    print(f"Cache directory: {info['directory']}")
+    print(f"Format version: {info['format_version']}")
+    print(f"Entries: {info['entry_count']}  Size: {info['total_bytes']} bytes")
+    print(f"OSV TTL: {info['osv_ttl_hours']:g} hours")
+    if info["by_scanner"]:
+        print("By scanner: " + ", ".join(f"{s}={n}" for s, n in sorted(info["by_scanner"].items())))
+    print(f"Last cache activity: {info['last_activity'] or 'none'}")
+    for e in info["entries"]:
+        print(f"  {e['scanner']}: key {e['key']}…  {e['findings']} findings  "
+              f"{e['bytes']} bytes  created {e['created_at']}")
+
+
 def cmd_scan(args) -> int:
     print(ISOLATION_WARNING)
     root = Path(args.path).resolve()
     if not root.is_dir():
         print(f"error: not a directory: {root}", file=sys.stderr)
         return 2
+    # Phase 3 cache controls that do not scan: --clear-cache removes the
+    # project's local cache and exits; --cache-info prints statistics
+    # and exits. Both run before discovery/pre-flight.
+    _cache = Cache(root, enabled=not getattr(args, "no_cache", False))
+    if getattr(args, "clear_cache", False):
+        n = _cache.clear()
+        print(f"Cache cleared: {n} entries removed from {root}/.vulnora/cache/")
+        return 0
+    if getattr(args, "cache_info", False):
+        _print_cache_info(_cache)
+        return 0
     disc = discover(root)
     print(f"Discovered: frameworks={disc.frameworks or ['none']} "
           f"nextjs={disc.is_nextjs} supabase={disc.is_supabase} "
@@ -68,6 +96,12 @@ def cmd_scan(args) -> int:
     if disc.is_nextjs or disc.is_supabase:
         extra_tasks["vulnora-check"] = lambda: ScannerResult(
             findings=run_checks(root, disc), status=STATUS_OK)
+    # Phase 3: build the cache keys once (one tree hash, one version
+    # lookup per binary, one Trivy DB read) and pass the Cache into the
+    # orchestration, which looks each scanner up before running it.
+    # --no-cache disables reads AND writes for this scan.
+    cache_keys = build_cache_keys(root, RULES_DIR, disc, _cache) \
+        if _cache.enabled else {}
     # Phase 1: scanners run concurrently (ThreadPoolExecutor; the work is in
     # subprocesses). Results come back in canonical scanner order, so dedupe()
     # sees the same input order as the old sequential run. One failed scanner
@@ -78,25 +112,36 @@ def cmd_scan(args) -> int:
         root, RULES_DIR, wanted=wanted,
         max_workers=resolve_max_workers(getattr(args, "max_workers", None)),
         extra_tasks=extra_tasks, tmpdir=tmp_choice.path,
-        total_timeout=total_timeout)
+        total_timeout=total_timeout,
+        cache=_cache, cache_keys=cache_keys)
     findings = []
     failed = []
+    cache_summary: dict[str, list[str] | bool] = {"hit": [], "miss": [],
+                                                  "invalidated": [], "disabled": not _cache.enabled}
     for name in CANONICAL_ORDER:
         if name in results:
             r = results[name]
             findings += r.findings
             line = f"  {name}: {len(r.findings)} findings ({r.status_string()})"
+            if r.cached:
+                line += " [cached]"
             if r.retries:
                 line += f" [retries: {r.retries}]"
             line += f" [{r.duration_s:.1f}s]"
             print(line)
             if r.status in INCOMPLETE_STATUSES:
                 failed.append(name)
+            if _cache.enabled:
+                cache_summary[r.cache_status].append(name)  # type: ignore[attr-defined]
+    if _cache.enabled:
+        print("Cache: " + ", ".join(
+            f"{len(cache_summary[s])} {s}" for s in ("hit", "miss", "invalidated")))
     findings = sort_findings(dedupe(findings))
     status_strings = {n: r.status_string() for n, r in results.items()}
     details = {n: r.to_dict() for n, r in results.items()}
     data = save_assessment(root, disc, findings, status_strings, target=str(root),
-                           scanner_details=details, incomplete_scanners=failed)
+                           scanner_details=details, incomplete_scanners=failed,
+                           cache_summary=cache_summary)
     by_sev = data["summary"]["by_severity"]
     summary = (f"Assessment {data['id']}: {len(findings)} findings "
                f"(critical={by_sev['critical']} high={by_sev['high']} medium={by_sev['medium']} low={by_sev['low']} info={by_sev['info']})")
@@ -149,6 +194,12 @@ def main(argv=None) -> int:
                         "still-running scanner processes are terminated at the deadline")
     s.add_argument("--no-fail-on-error", action="store_true",
                    help="exit 0 even when a scanner fails (default: exit 3 on incomplete coverage)")
+    s.add_argument("--no-cache", action="store_true",
+                   help="disable the scanner cache for this scan: no cache reads or writes")
+    s.add_argument("--clear-cache", action="store_true",
+                   help="delete the project's local scanner cache (.vulnora/cache/) and exit without scanning")
+    s.add_argument("--cache-info", action="store_true",
+                   help="print cache statistics for this project and exit without scanning")
     s.set_defaults(fn=cmd_scan)
     r = sub.add_parser("report"); r.add_argument("assessment"); r.add_argument("--project", required=True); r.set_defaults(fn=cmd_report)
     v = sub.add_parser("serve"); v.add_argument("--port", type=int, default=8000); v.set_defaults(fn=cmd_serve)

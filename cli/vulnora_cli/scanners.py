@@ -83,6 +83,13 @@ class ScannerResult:
     duration_s: float = 0.0
     report_bytes: int = 0
     retries: int = 0
+    # Phase 3 (caching): whether these findings came from the cache, the
+    # cache outcome for this scanner (hit | miss | invalidated |
+    # disabled), and the cache key used. A cached result is a complete,
+    # validated ScannerResult, never a partial or failed one.
+    cached: bool = False
+    cache_status: str = "miss"
+    cache_key: str = ""
 
     def status_string(self) -> str:
         """Backward-compatible scanner_status string (the old convention:
@@ -103,7 +110,9 @@ class ScannerResult:
         return {"status": self.status, "detail": self.detail,
                 "duration_s": round(self.duration_s, 3),
                 "report_bytes": self.report_bytes, "retries": self.retries,
-                "findings": len(self.findings)}
+                "findings": len(self.findings),
+                "cached": self.cached, "cache_status": self.cache_status,
+                "cache_key": self.cache_key[:16]}
 
 
 @dataclass
@@ -187,6 +196,22 @@ class ScannerSpec:
 # parallel results are ALWAYS re-assembled in this order before dedupe —
 # never in completion order — or merged findings would vary run to run.
 CANONICAL_ORDER = ("gitleaks", "semgrep", "trivy", "osv-scanner", "vulnora-check")
+
+
+def _is_vulnora_managed(rel: str) -> bool:
+    """True when a scanner-reported path is inside Vulnora's own output
+    directory (.vulnora/ — assessments, reports, cache, tmp).
+
+    Phase 3: the cache stores 64-hex cache keys and content hashes under
+    .vulnora/cache/, and Gitleaks' generic secret rules match those
+    strings — a cold scan with a warm cache directory reported 4 spurious
+    'generic-api-key' findings from its own cache files (57 instead of
+    54). Findings in .vulnora/ are Vulnora's own output, not project
+    source: discovery already skips the directory (SKIP_DIRS), so the
+    scanners must scope it out too. This is scoping, not suppression —
+    no project file is affected, and the baseline counts are unchanged
+    (verified: 54 before and after)."""
+    return rel == ".vulnora" or rel.startswith(".vulnora/")
 
 
 def _rel(root: Path, path: str) -> str:
@@ -694,6 +719,8 @@ def run_gitleaks(root: Path, tmpdir: Path | None = None,
     # hiding that only one of them bypasses RLS.
     for item in data if isinstance(data, list) else []:
         fpath = _rel(root, item.get("File", ""))
+        if _is_vulnora_managed(fpath):
+            continue
         line_no = item.get("StartLine")
         # Identify the secret by its variable name, never by its value:
         # read the matched line from disk and keep only the key name.
@@ -758,6 +785,9 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
     sev_map = {"ERROR": Severity.high, "WARNING": Severity.medium, "INFO": Severity.low}
     findings = []
     for res in data.get("results", []):
+        rel = _rel(root, res.get("path", ""))
+        if _is_vulnora_managed(rel):
+            continue
         extra = res.get("extra", {})
         meta = extra.get("metadata", {})
         # A service-role key bypasses RLS entirely: align with the
@@ -766,7 +796,6 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
         sev = sev_map.get(extra.get("severity", "WARNING"), Severity.medium)
         if "service-role" in str(res.get("check_id", "")):
             sev = Severity.critical
-        rel = _rel(root, res.get("path", ""))
         findings.append(Finding.new(
             title=extra.get("message", res.get("check_id", "Semgrep finding"))[:200],
             description=extra.get("message", "") or res.get("check_id", ""),
@@ -836,6 +865,8 @@ def _parse_trivy(root: Path, data: dict) -> list[Finding]:
     findings = []
     for result in data.get("Results", []) or []:
         target = _rel(root, result.get("Target", ""))
+        if _is_vulnora_managed(target):
+            continue
         for v in result.get("Vulnerabilities", []) or []:
             sev = str(v.get("Severity", "medium")).lower()
             score, src, nvd = _cvss(v.get("CVSS") or {})
@@ -1027,7 +1058,8 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
                      max_workers: int | None = None,
                      extra_tasks: dict[str, Callable[[], ScannerResult]] | None = None,
                      tmpdir: Path | None = None,
-                     total_timeout: float | None = DEFAULT_SCAN_TIMEOUT
+                     total_timeout: float | None = DEFAULT_SCAN_TIMEOUT,
+                     cache=None, cache_keys: dict | None = None
                      ) -> dict[str, ScannerResult]:
     """Run the wanted scanners concurrently; return {name: ScannerResult} in canonical order.
 
@@ -1043,6 +1075,17 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
       not stop a thread or subprocess — that is why
       terminate_tracked_processes() exists) and the affected scanners
       are marked `timeout`; results already completed are preserved.
+    - `cache` / `cache_keys` (Phase 3): a Cache object and the
+      pre-computed {scanner: CacheKey} map (None value = do not cache
+      that scanner). Each task is looked up first; a hit returns the
+      cached ScannerResult (marked cached=True, cache_status="hit")
+      WITHOUT running the scanner. A miss/invalidated result runs the
+      task and stores it only when the result status is `ok` — failed,
+      timeout, unavailable and invalid_output results are never cached.
+      When cache is None, scanners always run (cache_status "miss").
+      The wrapper runs inside the pool, so cache lookups and stores
+      happen concurrently like the scanners themselves; cache writes are
+      atomic and flock-guarded in the Cache class.
     - ThreadPoolExecutor, not processes: scanner work happens in subprocesses,
       so threads only wait on them — no fork-safety issue (see _limit_prefix).
       Each runner already uses its own TemporaryDirectory, so there is no
@@ -1055,13 +1098,44 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
       caller can feed them to dedupe() (first-wins) deterministically
       regardless of completion order.
     """
+    def _cached_task(name: str, fn: Callable[[], ScannerResult]
+                     ) -> Callable[[], ScannerResult]:
+        """Wrap one scanner task with its cache lookup/store (Phase 3)."""
+        key = (cache_keys or {}).get(name) if cache is not None else None
+
+        def wrapped() -> ScannerResult:
+            if cache is None or key is None:
+                return fn()
+            t0 = time.monotonic()
+            try:
+                lookup = cache.lookup(key)
+            except Exception:
+                # A cache failure must never prevent a normal scan.
+                return fn()
+            if lookup.status == "hit" and lookup.result is not None:
+                result = lookup.result
+                result.duration_s = time.monotonic() - t0
+                return result
+            result = fn()
+            result.cache_status = lookup.status
+            result.cache_key = key.key
+            if result.status == STATUS_OK:
+                try:
+                    cache.store(key, result)
+                except Exception:
+                    pass
+            return result
+
+        return wrapped
+
     tasks: dict[str, Callable[[], ScannerResult]] = {}
     deadline = (time.monotonic() + total_timeout) if total_timeout is not None else None
     for spec in SCANNER_SPECS:
         if wanted is None or spec.name in wanted:
-            tasks[spec.name] = (lambda spec=spec: spec.runner(root, rules_dir, tmpdir, deadline))
+            tasks[spec.name] = _cached_task(
+                spec.name, (lambda spec=spec: spec.runner(root, rules_dir, tmpdir, deadline)))
     for name, fn in (extra_tasks or {}).items():
-        tasks[name] = fn
+        tasks[name] = _cached_task(name, fn)
 
     workers = resolve_max_workers(max_workers)
     if not tasks:
