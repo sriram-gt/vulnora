@@ -126,7 +126,13 @@ def run_scan(req: ScanRequest):
                                capture_output=True, text=True, timeout=900, cwd=REPO, env=env)
         except subprocess.TimeoutExpired:
             raise HTTPException(504, "scan timed out")
-        if r.returncode != 0:
+        # Phase 2 exit codes: 0 = all scanners ok; 3 = assessment
+        # completed but one or more scanners failed. Exit 3 is a PARTIAL
+        # success — the assessment is imported and returned with its
+        # scanner failure information, never presented as a clean scan.
+        # Any other non-zero code (e.g. 2 = unusable environment) is a
+        # real failure with no assessment to import.
+        if r.returncode not in (0, 3):
             raise HTTPException(500, f"scan failed: {redact_text(r.stderr[-500:])}")
         # Import the exact file this scan wrote (new files only), not the
         # newest file by mtime — the old behaviour was plantable/racy.
@@ -139,6 +145,8 @@ def run_scan(req: ScanRequest):
         data = _validate_assessment(json.loads(newest.read_text()))
         store.save_assessment(data)
         return {"id": data["id"], "summary": data["summary"], "scanner_status": data["scanner_status"],
+                "partial": r.returncode == 3,
+                "incomplete_scanners": data.get("incomplete_scanners", []),
                 "log": redact_text(r.stdout[-2000:])}
     finally:
         SCAN_LOCK.release()

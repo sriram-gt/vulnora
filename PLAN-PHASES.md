@@ -19,7 +19,18 @@ the frozen prototype plan; this file is the forward plan.
   - Failure handling verified end-to-end (Gitleaks binary temporarily removed, then restored): scan completed, total still 54, failure visible in `scanner_status`.
   - Implementation: `ThreadPoolExecutor` + `prlimit` (not processes or `preexec_fn`); `--max-workers` flag > `VULNORA_MAX_WORKERS` env > default 4, clamped to [1, 8]; canonical-order re-assembly before `dedupe()`.
 - **Corrected baselines going forward:** vulnerable **54 (8/21/21/4)**, clean **0**, tests **50 passed** (was 41 before Phase 1). The directive's "51" was the pre-validation count; see §0.1.
-- **Phase 2 — NOT STARTED.** Awaiting explicit user approval. Nothing in this update changes the roadmap or audit findings below; only the status and the Phase 1 section carry completion notes.
+- **Phase 2 — COMPLETE.** Implemented and validated 2026-11-30 on branch `feature/scanner-reliability`; user-approved as complete. Actual results:
+  - Tests: **96 passed, 0 failed** (`pytest tests/ -q`, 50 pre-existing + 46 new in `tests/test_reliability.py`); suite re-run 10× consecutively with no failures after the final fix (see the real bug below).
+  - Vulnerable fixture: **54 findings (8/21/21/4)** in every run (parallel and sequential), identical finding ids and merged content; clean fixture: **0 findings**, all scanners `ok`.
+  - Benchmarks (wall clock, Trivy DB warm, real CLI): vulnerable parallel **4.69 s** vs sequential **6.93 s**; clean parallel **3.74 s / 3.49 s** vs sequential **4.49 s**. Same ~1.4× as Phase 1 — no speed sacrificed, none gained; reliability work adds ~0.1–0.5 s of per-scanner overhead at most.
+  - Failure handling verified end-to-end with real binaries: Gitleaks removed → exit 3, `WARNING: 1 of 5 scanners failed`, assessment saved with 54 findings (Trivy corroborates the JWTs), `incomplete_scanners: ["gitleaks"]`; `--no-fail-on-error` restores exit 0 with the warning still shown. `--scan-timeout 1` on the vulnerable fixture → all 4 scanners `timeout`, Vulnora checks still complete (9 findings), exit 3, wall 2.19 s, no orphaned processes.
+  - Server verified live: `POST /api/scans` on clean returns 200 `partial: false`; with Gitleaks missing returns 200 `partial: true`, 54 findings, `incomplete_scanners: ["gitleaks"]`, assessment retrievable via `GET /api/assessments/{id}`.
+  - **Real bug found and fixed during testing:** a scanner killed by the cumulative-deadline path was reported `ok` — `_run` returned the raw `-15` (SIGTERM) return code, which no runner recognised. Fixed with `_classify_returncode` (a signal death is a `timeout` when the deadline has passed, `failed` otherwise) plus a shared `_result_from_error` mapper; covered by `test_classify_returncode` and the deadline tests, which flaked until the fix and then passed 6/6 in the timing subset and 10/10 full-suite runs.
+  - **OSV exit-code deviation (documented, evidence-based):** the authorization's §G as literally written ("any non-zero OSV exit = failed") is wrong for OSV — verified on the real binary 2026-11-30: OSV exits **1 when vulnerabilities are found** (vulnerable fixture: exit 1, full valid report, clean stderr) and **127 on a network failure** (which writes a valid-looking *empty* report — only the exit code and stderr reveal the failure). A literal §G would mark OSV `failed` on every vulnerable scan and make the CLI exit 3 on every vulnerable project. Implemented instead: exit 0 → ok; exit 1 → ok unless stderr carries an error signal (then `failed`, findings preserved); any other non-zero exit → `failed`, findings preserved. This preserves §G's intent (a failed OSV run is never reported `ok`) while respecting OSV's exit-code semantics. See `run_osv` in `cli/vulnora_cli/scanners.py`.
+  - Implementation: `ScannerResult` dataclass (findings/status/detail/duration_s/report_bytes/retries); `scanner_status` strings unchanged for backward compatibility, structured fields added as `scanner_details` + `incomplete_scanners` in the assessment JSON; pre-flight temp-dir check (`VULNORA_MIN_TMP_MB`, default 500, fallback `.vulnora/tmp`); exit codes 0/2/3 + `--no-fail-on-error`; report validation + bounded retry (max 2, backoff 2 s/4 s + jitter, transient-network only); cumulative 600 s deadline enforced by terminating tracked process groups (`start_new_session` + `killpg`, SIGTERM → SIGKILL, reaped); `prlimit` limits unchanged.
+  - Operational note: on this VM `/tmp` is a 512 MB tmpfs and the 500 MB floor leaves ~11 MB of headroom, so the fallback engaged during two validation runs (free space dipped under 500 MB) — the fallback worked correctly and the scan results were identical (54 findings). On machines with a small `/tmp`, expect the fallback to engage; lower `VULNORA_MIN_TMP_MB` if that is unwanted.
+- **Corrected baselines going forward:** vulnerable **54 (8/21/21/4)**, clean **0**, tests **96 passed** (was 50 before Phase 2).
+- **Phase 3 — NOT STARTED.** Awaiting explicit user approval. Nothing in this update changes the roadmap or audit findings below; only the status and the Phase 1/Phase 2 sections carry completion notes.
 
 ## Phase 0 baselines (measured 2026-11-30, this audit)
 
@@ -433,7 +444,12 @@ dict — fix the missing Semgrep entry, A1), `cli/vulnora_cli/normalize.py`
 **Depends on:** Phase 0 (this audit). **Blocks:** Phase 2 (the pool
 and timeout machinery it introduces is what Phase 2 hardens).
 
-## Phase 2 — Reliability / process management
+## Phase 2 — Reliability / process management (COMPLETE 2026-11-30)
+
+**Status:** implemented, validated, and user-approved as complete. See the Status section at the top of this file for the actual test results, benchmark results, and corrected baselines. The plan text below is preserved as written. Notes on what was done differently from the plan, and why:
+- `preexec_fn` replacement was already done in Phase 1 (`prlimit`); Phase 2 kept it and did not weaken the limits.
+- Per-scanner dashboard surfacing is Phase 8 work as the plan anticipated; Phase 2 only made the server return the partial assessment (`partial: true`, `incomplete_scanners`) instead of a 500 on CLI exit 3.
+- OSV exit-code handling deviates from the literal authorization §G — see the Status section (OSV exits 1 when vulnerabilities are found; a literal rule would fail every vulnerable scan).
 
 **Goal:** a failed scanner is visible, bounded, and recoverable;
 a broken environment cannot masquerade as a clean scan.

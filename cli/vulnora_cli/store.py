@@ -23,7 +23,9 @@ def assessment_dir(project: Path) -> Path:
 
 
 def save_assessment(project: Path, discovery: Discovery, findings: list[Finding],
-                    scanner_status: dict[str, str], target: str) -> dict:
+                    scanner_status: dict[str, str], target: str,
+                    scanner_details: dict[str, dict] | None = None,
+                    incomplete_scanners: list[str] | None = None) -> dict:
     aid = uuid.uuid4().hex[:12]
     now = datetime.now(timezone.utc).isoformat()
     # Defence-in-depth: re-redact every finding before it is written,
@@ -46,6 +48,15 @@ def save_assessment(project: Path, discovery: Discovery, findings: list[Finding]
                            for s in sorted({f.source_scanner for f in findings})},
         },
     }
+    # Phase 2 (additive only — the scanner_status strings above are the
+    # backward-compatible contract): structured per-scanner diagnostics,
+    # and the list of scanners whose results are incomplete. A reader
+    # that only understands scanner_status is unaffected.
+    if scanner_details is not None:
+        data["scanner_details"] = {k: redact_finding_dict(v)
+                                   for k, v in scanner_details.items()}
+    if incomplete_scanners is not None:
+        data["incomplete_scanners"] = list(incomplete_scanners)
     path = assessment_dir(project) / f"{aid}.json"
     path.write_text(json.dumps(data, indent=2))
     return data
