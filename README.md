@@ -8,7 +8,7 @@ Vulnora is a local-first application security auditor for individual developers 
 >
 > Scanners run as your user, with full filesystem access. Only scan projects you trust.
 
-**Status:** under active development — Phases 0–2 complete (see [PLAN-PHASES.md](PLAN-PHASES.md)). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md). This is not a production-security claim.
+**Status:** under active development — Phases 0–4 complete (see [PLAN-PHASES.md](PLAN-PHASES.md)). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md). This is not a production-security claim.
 
 ---
 
@@ -184,14 +184,29 @@ Scanners never report findings from Vulnora's own `.vulnora/`
 directory (assessments, reports, cache) — it is out of scope, the same
 way discovery skips it.
 
+## Finding history & incremental scanning
+
+Every project gets a stable identity — `sha256("vulnora-project-v1|repository|" + resolved path)` — and a per-project history in `<project>/.vulnora/history.json`. Findings are identified by a content fingerprint (`rule|asset|line`), so `first_seen` is set once and never rewritten, `last_seen` updates only on a successful observation, and a finding that disappears after a sufficiently covered rescan is marked `resolved` (kept in history, never deleted) instead of vanishing. The automated lifecycle (`new` / `existing` / `resolved` / `reappeared`) is separate from the human disposition (`open` / `acknowledged` / `false-positive` / `resolved`), which belongs to the project — a status change is visible in every assessment view of that finding, and a scan never overwrites it.
+
+**How a scan decides what to do:** each scan takes a content-hash snapshot of the tree (`.vulnora/state.json`) and diffs it against the previous one. Semgrep runs scoped over changed + added files only when the Vulnora-owned rule pack passes its documented file-locality audit (`rules/FILE-LOCALITY-AUDIT.md` — all 5 rules file-local); scoped results are never cached and never resolve findings outside the target set. Gitleaks, Trivy, and OSV always run full (or cache-hit), and the Vulnora checks always run whole. Any uncertainty — missing or corrupt state, hashing failure, a changed rule pack — falls back to a full scan. A finding resolves only when every scanner that produced it completed `ok` and covered its asset; a failed, timed-out, or omitted scanner never resolves anything, and a failed scan is never reported as clean.
+
+**History safety:** history writes are atomic (temp file + rename) under a stable `.vulnora/history.lock` (`flock`, never on `history.json` itself). A corrupt history file is preserved as `history.json.corrupt.<timestamp>`, never deleted; recoverable dispositions are restored from assessment snapshots, unrecoverable ones are marked explicitly `"unknown"` (never silently reset to `open`), and only `vulnora history acknowledge-recovery --project <path> --finding <id> --status <value>` can re-set one — one finding per invocation. Ordinary disposition changes go through the API:
+
+```
+PATCH /api/assessments/{aid}/findings/{fid}/status   {"status": "acknowledged"}
+GET  /api/projects/{project_id}/history-consistency  # + POST to repair from history.json
+```
+
+`history.json` is authoritative; the server's SQLite is a projection of it. The PATCH endpoint validates the project path and identity first (403/409), writes `history.json` first, and only then updates SQLite — a failure returns 5xx and never reports success.
+
 ## Verified results
 
-Scanned 2026-11-30, after Phase 2:
+Scanned 2026-11-30, after Phase 4:
 
 | Fixture | Findings | Breakdown |
 |---|---|---|
-| Vulnerable (`fixtures/vulnerable-nextjs-supabase/`) | **54** | 8 critical, 21 high, 21 medium, 4 low — assessment `6e058adae07f` |
-| Clean (`fixtures/clean-nextjs-supabase/`) | **0** | — assessment `82abb54bf799` |
+| Vulnerable (`fixtures/vulnerable-nextjs-supabase/`) | **54** | 8 critical, 21 high, 21 medium, 4 low — assessment `71779011f380` (new=0, existing=54 after backfill) |
+| Clean (`fixtures/clean-nextjs-supabase/`) | **0** | — assessment `93ae3e217ef0` |
 
 The clean fixture now scans clean (0 findings) because its dependencies were upgraded in the 2026-11-30 baseline (Next 15.5.29). The freeze-era numbers (vulnerable 53, clean 30 with 3 critical dependency findings in `next` 14.2.32) are recorded in [VALIDATION.md](VALIDATION.md) §1–§2. No scan result is a claim that an application is secure — see [VALIDATION.md](VALIDATION.md) and [PLAN-PHASES.md](PLAN-PHASES.md).
 
@@ -211,15 +226,18 @@ Full audit tables, the per-critical deep dives, and the before/after results are
 ```
 vulnora/
   cli/vulnora_cli/   CLI: discovery, scanner runners, Vulnora checks,
-                     normalisation, privacy, report, store
+                     normalisation, privacy, report, store, history,
+                     incremental state
   server/            FastAPI backend over SQLite (loopback only)
   web/               React + TypeScript + Vite + Tailwind dashboard
   rules/             Vulnora-owned Semgrep rules only
                      (never Semgrep registry rules — see VALIDATION.md)
   fixtures/          Seeded vulnerable and clean Next.js + Supabase samples
-  tests/             pytest — 96 tests
+  tests/             pytest — 226 tests
   PLAN.md            Plan, acceptance criteria, and deferred list
   VALIDATION.md      Validation & hardening report (§1–§10)
+  PLAN-PHASES.md     Phased plan (Phases 0–10) with measured results
+  PLAN-PHASE4-AUDIT.md  Phase 4 architecture audit + final spec (§14 governs)
 ```
 
 ## Documentation

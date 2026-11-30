@@ -29,7 +29,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 import concurrent.futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from pathlib import Path
 from typing import Callable
 
@@ -90,6 +90,9 @@ class ScannerResult:
     cached: bool = False
     cache_status: str = "miss"
     cache_key: str = ""
+    # Phase 4 (D6): True when this result came from a scoped Semgrep run
+    # (targets != full tree). Scoped results are never cached.
+    scoped: bool = False
 
     def status_string(self) -> str:
         """Backward-compatible scanner_status string (the old convention:
@@ -112,7 +115,7 @@ class ScannerResult:
                 "report_bytes": self.report_bytes, "retries": self.retries,
                 "findings": len(self.findings),
                 "cached": self.cached, "cache_status": self.cache_status,
-                "cache_key": self.cache_key[:16]}
+                "cache_key": self.cache_key[:16], "scoped": self.scoped}
 
 
 @dataclass
@@ -758,18 +761,34 @@ def run_gitleaks(root: Path, tmpdir: Path | None = None,
 
 
 def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
-                deadline: float | None = None) -> ScannerResult:
+                deadline: float | None = None,
+                targets: list[str] | None = None) -> ScannerResult:
+    """Run Semgrep. targets=None scans the whole tree (full run).
+    targets (repo-relative paths) scans only those files (scoped run,
+    D6 — only when the rule pack passed the file-locality audit; see
+    rules/FILE-LOCALITY-AUDIT.md). Scoped runs set scoped=True on the
+    result and are never cached (see run_all_scanners)."""
     t0 = time.monotonic()
     tool = resolve_tool("semgrep") or shutil.which("semgrep")
     if not tool:
         return _unavailable("semgrep", t0)
+    scoped = targets is not None
+    if scoped and not targets:
+        return ScannerResult(status=STATUS_OK, detail="no scoped targets",
+                             duration_s=time.monotonic() - t0, scoped=True)
+    if scoped:
+        # Targets are repo-relative; resolve them against root to
+        # absolute paths before passing to semgrep.
+        scan_targets = [str((Path(root) / t).resolve()) for t in targets]
+    else:
+        scan_targets = [str(root)]
     with tempfile.TemporaryDirectory(dir=tmpdir) as td:
         out = Path(td) / "semgrep.json"
 
         def attempt(idx: int) -> _Attempt:
             rc, _so, se = _run([tool, "--config", str(rules_dir), "--json",
                                 "--output", str(out), "--metrics", "off",
-                                "--disable-version-check", "--", str(root)],
+                                "--disable-version-check", "--", *scan_targets],
                                deadline=deadline, tmpdir=tmpdir)
             err = _classify_returncode(rc, deadline)
             if err is not None:
@@ -780,7 +799,9 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
 
         att, retries = _retry_loop(attempt, deadline=deadline)
         if att.error is not None:
-            return _result_from_error("semgrep", att, t0, retries)
+            result = _result_from_error("semgrep", att, t0, retries)
+            result.scoped = scoped
+            return result
         data = att.data
     sev_map = {"ERROR": Severity.high, "WARNING": Severity.medium, "INFO": Severity.low}
     findings = []
@@ -813,7 +834,8 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
             provenance=Provenance.deterministic))
     return ScannerResult(findings=findings, status=STATUS_OK,
                          duration_s=time.monotonic() - t0,
-                         report_bytes=att.report_bytes, retries=retries)
+                         report_bytes=att.report_bytes, retries=retries,
+                         scoped=scoped)
 
 
 def run_trivy(root: Path, tmpdir: Path | None = None,
@@ -1059,7 +1081,8 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
                      extra_tasks: dict[str, Callable[[], ScannerResult]] | None = None,
                      tmpdir: Path | None = None,
                      total_timeout: float | None = DEFAULT_SCAN_TIMEOUT,
-                     cache=None, cache_keys: dict | None = None
+                     cache=None, cache_keys: dict | None = None,
+                     semgrep_targets: list[str] | None = None
                      ) -> dict[str, ScannerResult]:
     """Run the wanted scanners concurrently; return {name: ScannerResult} in canonical order.
 
@@ -1086,6 +1109,11 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
       The wrapper runs inside the pool, so cache lookups and stores
       happen concurrently like the scanners themselves; cache writes are
       atomic and flock-guarded in the Cache class.
+    - `semgrep_targets` (Phase 4, D6): when not None, Semgrep runs
+      scoped over exactly those repo-relative files and is NOT passed
+      through the cache wrapper — scoped results are never cached and
+      never reuse the full-scan cache key. Every other scanner still
+      runs full (or from cache) as before.
     - ThreadPoolExecutor, not processes: scanner work happens in subprocesses,
       so threads only wait on them — no fork-safety issue (see _limit_prefix).
       Each runner already uses its own TemporaryDirectory, so there is no
@@ -1132,8 +1160,19 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
     deadline = (time.monotonic() + total_timeout) if total_timeout is not None else None
     for spec in SCANNER_SPECS:
         if wanted is None or spec.name in wanted:
-            tasks[spec.name] = _cached_task(
-                spec.name, (lambda spec=spec: spec.runner(root, rules_dir, tmpdir, deadline)))
+            if spec.name == "semgrep" and semgrep_targets is not None:
+                # Scoped Semgrep (D6): run directly, NEVER through the
+                # cache wrapper — scoped results must not reuse the
+                # full-scan cache key and are not cached in Phase 4.
+                # run_semgrep is resolved via the module global at call
+                # time so tests can monkeypatch it (as with the specs).
+                tasks[spec.name] = (
+                    lambda spec=spec: run_semgrep(
+                        root, rules_dir, tmpdir, deadline,
+                        targets=semgrep_targets))
+            else:
+                tasks[spec.name] = _cached_task(
+                    spec.name, (lambda spec=spec: spec.runner(root, rules_dir, tmpdir, deadline)))
     for name, fn in (extra_tasks or {}).items():
         tasks[name] = _cached_task(name, fn)
 
@@ -1166,11 +1205,21 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
             # Cumulative deadline expired with scanners still running.
             # Terminate the actual scanner process groups, then collect
             # what the threads return now that their children are dead.
+            # A future that was still pending at the deadline is forced
+            # to timeout even if it later returns ok: a late result
+            # must never be trusted as successful coverage (a hung
+            # pure-Python task has no subprocess to kill, so its late
+            # ok would otherwise be accepted verbatim).
             terminate_tracked_processes()
             for fut in pending:
                 name = futures[fut]
                 try:
-                    results[name] = fut.result(timeout=15)
+                    late = fut.result(timeout=15)
+                    results[name] = _dc_replace(
+                        late, status=STATUS_TIMEOUT, findings=[],
+                        detail=f"cumulative scan timeout ({total_timeout:g}s) exceeded; "
+                               "scanner returned after the deadline and its result "
+                               "was not trusted")
                 except Exception:
                     results[name] = ScannerResult(
                         status=STATUS_TIMEOUT,

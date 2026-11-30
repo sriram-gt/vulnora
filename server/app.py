@@ -14,28 +14,44 @@ production security: no auth, no sandbox isolation — see VALIDATION.md.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import db as store
 from schemas import ScanRequest
+from vulnora_cli.history import (
+    acquire_history_lock,
+    compute_checksum,
+    load_history,
+    project_id_for,
+    save_history,
+)
 from vulnora_cli.normalize import Finding
-from vulnora_cli.privacy import redact_finding_dict, redact_text
+from vulnora_cli.privacy import redact_text
+
+logger = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, "-m", "vulnora_cli"]
 SCAN_LOCK = threading.Semaphore(1)
 _AID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_AID12_RE = re.compile(r"^[0-9a-f]{12}$")
+_FID16_RE = re.compile(r"^[0-9a-f]{16}$")
+_PROJECT_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+_VALID_STATUSES = frozenset({"acknowledged", "false-positive", "resolved", "open"})
 _DENIED = (Path("/etc"), Path("/proc"), Path("/sys"), Path("/dev"), Path("/root"))
 
 
@@ -63,7 +79,17 @@ def _validate_assessment(data: dict) -> dict:
         raise HTTPException(400, "invalid assessment: findings missing")
     for f in findings:
         Finding.model_validate(f)  # raises on a malformed finding
-    return redact_finding_dict(data)
+    # The resolved array must not bypass validation/redaction either.
+    resolved = data.get("resolved")
+    if resolved is not None:
+        if not isinstance(resolved, list):
+            raise HTTPException(400, "invalid assessment: resolved must be a list")
+        for f in resolved:
+            Finding.model_validate(f)
+    # Re-redact the finding payloads only (db.redact_assessment_payload):
+    # whole-dict redaction would destroy long project paths and the
+    # 64-hex project_id that PATCH and identity depend on.
+    return store.redact_assessment_payload(data)
 
 
 app = FastAPI(title="Vulnora Prototype API", version="0.1.0")
@@ -106,6 +132,183 @@ def finding(aid: str, fid: str):
     if not data:
         raise HTTPException(404, "finding not found")
     return data
+
+
+@app.patch("/api/assessments/{aid}/findings/{fid}/status")
+def patch_finding_status(aid: str, fid: str, payload: dict):
+    """PATCH a finding's human disposition (audit §7.3/§14d, D5).
+
+    Steps run in this exact order: (0) validate the project path and
+    identity BEFORE touching history; (1) acquire the stable project
+    lock; (2) write the authoritative `.vulnora/history.json` first;
+    (3) only on success, update the SQLite projection; (4) only on
+    success of both, return 200. The lock is never held across the
+    HTTP response. A PATCH on a disposition of "unknown" returns 409
+    (re-set only via `vulnora history acknowledge-recovery`)."""
+    if not _AID12_RE.match(aid or "") or not _FID16_RE.match(fid or ""):
+        raise HTTPException(400, "invalid id")
+    status = payload.get("status") if isinstance(payload, dict) else None
+    if status not in _VALID_STATUSES:
+        raise HTTPException(400, "invalid status")
+    data = store.get_assessment(aid)
+    if not data:
+        raise HTTPException(404, "assessment not found")
+    if store.get_finding(aid, fid) is None:
+        raise HTTPException(404, "finding not found")
+    project_raw = data.get("project")
+    if not project_raw:
+        return JSONResponse(content={"error": "disposition_store_unavailable",
+                                          "detail": "assessment has no project path"}, status_code=503)
+    project_path = Path(str(project_raw))
+    if not project_path.is_dir():
+        # Project directory absent: authoritative-store failure (§14d).
+        return JSONResponse(content={"error": "disposition_store_unavailable",
+                                          "detail": "project directory absent"}, status_code=503)
+    # Step 0: path confinement (same validator as POST /api/scans).
+    try:
+        target = _check_target(str(project_path))
+    except HTTPException:
+        return JSONResponse(content={"error": "project_path_not_permitted"}, status_code=403)
+    expected_pid = (data.get("project_id")
+                    or store.get_assessment_project_id(aid)
+                    or project_id_for(target))
+    recomputed_pid = project_id_for(target)
+    if recomputed_pid != expected_pid:
+        return JSONResponse(content={"error": "project_identity_mismatch",
+                                          "detail": "recomputed project_id does not match "
+                                                    "the assessment record"}, status_code=409)
+    disposition_updated_at: str | None = None
+    try:
+        # Steps 1-3 under the stable project lock.
+        with acquire_history_lock(target):
+            history, load_status = load_history(target)
+            if history is None:
+                return JSONResponse(content={"error": "disposition_store_unavailable",
+                                  "detail": f"history.json {load_status}"},
+                                  status_code=503)
+            if history.get("project_id") and history["project_id"] != recomputed_pid:
+                return JSONResponse(content={
+                    "error": "project_identity_mismatch",
+                    "detail": "history.json belongs to a different project identity"},
+                    status_code=409)
+            record = (history.get("findings") or {}).get(fid)
+            if record is None:
+                return JSONResponse(content={"error": "finding not found in history"}, status_code=404)
+            if record.get("disposition") == "unknown":
+                return JSONResponse(content={
+                    "error": "disposition_unrecoverable",
+                    "detail": "disposition is 'unknown' after corrupt-history recovery; "
+                              "re-set it with 'vulnora history acknowledge-recovery'"},
+                    status_code=409)
+            # Step 2: authoritative store first (atomic temp+os.replace).
+            disposition_updated_at = datetime.now(timezone.utc).isoformat()
+            record["disposition"] = status
+            record["disposition_updated_at"] = disposition_updated_at
+            save_history(target, history)
+            checksum = history.get("checksum") or compute_checksum(
+                history.get("findings") or {})
+            # Step 3: only on success, update the projection.
+            try:
+                conn = store.connect()
+                try:
+                    with conn:
+                        store.write_history_projection(conn, recomputed_pid,
+                                                       history, checksum)
+                        store.update_finding_status(conn, aid, fid, status)
+                finally:
+                    conn.close()
+            except Exception as exc:
+                # Authoritative write committed, projection stale -- 5xx,
+                # divergence detectable via history_checksum and repairable
+                # by reconciliation (§14d).
+                logger.exception("PATCH %s/%s: SQLite projection update failed "
+                                 "after committed history.json write", aid, fid)
+                return JSONResponse(content={
+                    "error": "projection_update_failed",
+                    "detail": f"authoritative disposition is {status!r}; "
+                              f"projection update failed: {exc}"}, status_code=500)
+    except OSError as exc:
+        # Authoritative store failure (I/O, lock): SQLite untouched,
+        # disposition unchanged, never report success.
+        return JSONResponse(content={"error": "disposition_store_unavailable",
+                                          "detail": str(exc)}, status_code=503)
+    # Step 4: only on success of both.
+    return {"assessment_id": aid, "finding_id": fid, "status": status,
+            "disposition": status, "disposition_updated_at": disposition_updated_at,
+            "project_id": recomputed_pid}
+
+
+@app.get("/api/projects/{project_id}/history-consistency")
+def history_consistency(project_id: str):
+    """Load history.json and check it against the projection with the
+    history lock held throughout — a concurrent PATCH interleaved
+    between the load and the check could otherwise produce a transient
+    false mismatch (the repair endpoint already holds the lock this
+    way)."""
+    if not _PROJECT_ID_RE.match(project_id or ""):
+        raise HTTPException(400, "invalid project id")
+    project = store.get_project(project_id)
+    if not project:
+        return JSONResponse(content={"error": "project not found"}, status_code=404)
+    root = Path(str(project["path"]))
+    if not root.is_dir():
+        return JSONResponse(content={
+            "error": "disposition_store_unavailable",
+            "detail": "project directory absent"}, status_code=503)
+    try:
+        with acquire_history_lock(root):
+            history, load_status = load_history(root)
+            if history is None:
+                return JSONResponse(content={
+                    "error": "disposition_store_unavailable",
+                    "detail": f"history.json {load_status}"}, status_code=503)
+            conn = store.connect()
+            try:
+                return store.check_history_consistency(conn, project_id, history)
+            finally:
+                conn.close()
+    except OSError as exc:
+        return JSONResponse(content={
+            "error": "disposition_store_unavailable", "detail": str(exc)},
+            status_code=503)
+
+
+@app.post("/api/projects/{project_id}/history-consistency")
+def repair_history_consistency(project_id: str):
+    """Repair by re-deriving the SQLite finding_history rows from
+    history.json (history.json always wins; never the reverse), then
+    return the consistency result (consistent after repair). The whole
+    load+repair+re-check runs under the history lock so a concurrent
+    writer cannot interleave a newer history between the load and the
+    repair."""
+    if not _PROJECT_ID_RE.match(project_id or ""):
+        raise HTTPException(400, "invalid project id")
+    project = store.get_project(project_id)
+    if not project:
+        raise HTTPException(404, "project not found")
+    root = Path(str(project["path"]))
+    if not root.is_dir():
+        return JSONResponse(content={
+            "error": "disposition_store_unavailable",
+            "detail": "project directory absent"}, status_code=503)
+    try:
+        with acquire_history_lock(root):
+            history, load_status = load_history(root)
+            if history is None:
+                return JSONResponse(content={
+                    "error": "disposition_store_unavailable",
+                    "detail": f"history.json {load_status}"}, status_code=503)
+            conn = store.connect()
+            try:
+                with conn:
+                    store.repair_history_projection(conn, project_id, history)
+                return store.check_history_consistency(conn, project_id, history)
+            finally:
+                conn.close()
+    except OSError as exc:
+        return JSONResponse(content={
+            "error": "disposition_store_unavailable", "detail": str(exc)},
+            status_code=503)
 
 
 @app.post("/api/scans")

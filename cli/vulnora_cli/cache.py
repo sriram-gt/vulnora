@@ -281,6 +281,13 @@ def get_trivy_db_metadata() -> dict | None:
     ~/.cache/trivy/db/metadata.json); fall back to parsing `trivy
     version`. None when neither works — the caller then refuses to cache
     Trivy results rather than risk reusing a stale DB.
+
+    The FIRST metadata file that exists is authoritative for the DB
+    Trivy will actually use (TRIVY_CACHE_DIR wins over ~/.cache), so a
+    present-but-unusable file refuses caching outright instead of
+    falling through to a different location's metadata or to a
+    possibly-stale `trivy version` line. The fallback below runs only
+    when no metadata file exists anywhere.
     """
     candidates = []
     base = os.environ.get("TRIVY_CACHE_DIR")
@@ -288,14 +295,16 @@ def get_trivy_db_metadata() -> dict | None:
         candidates.append(Path(base) / "db" / "metadata.json")
     candidates.append(Path.home() / ".cache" / "trivy" / "db" / "metadata.json")
     for p in candidates:
-        try:
-            if p.is_file():
-                meta = json.loads(p.read_text())
-                if meta.get("UpdatedAt"):
-                    return {"version": str(meta.get("Version", "")),
-                            "updated_at": str(meta["UpdatedAt"])}
-        except Exception:
+        if not p.is_file():
             continue
+        try:
+            meta = json.loads(p.read_text())
+        except Exception:
+            return None  # present but unparseable: refuse to cache
+        if not meta.get("UpdatedAt"):
+            return None  # present but no UpdatedAt: refuse to cache
+        return {"version": str(meta.get("Version", "")),
+                "updated_at": str(meta["UpdatedAt"])}
     tool = resolve_tool("trivy")
     if tool:
         try:

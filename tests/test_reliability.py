@@ -568,6 +568,28 @@ def test_cumulative_deadline_terminates_slow_scanner_and_preserves_others(tmp_pa
     assert _wait_pid_gone(child_pid), "slow scanner child still alive after cumulative deadline"
 
 
+def test_cumulative_timeout_forces_timeout_status(monkeypatch):
+    """§2 (review): a runner that returns `ok` AFTER the cumulative
+    deadline expired must not be trusted — the late result is forced
+    to `timeout` (findings dropped), so a follow-up apply_scan can
+    never resolve on it."""
+    def slow_ok(name):
+        def _runner(*a, **k):
+            time.sleep(3)
+            return ScannerResult(status="ok", findings=[])
+        return _runner
+
+    monkeypatch.setattr(scanners, "run_gitleaks", slow_ok("gitleaks"))
+    monkeypatch.setattr(scanners, "run_semgrep", slow_ok("semgrep"))
+    monkeypatch.setattr(scanners, "run_trivy", slow_ok("trivy"))
+    monkeypatch.setattr(scanners, "run_osv", slow_ok("osv-scanner"))
+    results = run_all_scanners(ROOT, RULES, max_workers=4, total_timeout=1)
+    for name in ("gitleaks", "semgrep", "trivy", "osv-scanner"):
+        assert results[name].status == "timeout", (name, results[name])
+        assert results[name].findings == []
+        assert "deadline" in results[name].detail.lower()
+
+
 def test_resolve_scan_timeout(monkeypatch):
     monkeypatch.delenv("VULNORA_SCAN_TIMEOUT", raising=False)
     assert resolve_scan_timeout() == 600
