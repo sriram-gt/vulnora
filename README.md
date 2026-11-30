@@ -8,7 +8,7 @@ Vulnora is a local-first application security auditor for individual developers 
 >
 > Scanners run as your user, with full filesystem access. Only scan projects you trust.
 
-**Status:** frozen as of 2026-11-29. This snapshot is not under active development — no new features are being added to it. Validation results and the freeze corrections are recorded in [VALIDATION.md](VALIDATION.md). This is not a production-security claim.
+**Status:** under active development — Phases 0–2 complete (see [PLAN-PHASES.md](PLAN-PHASES.md)). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md). This is not a production-security claim.
 
 ---
 
@@ -71,20 +71,68 @@ cd web && npm install && npm run dev
 # Vite on http://127.0.0.1:5173 — proxies /api to :8000
 
 # 6. Tests
-.venv/bin/python -m pytest tests/ -q   # 41 passed
+.venv/bin/python -m pytest tests/ -q   # 96 passed
 cd web && npm run build
 ```
 
+## Scan reliability
+
+A failed scanner never masquerades as a clean scan. Every scanner reports a
+structured status, and the assessment records it.
+
+**Exit codes for `vulnora scan`:**
+
+| Code | Meaning |
+|---|---|
+| `0` | All requested scanners completed successfully. |
+| `2` | Invalid invocation, or an unusable scan environment (pre-flight failure: no usable temp directory). No assessment is written. |
+| `3` | Assessment completed, but one or more requested scanners failed. The assessment **is** saved with all valid findings, and the summary is marked `PARTIAL` with a warning: `WARNING: N of M scanners failed. Results are incomplete. Review scanner_status.` |
+
+`--no-fail-on-error` restores exit `0` for scripts that need the old behaviour (the warning is still printed).
+
+**Scanner statuses** (per scanner, in `scanner_status` and the structured
+`scanner_details` in the assessment JSON): `ok`, `unavailable` (binary
+missing — the other scanners still run), `timeout`, `failed`, `invalid_output`
+(empty, malformed, or wrongly structured report), `not_applicable` (OSV with
+no lockfile — expected, not a failure). A missing binary never aborts the
+assessment. `incomplete_scanners` lists the scanners whose results are
+incomplete; the dashboard/server return `partial: true` for such assessments.
+
+**Useful flags and environment variables:**
+
+| Flag / variable | Default | Meaning |
+|---|---|---|
+| `--max-workers N` / `VULNORA_MAX_WORKERS` | 4 (1–8) | Concurrent scanners. |
+| `--scan-timeout SECONDS` / `VULNORA_SCAN_TIMEOUT` | 600 s | Cumulative scan budget. Still-running scanner processes (and their children) are terminated at the deadline and marked `timeout`; completed scanners' findings are preserved. |
+| `VULNORA_MIN_TMP_MB` | 500 | Minimum free space the temp directory must have. |
+
+**Temporary storage:** before any scanner runs, the CLI checks that the system
+temp directory exists, is writable, and has enough free space. If it is
+unusable, the scan falls back to a repo-local `<project>/.vulnora/tmp`
+(which is verified the same way) and reports which directory is in use. If
+neither is usable the scan fails fast with exit `2`.
+
+**Retries:** transient network failures (OSV API, Trivy database download)
+are retried at most twice, with exponential backoff (about 2 s, then 4 s,
+plus jitter). Missing binaries, timeouts, and persistent malformed reports
+are never retried. Retry counts are recorded per scanner in
+`scanner_details`.
+
+**OSV exit codes:** OSV-Scanner exits `1` when vulnerabilities are found —
+that is a normal successful outcome, not a failure. Any other non-zero exit
+(e.g. `127` on a network failure, which writes a valid-looking *empty*
+report) marks OSV `failed` while preserving any valid findings parsed.
+
 ## Verified results
 
-Scanned 2026-11-29, freeze rerun:
+Scanned 2026-11-30, after Phase 2:
 
 | Fixture | Findings | Breakdown |
 |---|---|---|
-| Vulnerable (`fixtures/vulnerable-nextjs-supabase/`) | **53** | 7 critical, 21 high, 21 medium, 4 low — assessment `3338c6437c37` |
-| Clean (`fixtures/clean-nextjs-supabase/`) | **30** | 3 critical, 12 high, 13 medium, 2 low — assessment `4b1afe78c8ae` |
+| Vulnerable (`fixtures/vulnerable-nextjs-supabase/`) | **54** | 8 critical, 21 high, 21 medium, 4 low — assessment `6e058adae07f` |
+| Clean (`fixtures/clean-nextjs-supabase/`) | **0** | — assessment `82abb54bf799` |
 
-The clean fixture's 3 criticals are dependency vulnerabilities in `next` 14.2.32 with unproven reachability (see [VALIDATION.md](VALIDATION.md) §1–§2). They are kept at critical as dependency severity and are actionable by upgrading — not presented as confirmed exploitable. The clean fixture does **not** claim a vulnerability-free dependency tree.
+The clean fixture now scans clean (0 findings) because its dependencies were upgraded in the 2026-11-30 baseline (Next 15.5.29). The freeze-era numbers (vulnerable 53, clean 30 with 3 critical dependency findings in `next` 14.2.32) are recorded in [VALIDATION.md](VALIDATION.md) §1–§2. No scan result is a claim that an application is secure — see [VALIDATION.md](VALIDATION.md) and [PLAN-PHASES.md](PLAN-PHASES.md).
 
 Full audit tables, the per-critical deep dives, and the before/after results are in [VALIDATION.md](VALIDATION.md).
 
@@ -108,7 +156,7 @@ vulnora/
   rules/             Vulnora-owned Semgrep rules only
                      (never Semgrep registry rules — see VALIDATION.md)
   fixtures/          Seeded vulnerable and clean Next.js + Supabase samples
-  tests/             pytest — 41 tests
+  tests/             pytest — 96 tests
   PLAN.md            Plan, acceptance criteria, and deferred list
   VALIDATION.md      Validation & hardening report (§1–§10)
 ```
