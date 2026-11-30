@@ -1,6 +1,6 @@
 """Vulnora CLI prototype.
 
-  python -m vulnora_cli scan <path> [--scanners gitleaks,semgrep,trivy,osv-scanner]
+  python -m vulnora_cli scan <path> [--scanners gitleaks,semgrep,trivy,osv-scanner] [--max-workers N]
   python -m vulnora_cli report <assessment-id> --project <path>
   python -m vulnora_cli serve [--port 8000]
 
@@ -21,7 +21,7 @@ from vulnora_cli.checks_nextjs_supabase import run_checks
 from vulnora_cli.discovery import discover
 from vulnora_cli.normalize import dedupe, sort_findings
 from vulnora_cli.report import render_html
-from vulnora_cli.scanners import run_gitleaks, run_osv, run_semgrep, run_trivy
+from vulnora_cli.scanners import CANONICAL_ORDER, resolve_max_workers, run_all_scanners
 from vulnora_cli.store import list_assessments, load_assessment, save_assessment
 
 RULES_DIR = Path(__file__).resolve().parents[2] / "rules"
@@ -43,19 +43,24 @@ def cmd_scan(args) -> int:
           f"migrations={len(disc.migration_files)}")
     findings, status = [], {}
     wanted = set(args.scanners.split(",")) if args.scanners else {"gitleaks", "semgrep", "trivy", "osv-scanner"}
-    if "gitleaks" in wanted:
-        f, s = run_gitleaks(root); findings += f; status["gitleaks"] = s; print(f"  gitleaks: {len(f)} findings ({s})")
-    if "semgrep" in wanted:
-        f, s = run_semgrep(root, RULES_DIR); findings += f; status["semgrep"] = s; print(f"  semgrep: {len(f)} findings ({s})")
-    if "trivy" in wanted:
-        f, s = run_trivy(root); findings += f; status["trivy"] = s; print(f"  trivy: {len(f)} findings ({s})")
-    if "osv-scanner" in wanted:
-        f, s = run_osv(root); findings += f; status["osv-scanner"] = s; print(f"  osv-scanner: {len(f)} findings ({s})")
-    # Vulnora-owned checks (always run for Next.js/Supabase projects)
+    # Vulnora-owned checks (always run for Next.js/Supabase projects) run as
+    # a fifth task in the same pool — pure local file reads, safe to parallelise.
+    extra_tasks = {}
     if disc.is_nextjs or disc.is_supabase:
-        vc = run_checks(root, disc)
-        findings += vc; status["vulnora-check"] = "ok"
-        print(f"  vulnora-check: {len(vc)} findings (ok)")
+        extra_tasks["vulnora-check"] = lambda: (run_checks(root, disc), "ok")
+    # Phase 1: scanners run concurrently (ThreadPoolExecutor; the work is in
+    # subprocesses). Results come back in canonical scanner order, so dedupe()
+    # sees the same input order as the old sequential run. One failed scanner
+    # records its error status and yields [], never cancelling the others.
+    findings_by_name, status = run_all_scanners(
+        root, RULES_DIR, wanted=wanted,
+        max_workers=resolve_max_workers(getattr(args, "max_workers", None)),
+        extra_tasks=extra_tasks)
+    for name in CANONICAL_ORDER:
+        if name in findings_by_name:
+            f = findings_by_name[name]
+            findings += f
+            print(f"  {name}: {len(f)} findings ({status[name]})")
     findings = sort_findings(dedupe(findings))
     data = save_assessment(root, disc, findings, status, target=str(root))
     by_sev = data["summary"]["by_severity"]
@@ -92,7 +97,10 @@ def cmd_serve(args) -> int:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="vulnora", description="Vulnora prototype — local-first security auditing")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("scan"); s.add_argument("path"); s.add_argument("--scanners", default=""); s.set_defaults(fn=cmd_scan)
+    s = sub.add_parser("scan"); s.add_argument("path"); s.add_argument("--scanners", default="")
+    s.add_argument("--max-workers", type=int, default=None,
+                   help="max concurrent scanners (1-8; default 4, or VULNORA_MAX_WORKERS)")
+    s.set_defaults(fn=cmd_scan)
     r = sub.add_parser("report"); r.add_argument("assessment"); r.add_argument("--project", required=True); r.set_defaults(fn=cmd_report)
     v = sub.add_parser("serve"); v.add_argument("--port", type=int, default=8000); v.set_defaults(fn=cmd_serve)
     args = p.parse_args(argv)

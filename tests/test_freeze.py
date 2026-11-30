@@ -88,11 +88,11 @@ def test_html_report_has_dependency_explainer_and_isolation_warning():
 def test_cli_scan_prints_isolation_warning(monkeypatch, tmp_path, capsys):
     import vulnora_cli.__main__ as cli_main
 
-    monkeypatch.setattr(cli_main, "run_gitleaks", lambda root: ([], "ok"))
-    monkeypatch.setattr(cli_main, "run_semgrep", lambda root, rules: ([], "ok"))
-    monkeypatch.setattr(cli_main, "run_trivy", lambda root: ([], "ok"))
-    monkeypatch.setattr(cli_main, "run_osv", lambda root: ([], "ok"))
-    monkeypatch.setattr(cli_main, "run_checks", lambda root, disc: [])
+    # Phase 1: scanners run behind run_all_scanners, not as four separate
+    # imports in __main__ — patch that seam instead (same behaviour pinned).
+    monkeypatch.setattr(cli_main, "run_all_scanners",
+                        lambda root, rules, wanted=None, max_workers=None,
+                        extra_tasks=None: ({}, {}))
     rc = cli_main.main(["scan", str(tmp_path)])
     assert rc == 0
     assert WARNING in capsys.readouterr().out

@@ -110,7 +110,13 @@ class Finding(BaseModel):
 
 def dedupe(findings: list[Finding]) -> list[Finding]:
     """Merge findings with the same id, keeping earliest first_seen, latest last_seen,
-    and union of evidence (max 5 excerpts). First finding wins on title/description."""
+    and union of evidence (max 5 excerpts). First finding wins on title/description.
+
+    NOTE (Phase 1): input order is significant — the first finding for an id
+    supplies the surviving title/description/CVSS. Callers running scanners
+    in parallel MUST feed findings in canonical scanner order
+    (scanners.CANONICAL_ORDER), never in completion order, or merged
+    findings would vary run to run."""
     by_id: dict[str, Finding] = {}
     for f in findings:
         if f.id in by_id:
