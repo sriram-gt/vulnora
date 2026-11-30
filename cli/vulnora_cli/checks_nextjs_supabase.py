@@ -113,9 +113,14 @@ def run_checks(root: Path, disc: Discovery) -> list[Finding]:
                     impact="Anyone can extract the key from the shipped bundle and use it with full database privileges.",
                     remediation="Remove the NEXT_PUBLIC_ prefix, keep the service-role key server-only, and rotate it immediately if it was ever shipped.",
                     provenance=Provenance.vulnora_check))
-    # service_role referenced in client code
+        # service_role referenced in client code
     for rel in disc.supabase_client_files:
-        if rel.startswith("app/") or "components" in rel or "lib/client" in rel:
+        if (
+    rel.startswith("app/")
+    or "components" in rel
+    or "lib/client" in rel
+    or "lib/supabase-client." in rel
+):
             text = _read(root / rel)
             if SERVICE_ROLE.search(text):
                 out.append(Finding.new(
