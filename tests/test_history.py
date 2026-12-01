@@ -550,8 +550,14 @@ def test_save_assessment_resolved_not_counted(tmp_path):
 
 # --- Real vulnerable fixture: first Phase 4 scan -----------------------------
 def test_first_phase4_scan_on_vulnerable_fixture_is_existing_not_new(tmp_path, monkeypatch):
-    """Correction B on the real fixture: the 54 pre-existing findings
-    appear as `existing` on the first Phase 4 scan, never as `new`."""
+    """Correction B on the real fixture, Stage 6 shape: the first
+    Stage 6 scan on a fixture copy shows all 51 findings as
+    `existing`, never `new` — the Stage 5 id_aliases migration runs
+    in apply_scan, merging the old member records into the two
+    canonical records (first_seen backfilled to the earliest member
+    first_seen) instead of leaving the canonicals `new` and their
+    member ids to resolve on the next scan. The 5 old member ids are
+    superseded_by their canonical id and never appear as resolved."""
     # /tmp is a 512 MB tmpfs on this VM; the 500 MB pre-flight floor
     # would otherwise fail spuriously as pytest tmp dirs accumulate.
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
@@ -562,29 +568,51 @@ def test_first_phase4_scan_on_vulnerable_fixture_is_existing_not_new(tmp_path, m
         assessments = sorted((copy / ".vulnora" / "assessments").glob("*.json"),
                              key=lambda p: p.stat().st_mtime)
         data = json.loads(assessments[-1].read_text())
-        assert data["summary"]["total"] == 54
+        assert data["summary"]["total"] == 51  # Stage 5: 54 -> 51
         by_sev = data["summary"]["by_severity"]
-        assert (by_sev["critical"], by_sev["high"], by_sev["medium"], by_sev["low"]) == (8, 21, 21, 4)
-        assert data["lifecycle_summary"] == {"new": 0, "existing": 54, "resolved": 0,
+        assert (by_sev["critical"], by_sev["high"], by_sev["medium"], by_sev["low"]) == (5, 21, 21, 4)
+        assert data["lifecycle_summary"] == {"new": 0, "existing": 51, "resolved": 0,
                                              "reappeared": 0, "coverage_gap": 0}
         assert data["previous_assessment_id"] is None
         assert data["scan_mode"] == "full"
         assert data["change_summary"]["fallback_full_scan"] is True
         assert data["change_summary"]["fallback_reason"] == "no-prior-state"
         history = read_history(copy)
-        # Backfill groups across ALL 66 accumulated assessments (correction
-        # B), so history carries 110 records: the 54 current findings plus
-        # 56 stale ones (old Trivy CVEs from earlier lockfile/DB states, 3
-        # pre-Phase-3 Gitleaks cache false positives, superseded check
-        # variants). All 54 current findings are "existing"; the stale
-        # records resolve on the next full-coverage scan (rule 4), not here.
-        assert len(history["findings"]) == 110
+        # Backfill groups across ALL accumulated assessments
+        # (correction B), so history carries 112 records: the 110
+        # Phase 4 records plus the 2 canonical records created by
+        # the Stage 5 verification assessments. All 51 current
+        # findings are "existing"; the canonicals' first_seen is
+        # backfilled to the earliest member first_seen (the
+        # pre-Stage-5 003-env predecessor for the service-role
+        # canonical).
+        assert len(history["findings"]) == 112
         current_ids = {f["id"] for f in data["findings"]}
         assert current_ids <= set(history["findings"])
+        canonical_ids = {f["id"] for f in data["findings"]
+                         if f.get("canonical_id")}
+        assert len(canonical_ids) == 2
         assert all(history["findings"][fid]["lifecycle"] == "existing"
                    for fid in current_ids)
         assert all(history["findings"][fid]["first_seen"] is not None
                    for fid in current_ids)
+        service_canon = next(
+            fid for fid in canonical_ids
+            if history["findings"][fid]["rule_id"] == "jwt"
+            and len(history["findings"][fid]["sources"]) == 4)
+        anon_canon = next(fid for fid in canonical_ids
+                          if fid != service_canon)
+        assert history["findings"][service_canon]["first_seen"] == \
+            "2026-11-29T18:06:49.760749+00:00"
+        assert history["findings"][anon_canon]["first_seen"] == \
+            "2026-11-29T18:23:25.586031+00:00"
+        for mid in ("8dd2447e12d41b24", "6eb312f93cfd2e19",
+                    "b479de10d5e4965c", "efdd380f18febe19"):
+            assert history["id_aliases"][mid] == service_canon
+            assert history["findings"][mid]["superseded_by"] == service_canon
+        assert history["id_aliases"]["cb26ebbe185aae17"] == anon_canon
+        assert history["findings"]["cb26ebbe185aae17"]["superseded_by"] == \
+            anon_canon
 
 # --- Backfill provenance (review §1: sources must be a safe superset) -----
 def _legacy_record(fid, scanner, rule, asset, confidence="corroborated",
@@ -679,7 +707,9 @@ def test_backfilled_cve_never_resolves_when_osv_fails(tmp_path, monkeypatch):
         assert s1["lifecycle_summary"] == {"new": 0, "existing": 54,
                                            "resolved": 0, "reappeared": 0,
                                            "coverage_gap": 0}
-        assert len(read_history(copy)["findings"]) == 110
+        # Stage 6: backfill now also carries the 2 canonical records
+        # created by the Stage 5 verification assessments (110 + 2).
+        assert len(read_history(copy)["findings"]) == 112
         # Scan 2: same 54 findings, OSV failed.
         failed_osv = dict(ok5)
         failed_osv["osv-scanner"] = ScannerResult(

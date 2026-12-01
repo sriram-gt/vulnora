@@ -608,7 +608,7 @@ def _cli_scan(monkeypatch, root, argv):
 
     def fake_run_all(root_, rules, wanted=None, max_workers=None,
                      extra_tasks=None, tmpdir=None, total_timeout=None,
-                     cache=None, cache_keys=None):
+                     cache=None, cache_keys=None, identity_key=None):
         out = {}
         for name in sorted((wanted or set()) | set(extra_tasks or {})):
             key = (cache_keys or {}).get(name) if cache is not None else None
@@ -664,7 +664,7 @@ def test_cli_cache_info(tmp_path, monkeypatch, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "Cache directory" in out
-    assert "Format version: 1" in out
+    assert "Format version: 2" in out  # Phase 5 Stage 1: format bump 1 -> 2
     assert "Entries:" in out
     assert "OSV TTL" in out
 

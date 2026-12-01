@@ -44,7 +44,7 @@ from .normalize import Finding
 from .privacy import redact_finding_dict
 from .scanners import STATUS_OK, ScannerResult, resolve_tool
 
-CACHE_FORMAT_VERSION = 1
+CACHE_FORMAT_VERSION = 2  # Phase 5 Stage 1: Finding model gained PD-5 fields + disposition rename
 CACHE_DIRNAME = "cache"
 
 # OSV is network-backed: an unchanged lockfile does NOT mean the
@@ -169,10 +169,18 @@ def hash_dir_files(d: Path, suffixes: tuple[str, ...] = (".yaml", ".yml")) -> st
     return h.hexdigest()
 
 
-def _canonical_key_material(scanner: str, components: dict[str, str]) -> str:
+def _canonical_key_material(scanner: str, components: dict[str, str],
+                            identity_key_id: str | None = None) -> str:
     """The cache key: SHA-256 of the canonical JSON of every input that
-    can materially change this scanner's results."""
+    can materially change this scanner's results.
+
+    Phase 5 Stage 2 (PD-11): `identity_key_id` (16 hex, sha256 of the
+    identity-key bytes) is part of the key material, so re-keying
+    invalidates all cache entries — a stale-key cached finding would
+    otherwise correlate against the wrong key. It is a public
+    fingerprint, never logged or printed."""
     payload = {"format": CACHE_FORMAT_VERSION, "scanner": scanner,
+               "identity_key_id": identity_key_id or "",
                "components": dict(sorted(components.items()))}
     return _sha256_hex(json.dumps(payload, sort_keys=True).encode())
 
@@ -594,13 +602,18 @@ class Cache:
 
 # --- Key construction --------------------------------------------------------
 def build_cache_keys(root: Path, rules_dir: Path, discovery: Discovery,
-                     cache: Cache) -> dict[str, CacheKey | None]:
+                     cache: Cache, identity_key_id: str | None = None) -> dict[str, CacheKey | None]:
     """Compute the cache key for every scanner, sharing the expensive
     inputs (one tree hash, one version lookup per binary, one DB read).
 
     Returns {scanner: CacheKey} — a None value means "do not cache this
     scanner": currently only Trivy when its DB metadata is unavailable
     (a stale DB must never be reused silently).
+
+    `identity_key_id` (Phase 5 Stage 2, PD-11): the 16-hex fingerprint
+    of the project's identity key; re-keying invalidates every entry.
+    None (e.g. callers that predate Phase 5) behaves as a fixed empty
+    marker, so keys stay stable across builds for the same input.
     """
     root = Path(root)
     tree = hash_tree(root)
@@ -618,7 +631,8 @@ def build_cache_keys(root: Path, rules_dir: Path, discovery: Discovery,
 
     def key(scanner: str, components: dict[str, str]) -> CacheKey:
         return CacheKey(scanner=scanner,
-                        key=_canonical_key_material(scanner, components),
+                        key=_canonical_key_material(scanner, components,
+                                                    identity_key_id),
                         components=components)
 
     keys: dict[str, CacheKey | None] = {}

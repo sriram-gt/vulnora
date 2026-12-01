@@ -31,7 +31,8 @@ from vulnora_cli import state as state_mod
 from vulnora_cli.cache import CACHE_DISABLED, Cache, build_cache_keys, hash_dir_files
 from vulnora_cli.checks_nextjs_supabase import run_checks
 from vulnora_cli.discovery import discover
-from vulnora_cli.normalize import dedupe, sort_findings
+from vulnora_cli.identity import identity_key_id, load_or_create_identity_key
+from vulnora_cli.normalize import canonical_merge, dedupe, sort_findings
 from vulnora_cli.report import render_html
 from vulnora_cli.scanners import (
     CANONICAL_ORDER, INCOMPLETE_STATUSES, STATUS_OK, ScannerResult,
@@ -140,17 +141,29 @@ def cmd_scan(args) -> int:
     if fallback_reason is not None:
         change_summary["fallback_full_scan"] = True
         change_summary["fallback_reason"] = fallback_reason
+    # Phase 5 Stage 2 (PD-11): load the project's identity key ONCE per
+    # scan, before run_all_scanners, and pass it to the scanner parsers
+    # and run_checks so every finding in this scan uses the same key.
+    # Warnings are printed visibly; key material is never printed.
+    # A key problem never fails the scan (load returns an ephemeral key
+    # with a warning in that case).
+    identity_key, identity_warnings = load_or_create_identity_key(root)
+    for w in identity_warnings:
+        print(w)
     # Vulnora-owned checks (always run for Next.js/Supabase projects) run as
     # a fifth task in the same pool — pure local file reads, safe to parallelise.
     extra_tasks = {}
     if disc.is_nextjs or disc.is_supabase:
         extra_tasks["vulnora-check"] = lambda: ScannerResult(
-            findings=run_checks(root, disc), status=STATUS_OK)
+            findings=run_checks(root, disc, identity_key=identity_key), status=STATUS_OK)
     # Phase 3: build the cache keys once (one tree hash, one version
     # lookup per binary, one Trivy DB read) and pass the Cache into the
     # orchestration, which looks each scanner up before running it.
-    # --no-cache disables reads AND writes for this scan.
-    cache_keys = build_cache_keys(root, RULES_DIR, disc, _cache) \
+    # --no-cache disables reads AND writes for this scan. The identity
+    # key fingerprint is part of the key material (PD-11): re-keying
+    # invalidates all cache entries.
+    cache_keys = build_cache_keys(root, RULES_DIR, disc, _cache,
+                                  identity_key_id=identity_key_id(identity_key)) \
         if _cache.enabled else {}
     # Keep the pre-scoping keys for state.json: the scoped run still
     # used the rules, and state records the run's inputs.
@@ -188,6 +201,7 @@ def cmd_scan(args) -> int:
         extra_tasks=extra_tasks, tmpdir=tmp_choice.path,
         total_timeout=total_timeout,
         cache=_cache, cache_keys=cache_keys,
+        identity_key=identity_key,
         **scan_kwargs)
     findings = []
     failed = []
@@ -217,6 +231,18 @@ def cmd_scan(args) -> int:
     change_summary["scanners_invalidated"] = sorted(
         n for n, r in results.items() if r.cache_status == "invalidated")
     findings = sort_findings(dedupe(findings))
+    # Phase 5 Stage 5 (PD-1/PD-2/PD-3): L2 canonical pass — merge L1
+    # findings that describe one underlying issue (service-role,
+    # dependency aliases, secrets) and link related findings into
+    # groups without merging (RLS). Runs after L1 dedupe, before
+    # apply_scan. Stage 6 (PD-6): apply_scan runs the id_aliases
+    # migration for canonical findings, so the first Stage 6 scan
+    # shows each canonical finding as `existing` (first_seen backfilled
+    # to the earliest member first_seen) and its old member ids as
+    # superseded, never as resolved. Totals are unaffected by that
+    # (51 expected on the vulnerable fixture).
+    findings, finding_groups = canonical_merge(findings)
+    findings = sort_findings(findings)
     status_strings = {n: r.status_string() for n, r in results.items()}
     details = {n: r.to_dict() for n, r in results.items()}
     # Phase 4: lifecycle/history under the history lock (apply_scan
@@ -251,6 +277,7 @@ def cmd_scan(args) -> int:
                            scan_mode=scan_mode, change_summary=change_summary,
                            lifecycle_summary=scan["lifecycle_summary"],
                            resolved=scan["resolved"],
+                           finding_groups=finding_groups,
                            history_recovery=scan["history_recovery"])
     # Phase 4: state.json is written AFTER a successful assessment save
     # (exit 0 or 3 — this point is only reached on those paths), under
