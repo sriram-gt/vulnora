@@ -37,6 +37,7 @@ from vulnora_cli.history import (
     compute_checksum,
     load_history,
     project_id_for,
+    resolve_canonical_id,
     save_history,
 )
 from vulnora_cli.normalize import Finding
@@ -144,7 +145,14 @@ def patch_finding_status(aid: str, fid: str, payload: dict):
     (3) only on success, update the SQLite projection; (4) only on
     success of both, return 200. The lock is never held across the
     HTTP response. A PATCH on a disposition of "unknown" returns 409
-    (re-set only via `vulnora history acknowledge-recovery`)."""
+    (re-set only via `vulnora history acknowledge-recovery`).
+
+    Phase 5 Stage 7 (PD-14/§4.1a/§8): an old member id resolves
+    through the alias map to the canonical finding — the disposition
+    lands on the canonical record and the response is 200 with
+    ``finding_id`` = the canonical id and ``resolved_from`` naming
+    the old id (present only when an alias was resolved). 404 only
+    if neither the old id nor any canonical id exists."""
     if not _AID12_RE.match(aid or "") or not _FID16_RE.match(fid or ""):
         raise HTTPException(400, "invalid id")
     status = payload.get("status") if isinstance(payload, dict) else None
@@ -153,8 +161,12 @@ def patch_finding_status(aid: str, fid: str, payload: dict):
     data = store.get_assessment(aid)
     if not data:
         raise HTTPException(404, "assessment not found")
-    if store.get_finding(aid, fid) is None:
-        raise HTTPException(404, "finding not found")
+    # Alias-aware existence is decided inside the lock, against
+    # history.json: get_finding resolves an old member id to the
+    # canonical row (same or another assessment of the project), and
+    # a canonical record may live in history.json with no findings
+    # row in this assessment at all — the 404 is "neither the old id
+    # nor any canonical id exists", checked below.
     project_raw = data.get("project")
     if not project_raw:
         return JSONResponse(content={"error": "disposition_store_unavailable",
@@ -178,6 +190,7 @@ def patch_finding_status(aid: str, fid: str, payload: dict):
                                           "detail": "recomputed project_id does not match "
                                                     "the assessment record"}, status_code=409)
     disposition_updated_at: str | None = None
+    canonical_id = fid
     try:
         # Steps 1-3 under the stable project lock.
         with acquire_history_lock(target):
@@ -191,7 +204,26 @@ def patch_finding_status(aid: str, fid: str, payload: dict):
                     "error": "project_identity_mismatch",
                     "detail": "history.json belongs to a different project identity"},
                     status_code=409)
-            record = (history.get("findings") or {}).get(fid)
+            # Phase 5 Stage 7: resolve the addressed id through the
+            # alias map (history.json first, then the server alias
+            # table) to the canonical id; the disposition lives on
+            # the canonical record.
+            canonical_id = resolve_canonical_id(history, fid)
+            if canonical_id == fid:
+                try:
+                    alias_conn = store.connect()
+                    try:
+                        canonical_id = store.resolve_alias(
+                            alias_conn, recomputed_pid, fid)
+                    finally:
+                        alias_conn.close()
+                except Exception:
+                    canonical_id = fid
+            record = (history.get("findings") or {}).get(canonical_id)
+            if record is None and canonical_id != fid:
+                record = (history.get("findings") or {}).get(fid)
+                if record is not None:
+                    canonical_id = fid
             if record is None:
                 return JSONResponse(content={"error": "finding not found in history"}, status_code=404)
             if record.get("disposition") == "unknown":
@@ -214,7 +246,22 @@ def patch_finding_status(aid: str, fid: str, payload: dict):
                     with conn:
                         store.write_history_projection(conn, recomputed_pid,
                                                        history, checksum)
-                        store.update_finding_status(conn, aid, fid, status)
+                        # Update the addressed row and the canonical
+                        # row in the named assessment, if present.
+                        # A row missing in this assessment is not an
+                        # error: the disposition lives in history and
+                        # the projection is updated; the canonical row
+                        # may live in another assessment of the
+                        # project (get_finding resolves it there).
+                        for target_id in {fid, canonical_id}:
+                            try:
+                                store.update_finding_status(
+                                    conn, aid, target_id, status)
+                            except ValueError:
+                                pass
+                        store._sync_aliases(
+                            conn, recomputed_pid,
+                            history.get("id_aliases") or {})
                 finally:
                     conn.close()
             except Exception as exc:
@@ -232,10 +279,15 @@ def patch_finding_status(aid: str, fid: str, payload: dict):
         # disposition unchanged, never report success.
         return JSONResponse(content={"error": "disposition_store_unavailable",
                                           "detail": str(exc)}, status_code=503)
-    # Step 4: only on success of both.
-    return {"assessment_id": aid, "finding_id": fid, "status": status,
-            "disposition": status, "disposition_updated_at": disposition_updated_at,
-            "project_id": recomputed_pid}
+    # Step 4: only on success of both. PD-8: status and disposition
+    # are identical; resolved_from is present only when an alias was
+    # resolved (PD-14, §8).
+    response = {"assessment_id": aid, "finding_id": canonical_id, "status": status,
+                "disposition": status, "disposition_updated_at": disposition_updated_at,
+                "project_id": recomputed_pid}
+    if canonical_id != fid:
+        response["resolved_from"] = fid
+    return response
 
 
 @app.get("/api/projects/{project_id}/history-consistency")

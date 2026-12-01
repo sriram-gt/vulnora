@@ -199,7 +199,7 @@ def test_migrations_fresh_db(tmp_path):
     try:
         versions = [r[0] for r in conn.execute(
             "SELECT version FROM schema_version ORDER BY version")]
-        assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9]
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"schema_version", "projects", "finding_history",
@@ -217,7 +217,7 @@ def test_migrations_fresh_db(tmp_path):
     conn = db_mod.connect()
     try:
         assert [r[0] for r in conn.execute(
-            "SELECT version FROM schema_version ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8]
+            "SELECT version FROM schema_version ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     finally:
         conn.close()
 
@@ -271,7 +271,7 @@ def test_migrations_pre_phase4_db(monkeypatch, tmp_path):
     conn = db_mod.connect()
     try:
         assert [r[0] for r in conn.execute(
-            "SELECT version FROM schema_version ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8]
+            "SELECT version FROM schema_version ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
         # No destructive change: original rows intact.
         assert conn.execute("SELECT COUNT(*) FROM assessments").fetchone()[0] == 2
         assert conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 3
@@ -329,7 +329,7 @@ def test_migrations_real_db_copy(tmp_path):
             assert conn.execute("SELECT COUNT(*) FROM assessments").fetchone()[0] == n_assess
             assert conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == n_find
             assert [r[0] for r in conn.execute(
-                "SELECT version FROM schema_version ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8]
+                "SELECT version FROM schema_version ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
             assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] >= 1
             assert conn.execute("SELECT COUNT(*) FROM finding_history").fetchone()[0] >= 1
         finally:
@@ -750,7 +750,7 @@ def test_concurrent_scan_and_patch(client, tmp_path):
         assert client.post(f"/api/assessments/{aid1}/import",
                            json={"path": str(copy)}).status_code == 200
         data = json.loads((copy / ".vulnora" / "assessments" / f"{aid1}.json").read_text())
-        assert data["summary"]["total"] == 54
+        assert data["summary"]["total"] == 51  # Stage 5: 54 -> 51
         fid = data["findings"][0]["id"]
         pid = project_id_for(copy)
         results: dict = {}
@@ -801,7 +801,7 @@ def test_disposition_end_to_end_rescan(client, tmp_path):
         # Rescan through the dashboard path (POST /api/scans runs the CLI).
         resp = client.post("/api/scans", json={"path": str(copy)})
         assert resp.status_code == 200, resp.text
-        assert resp.json()["summary"]["total"] == 54
+        assert resp.json()["summary"]["total"] == 51  # Stage 5: 54 -> 51
         aid2 = resp.json()["id"]
         assert aid2 != aid1
         for aid in (aid1, aid2):
@@ -1005,7 +1005,7 @@ def test_migration_step6_recomputes_stale_project_id(client, tmp_path, monkeypat
     conn = db_mod.connect()  # runs migrations 6-8
     vers = [r[0] for r in conn.execute(
         "SELECT version FROM schema_version ORDER BY version")]
-    assert vers == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert vers == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     assert conn.execute("SELECT COUNT(*) FROM assessments").fetchone()[0] == 2
     assert conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 2
     assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 2

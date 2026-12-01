@@ -13,6 +13,7 @@ user data, or removes a column.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 # Migration versions, in order (audit §14g). Each step is idempotent and
 # guarded; a failed step rolls back that step only and surfaces the error.
-_MIGRATION_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8)
+_MIGRATION_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9)
 
 
 def _now() -> str:
@@ -233,6 +234,21 @@ def _history_record_from_finding_row(finding: dict, created_at: str,
         "asset": finding.get("asset") or "",
         "severity": finding.get("severity") or "medium",
         "title": finding.get("title") or "",
+        # Phase 5 Stage 7 (§6 item 6): projection whitelist extension.
+        # canonical_id is the new join key (self-canonical when the
+        # finding carries none); contributing_rule_ids /
+        # severities_by_source / severity_disagreement are copied so
+        # the projection can answer merge questions without reading
+        # data_json. Evidence / CVSS-by-source stay in findings
+        # .data_json only.
+        "canonical_id": _canonical_id_for_finding(finding),
+        "contributing_rule_ids": sorted(set(
+            finding.get("contributing_rule_ids") or []
+            ) | ({finding["rule_id"]} if finding.get("rule_id") else set())),
+        "severities_by_source": dict(finding.get("severities_by_source") or {}),
+        "severity_disagreement": bool(finding.get("severity_disagreement")),
+        "member_ids": sorted({m["id"] for m in finding.get("merged_from") or []
+                              if isinstance(m, dict) and m.get("id")}),
     }
 
 
@@ -290,8 +306,252 @@ def _step8_history_projection_columns(conn: sqlite3.Connection) -> None:
                      "disposition_unrecoverable INTEGER DEFAULT 0")
 
 
+# --- Phase 5 Stage 7: alias map (server mirror of history.json id_aliases) --
+
+def _has_alias_table(conn: sqlite3.Connection) -> bool:
+    return _has_table(conn, "finding_id_aliases")
+
+
+def _alias_map_for_project(conn: sqlite3.Connection,
+                           project_id: str | None = None) -> dict[str, str]:
+    """Raw old_id -> canonical_id map from finding_id_aliases, scoped
+    to one project. A project_id is required: finding-id
+    fingerprints are sha256(rule|asset|line) over a RELATIVE asset,
+    so two projects with the same file layout share member ids, and
+    the table's PRIMARY KEY is (old_id, project_id) (Fix 0, Stage 8
+    — the original §6 item 4 single-column PK silently dropped the
+    second project's alias and leaked resolutions across projects).
+    With no project_id there is no safe map to return, so {}."""
+    if not _has_alias_table(conn) or not project_id:
+        return {}
+    rows = conn.execute(
+        "SELECT old_id, canonical_id FROM finding_id_aliases"
+        " WHERE project_id=?", (project_id,)).fetchall()
+    return {r["old_id"]: r["canonical_id"] for r in rows
+            if r["old_id"] and r["canonical_id"]}
+
+
+def resolve_alias(conn: sqlite3.Connection, project_id: str | None,
+                  finding_id: str) -> str:
+    """Resolve an old member id through the server alias table to its
+    canonical id (PD-6/§4.1a, server side). Follows chains (old
+    canonical -> new canonical after a re-key) with a cycle guard;
+    ids with no alias resolve to themselves. STRICTLY project-scoped
+    (Fix 0, Stage 8): there is no global fallback — the same member
+    id in another project must never resolve to this project's
+    canonical id. When project_id is unknown the id is returned
+    unchanged; every real call site passes a known project."""
+    if not finding_id or not project_id:
+        return finding_id
+    scoped = _alias_map_for_project(conn, project_id)
+    current = finding_id
+    seen: set[str] = set()
+    while current in scoped and current not in seen:
+        seen.add(current)
+        nxt = scoped.get(current)
+        if not isinstance(nxt, str) or not nxt:
+            break
+        current = nxt
+    return current
+
+
+def _upsert_alias(conn: sqlite3.Connection, old_id: str, canonical_id: str,
+                  project_id: str, *, force: bool = False) -> bool:
+    """Write one alias row. Returns False when nothing was written.
+    Non-force population (step 9 / import of a merged_from map) uses
+    INSERT OR IGNORE: it must never silently re-point an alias that
+    already belongs to a different canonical id — a re-point is a
+    re-key and goes through _repoint_alias, which marks the old
+    canonical superseded. Force upserts only ever re-point an alias
+    that already belongs to the same project (or has no row yet).
+    Rows are keyed by (old_id, project_id) (Fix 0, Stage 8): the
+    same member id in another project is a different row, never a
+    conflict."""
+    if not old_id or not canonical_id or old_id == canonical_id or not project_id:
+        return False
+    if not _has_alias_table(conn):
+        return False
+    existing = conn.execute(
+        "SELECT canonical_id FROM finding_id_aliases"
+        " WHERE old_id=? AND project_id=?",
+        (old_id, project_id)).fetchone()
+    if existing is not None:
+        if existing["canonical_id"] == canonical_id:
+            return False
+        if not force:
+            return False
+    conn.execute(
+        "INSERT INTO finding_id_aliases(old_id, canonical_id, project_id, migrated_at)"
+        " VALUES (?,?,?,?)"
+        " ON CONFLICT(old_id, project_id) DO UPDATE SET"
+        " canonical_id=excluded.canonical_id,"
+        " migrated_at=excluded.migrated_at",
+        (old_id, canonical_id, project_id, _now()))
+    return True
+
+
+def _repoint_alias(conn: sqlite3.Connection, old_id: str, canonical_id: str,
+                   project_id: str) -> None:
+    """Re-key re-point (PD-6 step 7 / §6 item 8): the alias for old_id
+    now targets canonical_id. Force-upsert (same project only)."""
+    _upsert_alias(conn, old_id, canonical_id, project_id, force=True)
+
+
+def _sync_aliases(conn: sqlite3.Connection, project_id: str,
+                  aliases: dict) -> None:
+    """Mirror an alias map (history.json id_aliases, or the map derived
+    from an imported assessment) into finding_id_aliases. Re-points
+    are allowed here because the source map is authoritative for this
+    project — a re-keyed CLI migration has already marked the old
+    canonical superseded in history.json before this runs."""
+    if not project_id or not _has_alias_table(conn):
+        return
+    for old_id, canonical_id in (aliases or {}).items():
+        if isinstance(old_id, str) and isinstance(canonical_id, str):
+            _upsert_alias(conn, old_id, canonical_id, project_id, force=True)
+
+
+def _aliases_from_assessment(data: dict) -> dict[str, str]:
+    """Alias map embedded in an imported assessment (§6 item 4): every
+    canonical finding's merged_from member ids point at its canonical
+    id, plus any top-level id_aliases map the assessment carries.
+    Old snapshots keep old ids in data_json; this map is what lets
+    step 9 / import resolve them without rewriting the snapshots."""
+    aliases: dict[str, str] = {}
+    for key in ("findings", "resolved"):
+        for f in data.get(key) or []:
+            if not isinstance(f, dict) or not f.get("id"):
+                continue
+            canonical_id = f.get("canonical_id")
+            if canonical_id and canonical_id != f["id"]:
+                aliases[f["id"]] = canonical_id
+            if canonical_id:
+                for m in f.get("merged_from") or []:
+                    if isinstance(m, dict) and m.get("id") and m["id"] != canonical_id:
+                        aliases[m["id"]] = canonical_id
+    top = data.get("id_aliases")
+    if isinstance(top, dict):
+        for old_id, canonical_id in top.items():
+            if isinstance(old_id, str) and isinstance(canonical_id, str) \
+                    and old_id != canonical_id:
+                aliases[old_id] = canonical_id
+    return aliases
+
+
+def _compute_canonical_id(finding: dict) -> str | None:
+    """Canonical id computed from a finding's credential_token (§6
+    item 8, re-key case): sha256(canonical key)[:16] via the CLI's
+    canonical_key_for. Only service-role / secret keys are
+    token-derived — dependency keys are alias-set derived and a
+    singleton dependency finding's computed key is its fingerprint,
+    so they are deliberately NOT treated as re-key evidence here.
+    Returns None when the finding carries no token-derived key."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
+        from vulnora_cli.normalize import Finding, canonical_key_for
+        obj = Finding.model_validate(dict(finding))
+        key = canonical_key_for(obj)
+    except Exception:
+        return None
+    if not key or not key.startswith(("service-role:", "secret:")):
+        return None
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def _canonical_id_for_finding(finding: dict) -> str:
+    """The canonical_id a history/projection record for this finding
+    should carry: the finding's stated canonical_id when present,
+    else its own id (self-canonical, §6 item 2 backfill rule)."""
+    canonical_id = finding.get("canonical_id")
+    if isinstance(canonical_id, str) and canonical_id:
+        return canonical_id
+    return finding.get("id") or ""
+
+
+def _step9_finding_normalization(conn: sqlite3.Connection) -> None:
+    """Migration step 9 (Phase 5 §6): (a) nullable canonical_id on
+    findings + finding_history; (b) backfill from data_json (stated
+    canonical id, else the finding's own id); (c) index on
+    finding_history(project_id, canonical_id); (d) the
+    finding_id_aliases mirror table, populated from any alias map
+    embedded in imported assessments (merged_from member ids, and any
+    top-level id_aliases) and from canonical history records'
+    member_ids / superseded_by. (e) No PK is rebuilt: finding_id
+    stays the stored key, canonical_id is the new join key; old
+    snapshots keep old ids in data_json. Idempotent: guarded by
+    PRAGMA table_info / IF NOT EXISTS / only-NULL backfill /
+    INSERT OR IGNORE alias population."""
+    for table in ("findings", "finding_history"):
+        if "canonical_id" not in _table_columns(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN canonical_id TEXT")
+    conn.execute("CREATE TABLE IF NOT EXISTS finding_id_aliases("
+                 "old_id TEXT NOT NULL, canonical_id TEXT NOT NULL, "
+                 "project_id TEXT NOT NULL, migrated_at TEXT, "
+                 "PRIMARY KEY (old_id, project_id))")
+    # (b) Backfill findings.canonical_id from data_json.
+    for row in conn.execute(
+            "SELECT assessment_id, finding_id, data_json FROM findings"
+            " WHERE canonical_id IS NULL").fetchall():
+        try:
+            finding = json.loads(row["data_json"])
+        except Exception:
+            continue
+        canonical_id = _canonical_id_for_finding(finding) or row["finding_id"]
+        conn.execute("UPDATE findings SET canonical_id=? WHERE assessment_id=?"
+                     " AND finding_id=?",
+                     (canonical_id, row["assessment_id"], row["finding_id"]))
+    # (b) Backfill finding_history.canonical_id from its record data_json.
+    for row in conn.execute(
+            "SELECT project_id, finding_id, data_json FROM finding_history"
+            " WHERE canonical_id IS NULL").fetchall():
+        try:
+            record = json.loads(row["data_json"]) if row["data_json"] else {}
+        except Exception:
+            record = {}
+        canonical_id = record.get("canonical_id") or row["finding_id"]
+        conn.execute("UPDATE finding_history SET canonical_id=? WHERE project_id=?"
+                     " AND finding_id=?",
+                     (canonical_id, row["project_id"], row["finding_id"]))
+    # (c) Index on the new join key.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_finding_history_canonical"
+                 " ON finding_history(project_id, canonical_id)")
+    # (d) Populate the alias table from imported assessments.
+    for row in conn.execute(
+            "SELECT id, project_id, data_json FROM assessments").fetchall():
+        try:
+            data = json.loads(row["data_json"])
+        except Exception:
+            continue
+        project_id = row["project_id"]
+        if not project_id:
+            project_path = data.get("project")
+            if not project_path:
+                continue
+            try:
+                project_id = _project_id_for(str(project_path))
+            except Exception:
+                continue
+        for old_id, canonical_id in _aliases_from_assessment(data).items():
+            _upsert_alias(conn, old_id, canonical_id, project_id)
+    # (d) ... and from canonical history records (member_ids, superseded_by).
+    for row in conn.execute(
+            "SELECT project_id, finding_id, data_json FROM finding_history").fetchall():
+        try:
+            record = json.loads(row["data_json"]) if row["data_json"] else {}
+        except Exception:
+            continue
+        for mid in record.get("member_ids") or []:
+            if isinstance(mid, str) and mid != row["finding_id"]:
+                _upsert_alias(conn, mid, row["finding_id"], row["project_id"])
+        superseded_by = record.get("superseded_by")
+        if isinstance(superseded_by, str) and superseded_by \
+                and superseded_by != row["finding_id"]:
+            _upsert_alias(conn, row["finding_id"], superseded_by,
+                          row["project_id"])
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Run migration steps 1-8 in version order, each in its own
+    """Run migration steps 1-9 in version order, each in its own
     transaction, before any other statement reads the DB."""
     _run_step(conn, 1, _step1_create_schema_version)
     _run_step(conn, 2, _step2_create_projects)
@@ -301,6 +561,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _run_step(conn, 6, _step6_backfill_projects)
     _run_step(conn, 7, _step7_backfill_finding_history)
     _run_step(conn, 8, _step8_history_projection_columns)
+    _run_step(conn, 9, _step9_finding_normalization)
 
 
 def connect() -> sqlite3.Connection:
@@ -325,14 +586,25 @@ def write_history_projection(conn: sqlite3.Connection, project_id: str,
     fault-injection point for the crash-between-writes test: PATCH and
     import both go through it."""
     updated_at = history.get("updated_at") or _now()
+    history_mod = _history()
     for fid, rec in (history.get("findings") or {}).items():
+        # Phase 5 Stage 7 (§6 item 6 / §7): the projection row's
+        # canonical_id is the id this record resolves to through
+        # id_aliases — the canonical record itself, a superseded
+        # member's canonical, or (after a re-key) the new canonical.
+        # A record that carries an explicit canonical_id and has no
+        # alias entry keeps it; otherwise it is self-canonical.
+        canonical_id = history_mod.resolve_canonical_id(history, fid)
+        if canonical_id == fid and rec.get("canonical_id"):
+            canonical_id = rec["canonical_id"]
         conn.execute(
             "INSERT INTO finding_history"
-            "(project_id, finding_id, first_seen, last_seen, lifecycle, disposition,"
+            "(project_id, finding_id, canonical_id, first_seen, last_seen, lifecycle, disposition,"
             " disposition_updated_at, disposition_unrecoverable, last_assessment_id,"
             " resolved_at, reappeared_count, updated_at, history_checksum, data_json)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(project_id, finding_id) DO UPDATE SET"
+            " canonical_id=excluded.canonical_id,"
             " first_seen=excluded.first_seen, last_seen=excluded.last_seen,"
             " lifecycle=excluded.lifecycle, disposition=excluded.disposition,"
             " disposition_updated_at=excluded.disposition_updated_at,"
@@ -343,7 +615,7 @@ def write_history_projection(conn: sqlite3.Connection, project_id: str,
             " updated_at=excluded.updated_at,"
             " history_checksum=excluded.history_checksum,"
             " data_json=excluded.data_json",
-            (project_id, fid, rec.get("first_seen"), rec.get("last_seen"),
+            (project_id, fid, canonical_id, rec.get("first_seen"), rec.get("last_seen"),
              rec.get("lifecycle"), rec.get("disposition"),
              rec.get("disposition_updated_at"),
              1 if rec.get("disposition_unrecoverable") else 0,
@@ -352,26 +624,143 @@ def write_history_projection(conn: sqlite3.Connection, project_id: str,
              json.dumps(rec)))
 
 
-def _merge_assessment_into_history(history: dict, data: dict) -> bool:
+def _merge_assessment_into_history(history: dict, data: dict,
+                                   db_aliases: dict | None = None) -> bool:
     """Merge one imported assessment's findings + `resolved` array into
     the in-memory AUTHORITATIVE history (caller holds the history lock).
     Per finding: if absent, add it from the assessment record; if
     present, update last_seen/lifecycle ONLY when the incoming
     last_seen is strictly newer -- and NEVER touch disposition from the
     assessment (disposition lives only in history.json / PATCH, §14d).
-    Returns True when the history changed."""
+    Returns True when the history changed.
+
+    Phase 5 Stage 7 (§6 items 6, 8): the new Phase 5 fields are copied
+    into the record (canonical_id, contributing_rule_ids,
+    severities_by_source, severity_disagreement, member_ids), and a
+    re-key is detected and handled here — when a member id's alias
+    target differs from the canonical id of the incoming finding (the
+    alias target, or the canonical id computed from the finding's
+    credential_token), the old canonical record is marked
+    `superseded_by` the new id (never deleted), the alias map is
+    re-pointed (members and the old canonical id itself, so old ids
+    keep resolving — now to the new canonical), and the new canonical
+    record is created with disposition / first_seen transferred per
+    §4.7 step 4 (most-recent human disposition, PD-14 tie-break via
+    the CLI's _transfer_disposition). Two different canonical ids for
+    the same member set are never silently merged: a re-point only
+    happens when the new canonical finding is present in this
+    assessment."""
+    history_mod = _history()
     records = history.setdefault("findings", {})
+    aliases = history.setdefault("id_aliases", {})
     created_at = data.get("created_at") or _now()
     # Scanners that ran in this assessment (superset fallback for
     # corroborated records whose class is not in the reconstruction
     # table). The assessment's scanner_status keys are the runner names.
     scanners_ran = sorted((data.get("scanner_status") or {}).keys())
     changed = False
+    pending_rekey: dict[str, dict] = {}
+
+    def _apply_rekey(old_cid: str, new_cid: str, member_ids: list[str]) -> None:
+        """Mark old_cid superseded by new_cid, re-point aliases, and
+        stage (or apply) the §4.7 step 4 disposition/first_seen
+        transfer for the new canonical record."""
+        nonlocal changed
+        if not old_cid or old_cid == new_cid:
+            return
+        old_rec = records.get(old_cid)
+        candidates: list[tuple] = []
+        first_seens: list[str] = []
+        if old_rec is not None:
+            candidates.append((old_cid, old_rec.get("disposition") or "open",
+                               old_rec.get("disposition_updated_at"),
+                               bool(old_rec.get("disposition_unrecoverable"))))
+            if old_rec.get("first_seen"):
+                first_seens.append(old_rec["first_seen"])
+        for mid in member_ids:
+            mrec = records.get(mid)
+            if mrec is not None:
+                candidates.append((mid, mrec.get("disposition") or "open",
+                                   mrec.get("disposition_updated_at"),
+                                   bool(mrec.get("disposition_unrecoverable"))))
+                if mrec.get("first_seen"):
+                    first_seens.append(mrec["first_seen"])
+        if old_rec is not None:
+            old_rec["superseded_by"] = new_cid
+        for mid in member_ids:
+            aliases[mid] = new_cid
+        aliases[old_cid] = new_cid
+        changed = True
+        if not candidates:
+            return
+        disposition, disp_ts, unrecoverable, conflict = \
+            history_mod._transfer_disposition(candidates)
+        if old_rec is not None:
+            for c in old_rec.get("disposition_conflict") or []:
+                if c not in conflict:
+                    conflict.append(c)
+        transfer = {
+            "disposition": disposition,
+            "disposition_updated_at": disp_ts,
+            "disposition_unrecoverable": unrecoverable,
+            "disposition_conflict": conflict,
+            "first_seen": min(first_seens) if first_seens else None,
+        }
+        existing_new = records.get(new_cid)
+        if existing_new is not None:
+            existing_new["disposition"] = disposition
+            existing_new["disposition_updated_at"] = disp_ts
+            existing_new["disposition_unrecoverable"] = unrecoverable
+            existing_new["disposition_conflict"] = conflict
+            if transfer["first_seen"] and (
+                    not existing_new.get("first_seen")
+                    or transfer["first_seen"] < existing_new["first_seen"]):
+                existing_new["first_seen"] = transfer["first_seen"]
+        else:
+            pending_rekey[new_cid] = transfer
+
+    def _old_targets_for(member_ids: list[str], new_cid: str) -> set[str]:
+        """Alias targets the members already point at, other than the
+        incoming canonical id — the re-key signal. A member with no
+        alias entry has no old target (its resolved id is itself)."""
+        targets: set[str] = set()
+        for mid in member_ids:
+            if mid in aliases:
+                target = history_mod.resolve_canonical_id(history, mid)
+                if target and target != new_cid:
+                    targets.add(target)
+            if db_aliases and mid in db_aliases:
+                target = mid
+                seen: set[str] = set()
+                while target in db_aliases and target not in seen:
+                    seen.add(target)
+                    target = db_aliases[target]
+                if target and target != new_cid:
+                    targets.add(target)
+        return targets
+
     for key, default_lifecycle in (("findings", None), ("resolved", "resolved")):
         for f in data.get(key) or []:
             if not isinstance(f, dict) or not f.get("id"):
                 continue
-            fid = f["id"]
+            stated = f.get("canonical_id")
+            computed = _compute_canonical_id(f)
+            is_canonical_finding = bool(
+                (stated and f["id"] == stated)
+                or (computed and computed == f["id"]))
+            # §6 item 8: the canonical id computed from the
+            # credential_token is authoritative for a token-derived
+            # finding — if it disagrees with the stated id, the
+            # computed id is the new canonical id.
+            hist_id = f["id"]
+            if is_canonical_finding and computed and computed != f["id"]:
+                hist_id = computed
+            fid = hist_id
+            member_ids = sorted({m["id"] for m in f.get("merged_from") or []
+                                 if isinstance(m, dict) and m.get("id")})
+            if is_canonical_finding and member_ids:
+                for old_cid in sorted(_old_targets_for(member_ids, fid)):
+                    _apply_rekey(old_cid, fid, member_ids)
             incoming_last = f.get("last_seen") or created_at
             incoming_first = f.get("first_seen") or created_at
             lifecycle = f.get("lifecycle") or default_lifecycle or "existing"
@@ -381,16 +770,26 @@ def _merge_assessment_into_history(history: dict, data: dict) -> bool:
                 # New to this history: the embedded disposition is NEVER
                 # copied (D4 — disposition lives only in history.json /
                 # PATCH). A new record starts "open"; only "unknown"
-                # (recovery state) is preserved verbatim.
+                # (recovery state) is preserved verbatim — unless a
+                # re-key transfer was staged for this canonical id.
                 disposition, unrecoverable = _validated_disposition(
                     f, allow_human=False)
-                records[fid] = {
+                transfer = pending_rekey.pop(fid, None)
+                if transfer is not None:
+                    disposition = transfer["disposition"]
+                    unrecoverable = transfer["disposition_unrecoverable"]
+                    if transfer["first_seen"]:
+                        incoming_first = min(incoming_first, transfer["first_seen"])
+                new_rec = {
                     "first_seen": incoming_first,
                     "last_seen": incoming_last,
                     "lifecycle": lifecycle,
                     "disposition": disposition,
                     "disposition_unrecoverable": unrecoverable,
-                    "disposition_updated_at": f.get("disposition_updated_at"),
+                    "disposition_updated_at": (
+                        transfer["disposition_updated_at"]
+                        if transfer is not None
+                        else f.get("disposition_updated_at")),
                     "last_assessment_id": data["id"],
                     "resolved_at": f.get("resolved_at") if lifecycle == "resolved" else None,
                     "reappeared_count": 0,
@@ -402,10 +801,61 @@ def _merge_assessment_into_history(history: dict, data: dict) -> bool:
                     "asset": f.get("asset") or "",
                     "severity": f.get("severity") or "medium",
                     "title": f.get("title") or "",
+                    "canonical_id": _canonical_id_for_finding(f),
+                    "contributing_rule_ids": sorted(set(
+                        f.get("contributing_rule_ids") or [])
+                        | ({f["rule_id"]} if f.get("rule_id") else set())),
+                    "severities_by_source": dict(
+                        f.get("severities_by_source") or {}),
+                    "severity_disagreement": bool(
+                        f.get("severity_disagreement")),
                 }
+                if transfer is not None:
+                    new_rec["disposition_conflict"] = transfer["disposition_conflict"]
+                if member_ids:
+                    new_rec["member_ids"] = member_ids
+                    new_rec["members"] = {
+                        m["id"]: {"sources": ([m["source_scanner"]]
+                                              if m.get("source_scanner") else []),
+                                 "asset": m.get("asset") or "",
+                                 "rule_id": m.get("rule_id") or ""}
+                        for m in f.get("merged_from") or []
+                        if isinstance(m, dict) and m.get("id")}
+                records[fid] = new_rec
                 changed = True
                 continue
             stored_last = rec.get("last_seen") or ""
+            # Phase 5 whitelist backfill: an existing record created
+            # before Phase 5 (backfill / an older import) may lack the
+            # new fields; fill them from the incoming finding without
+            # touching disposition, lifecycle or timestamps. Union-only
+            # and idempotent, so a re-import of an already-filled
+            # record is still a no-op.
+            _fill: dict = {}
+            if not rec.get("canonical_id"):
+                _fill["canonical_id"] = _canonical_id_for_finding(f)
+            _new_contrib = sorted(
+                set(rec.get("contributing_rule_ids") or [])
+                | set(f.get("contributing_rule_ids") or [])
+                | ({f["rule_id"]} if f.get("rule_id") else set()))
+            if _new_contrib != sorted(rec.get("contributing_rule_ids") or []):
+                _fill["contributing_rule_ids"] = _new_contrib
+            _merged_sev = {**dict(rec.get("severities_by_source") or {}),
+                           **dict(f.get("severities_by_source") or {})}
+            if _merged_sev != dict(rec.get("severities_by_source") or {}):
+                _fill["severities_by_source"] = _merged_sev
+            if "severity_disagreement" not in rec:
+                _fill["severity_disagreement"] = bool(f.get("severity_disagreement"))
+            elif f.get("severity_disagreement") and not rec.get("severity_disagreement"):
+                _fill["severity_disagreement"] = True
+            if member_ids:
+                _new_members = sorted(
+                    set(rec.get("member_ids") or []) | set(member_ids))
+                if _new_members != sorted(rec.get("member_ids") or []):
+                    _fill["member_ids"] = _new_members
+            if _fill:
+                rec.update(_fill)
+                changed = True
             if incoming_last and incoming_last > stored_last:
                 was_resolved = rec.get("lifecycle") == "resolved"
                 rec["last_seen"] = incoming_last
@@ -421,6 +871,21 @@ def _merge_assessment_into_history(history: dict, data: dict) -> bool:
                 rec["asset"] = f.get("asset") or rec.get("asset")
                 rec["severity"] = f.get("severity") or rec.get("severity")
                 rec["title"] = f.get("title") or rec.get("title")
+                # Phase 5 whitelist: canonical fields widen/refresh too.
+                rec["canonical_id"] = f.get("canonical_id") or rec.get("canonical_id") or fid
+                rec["contributing_rule_ids"] = sorted(
+                    set(rec.get("contributing_rule_ids") or [])
+                    | set(f.get("contributing_rule_ids") or [])
+                    | ({f["rule_id"]} if f.get("rule_id") else set()))
+                merged_sev = dict(rec.get("severities_by_source") or {})
+                merged_sev.update(f.get("severities_by_source") or {})
+                rec["severities_by_source"] = merged_sev
+                rec["severity_disagreement"] = bool(
+                    rec.get("severity_disagreement")
+                    or f.get("severity_disagreement"))
+                if member_ids:
+                    rec["member_ids"] = sorted(
+                        set(rec.get("member_ids") or []) | set(member_ids))
                 rec["coverage_gap"] = False
                 if lifecycle == "resolved" and not rec.get("resolved_at"):
                     rec["resolved_at"] = incoming_last
@@ -430,6 +895,35 @@ def _merge_assessment_into_history(history: dict, data: dict) -> bool:
                 changed = True
             # Older-or-equal incoming record: no change (out-of-order
             # safe, idempotent). Disposition is never touched here.
+    # Top-level id_aliases embedded in the assessment (§6 item 4/8):
+    # re-point only when the target canonical finding is present in
+    # this assessment — otherwise a crafted map could silently merge
+    # two canonical ids for the same member set.
+    incoming_ids = {f["id"] for key in ("findings", "resolved")
+                    for f in data.get(key) or []
+                    if isinstance(f, dict) and f.get("id")}
+    for old_id, target in (data.get("id_aliases") or {}).items():
+        if not isinstance(old_id, str) or not isinstance(target, str) \
+                or old_id == target:
+            continue
+        if old_id not in aliases:
+            aliases[old_id] = target
+            changed = True
+        elif aliases[old_id] != target and target in incoming_ids:
+            target_finding = next(
+                (f for key in ("findings", "resolved")
+                 for f in data.get(key) or []
+                 if isinstance(f, dict) and f.get("id") == target), None)
+            members = sorted({m["id"] for m in
+                              (target_finding or {}).get("merged_from") or []
+                              if isinstance(m, dict) and m.get("id")}) or [old_id]
+            _apply_rekey(aliases[old_id], target, members)
+        elif aliases[old_id] != target:
+            logger.warning(
+                "import %s: id_aliases entry %s -> %s ignored: target "
+                "canonical finding is not in this assessment (never "
+                "silently merge two canonical ids)",
+                data.get("id"), old_id, target)
     if changed:
         history["updated_by_assessment"] = data["id"]
     return changed
@@ -444,11 +938,102 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
     history creation. Records history_checksum as NULL."""
     created_at = data.get("created_at") or _now()
     scanners_ran = sorted((data.get("scanner_status") or {}).keys())
+    history_mod = _history()
+    pending_rekey: dict[str, dict] = {}
+
+    def _apply_projection_rekey(old_cid: str, new_cid: str,
+                                member_ids: list[str]) -> None:
+        """Re-key in the projection-only path (§6 item 8): the old
+        canonical row is marked superseded (never deleted), aliases
+        are re-pointed, and the disposition / first_seen transfer is
+        staged for the new canonical row (applied at creation below,
+        or immediately if it already exists)."""
+        if not old_cid or old_cid == new_cid:
+            return
+        old_row = conn.execute(
+            "SELECT * FROM finding_history WHERE project_id=? AND finding_id=?",
+            (project_id, old_cid)).fetchone()
+        candidates: list[tuple] = []
+        first_seens: list[str] = []
+        if old_row is not None:
+            old_rec = json.loads(old_row["data_json"]) if old_row["data_json"] else {}
+            candidates.append((old_cid, old_row["disposition"] or "open",
+                               old_row["disposition_updated_at"],
+                               bool(old_row["disposition_unrecoverable"])))
+            if old_row["first_seen"]:
+                first_seens.append(old_row["first_seen"])
+            old_rec["superseded_by"] = new_cid
+            conn.execute(
+                "UPDATE finding_history SET data_json=? WHERE project_id=? AND finding_id=?",
+                (json.dumps(old_rec), project_id, old_cid))
+        for mid in member_ids:
+            mrow = conn.execute(
+                "SELECT * FROM finding_history WHERE project_id=? AND finding_id=?",
+                (project_id, mid)).fetchone()
+            if mrow is not None:
+                candidates.append((mid, mrow["disposition"] or "open",
+                                   mrow["disposition_updated_at"],
+                                   bool(mrow["disposition_unrecoverable"])))
+                if mrow["first_seen"]:
+                    first_seens.append(mrow["first_seen"])
+        for mid in member_ids:
+            _repoint_alias(conn, mid, new_cid, project_id)
+        _repoint_alias(conn, old_cid, new_cid, project_id)
+        if not candidates:
+            return
+        disposition, disp_ts, unrecoverable, conflict = \
+            history_mod._transfer_disposition(candidates)
+        transfer = {
+            "disposition": disposition,
+            "disposition_updated_at": disp_ts,
+            "disposition_unrecoverable": unrecoverable,
+            "disposition_conflict": conflict,
+            "first_seen": min(first_seens) if first_seens else None,
+        }
+        existing = conn.execute(
+            "SELECT * FROM finding_history WHERE project_id=? AND finding_id=?",
+            (project_id, new_cid)).fetchone()
+        if existing is not None:
+            rec = json.loads(existing["data_json"]) if existing["data_json"] else {}
+            rec["disposition"] = disposition
+            rec["disposition_updated_at"] = disp_ts
+            rec["disposition_unrecoverable"] = unrecoverable
+            rec["disposition_conflict"] = conflict
+            if transfer["first_seen"] and (
+                    not existing["first_seen"]
+                    or transfer["first_seen"] < existing["first_seen"]):
+                rec["first_seen"] = transfer["first_seen"]
+            conn.execute(
+                "UPDATE finding_history SET disposition=?, disposition_updated_at=?,"
+                " disposition_unrecoverable=?, first_seen=?, data_json=?"
+                " WHERE project_id=? AND finding_id=?",
+                (disposition, disp_ts, 1 if unrecoverable else 0,
+                 rec["first_seen"], json.dumps(rec), project_id, new_cid))
+        else:
+            pending_rekey[new_cid] = transfer
+
     for key, default_lifecycle in (("findings", None), ("resolved", "resolved")):
         for f in data.get(key) or []:
             if not isinstance(f, dict) or not f.get("id"):
                 continue
+            stated = f.get("canonical_id")
+            computed = _compute_canonical_id(f)
+            is_canonical_finding = bool(
+                (stated and f["id"] == stated)
+                or (computed and computed == f["id"]))
             fid = f["id"]
+            if is_canonical_finding and computed and computed != f["id"]:
+                fid = computed
+            member_ids = sorted({m["id"] for m in f.get("merged_from") or []
+                                 if isinstance(m, dict) and m.get("id")})
+            if is_canonical_finding and member_ids:
+                old_targets: set[str] = set()
+                for mid in member_ids:
+                    target = resolve_alias(conn, project_id, mid)
+                    if target != mid and target != fid:
+                        old_targets.add(target)
+                for old_cid in sorted(old_targets):
+                    _apply_projection_rekey(old_cid, fid, member_ids)
             incoming_last = f.get("last_seen") or created_at
             incoming_first = f.get("first_seen") or created_at
             lifecycle = f.get("lifecycle") or default_lifecycle or "existing"
@@ -463,13 +1048,26 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
                 record["lifecycle"] = lifecycle
                 if lifecycle == "resolved" and not record.get("resolved_at"):
                     record["resolved_at"] = incoming_last
+                transfer = pending_rekey.pop(fid, None)
+                if transfer is not None:
+                    record["disposition"] = transfer["disposition"]
+                    record["disposition_updated_at"] = transfer["disposition_updated_at"]
+                    record["disposition_unrecoverable"] = transfer["disposition_unrecoverable"]
+                    record["disposition_conflict"] = transfer["disposition_conflict"]
+                    if transfer["first_seen"]:
+                        record["first_seen"] = min(
+                            record["first_seen"], transfer["first_seen"])
+                if fid != f["id"]:
+                    # §6 item 8: the token-computed canonical id is
+                    # the record's identity, not the stated (stale) id.
+                    record["canonical_id"] = fid
                 conn.execute(
                     "INSERT INTO finding_history"
-                    "(project_id, finding_id, first_seen, last_seen, lifecycle, disposition,"
+                    "(project_id, finding_id, canonical_id, first_seen, last_seen, lifecycle, disposition,"
                     " disposition_updated_at, disposition_unrecoverable, last_assessment_id,"
                     " resolved_at, reappeared_count, updated_at, history_checksum, data_json)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (project_id, fid, record["first_seen"], record["last_seen"],
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (project_id, fid, record["canonical_id"], record["first_seen"], record["last_seen"],
                      record["lifecycle"], record["disposition"],
                      record["disposition_updated_at"],
                      1 if record["disposition_unrecoverable"] else 0,
@@ -477,6 +1075,41 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
                      record["reappeared_count"], created_at, None, json.dumps(record)))
                 continue
             stored_last = row["last_seen"] or ""
+            # Phase 5 whitelist backfill (same rule as _merge): a
+            # projection row created before Phase 5 may lack the new
+            # fields in its data_json; fill them from the incoming
+            # finding without touching disposition / lifecycle /
+            # timestamps. Union-only and idempotent.
+            _record = json.loads(row["data_json"]) if row["data_json"] else {}
+            _fill: dict = {}
+            if not _record.get("canonical_id"):
+                _fill["canonical_id"] = _canonical_id_for_finding(f)
+            _new_contrib = sorted(
+                set(_record.get("contributing_rule_ids") or [])
+                | set(f.get("contributing_rule_ids") or [])
+                | ({f["rule_id"]} if f.get("rule_id") else set()))
+            if _new_contrib != sorted(_record.get("contributing_rule_ids") or []):
+                _fill["contributing_rule_ids"] = _new_contrib
+            _merged_sev = {**dict(_record.get("severities_by_source") or {}),
+                           **dict(f.get("severities_by_source") or {})}
+            if _merged_sev != dict(_record.get("severities_by_source") or {}):
+                _fill["severities_by_source"] = _merged_sev
+            if "severity_disagreement" not in _record:
+                _fill["severity_disagreement"] = bool(f.get("severity_disagreement"))
+            elif f.get("severity_disagreement") and not _record.get("severity_disagreement"):
+                _fill["severity_disagreement"] = True
+            if member_ids:
+                _new_members = sorted(
+                    set(_record.get("member_ids") or []) | set(member_ids))
+                if _new_members != sorted(_record.get("member_ids") or []):
+                    _fill["member_ids"] = _new_members
+            if _fill:
+                _record.update(_fill)
+                conn.execute(
+                    "UPDATE finding_history SET canonical_id=?, data_json=?"
+                    " WHERE project_id=? AND finding_id=?",
+                    (_record.get("canonical_id") or fid, json.dumps(_record),
+                     project_id, fid))
             if incoming_last and incoming_last > stored_last:
                 # Strictly newer snapshot wins (disposition included:
                 # with no authoritative history, the latest snapshot's
@@ -495,22 +1128,38 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
                     "last_assessment_id": data["id"],
                     "resolved_at": (f.get("resolved_at") or incoming_last)
                     if lifecycle == "resolved" else None,
+                    "canonical_id": _canonical_id_for_finding(f),
+                    "contributing_rule_ids": sorted(
+                        set(record.get("contributing_rule_ids") or [])
+                        | set(f.get("contributing_rule_ids") or [])
+                        | ({f["rule_id"]} if f.get("rule_id") else set())),
+                    "severities_by_source": {
+                        **dict(record.get("severities_by_source") or {}),
+                        **dict(f.get("severities_by_source") or {})},
+                    "severity_disagreement": bool(
+                        record.get("severity_disagreement")
+                        or f.get("severity_disagreement")),
                 })
+                if member_ids:
+                    record["member_ids"] = sorted(
+                        set(record.get("member_ids") or []) | set(member_ids))
                 record["sources"] = sorted(
                     set(record.get("sources") or [])
                     | set(_reconstructed_sources(f, scanners_ran)))
                 conn.execute(
-                    "UPDATE finding_history SET first_seen=?, last_seen=?, lifecycle=?,"
+                    "UPDATE finding_history SET canonical_id=?, first_seen=?, last_seen=?, lifecycle=?,"
                     " disposition=?, disposition_updated_at=?,"
                     " disposition_unrecoverable=?, last_assessment_id=?, resolved_at=?,"
                     " updated_at=?, history_checksum=?, data_json=?"
                     " WHERE project_id=? AND finding_id=?",
-                    (record["first_seen"], record["last_seen"], record["lifecycle"],
+                    (record["canonical_id"], record["first_seen"], record["last_seen"], record["lifecycle"],
                      record["disposition"], record["disposition_updated_at"],
                      1 if record["disposition_unrecoverable"] else 0,
                      record["last_assessment_id"], record["resolved_at"],
                      created_at, None, json.dumps(record), project_id, fid))
             # Older-or-equal: no-op (idempotent, out-of-order safe).
+    # Mirror the assessment's embedded alias map into the alias table.
+    _sync_aliases(conn, project_id, _aliases_from_assessment(data))
 
 
 def _sync_projection_for_import(conn: sqlite3.Connection, data: dict,
@@ -542,12 +1191,21 @@ def _sync_projection_for_import(conn: sqlite3.Connection, data: dict,
                         data.get("id"))
                     return
                 if status == "ok":
-                    changed = _merge_assessment_into_history(history, data)
+                    # The DB alias table is a second source for re-key
+                    # detection: an alias written by step 9 / a prior
+                    # import may point a member at an old canonical
+                    # that history.json has not yet re-pointed.
+                    db_aliases = _alias_map_for_project(conn, project_id)
+                    changed = _merge_assessment_into_history(
+                        history, data, db_aliases=db_aliases)
                     if changed:
                         history_mod.save_history(root, history)
                     checksum = history.get("checksum") or history_mod.compute_checksum(
                         history.get("findings") or {})
                     write_history_projection(conn, project_id, history, checksum)
+                    # Mirror the authoritative alias map (CLI migration
+                    # via import, §6 item 4) into the alias table.
+                    _sync_aliases(conn, project_id, history.get("id_aliases") or {})
                     conn.commit()
                     return
                 # "missing" (raced deletion between the is_file check
@@ -638,17 +1296,22 @@ def save_assessment(data: dict) -> None:
             for f in data["findings"]:
                 f = _preserve_patched_status(conn, data["id"], f)
                 conn.execute(
-                    "INSERT OR REPLACE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (data["id"], f["id"], f["severity"], f["confidence"], f["source_scanner"],
                      f["rule_id"], f["title"], f["category"], f["asset"], f["status"],
-                     json.dumps(f), f.get("lifecycle") or "existing"))
+                     json.dumps(f), f.get("lifecycle") or "existing",
+                     # Phase 5 Stage 7 (§7): save_assessment writes the
+                     # canonical_id column (stated canonical, else the
+                     # finding's own id — self-canonical).
+                     f.get("canonical_id") or f["id"]))
             for f in data.get("resolved") or []:
                 f = _preserve_patched_status(conn, data["id"], f)
                 conn.execute(
-                    "INSERT OR REPLACE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (data["id"], f["id"], f["severity"], f["confidence"], f["source_scanner"],
                      f["rule_id"], f["title"], f["category"], f["asset"], f["status"],
-                     json.dumps(f), "resolved"))
+                     json.dumps(f), "resolved",
+                     f.get("canonical_id") or f["id"]))
             if project_id and project_path:
                 conn.execute(
                     "INSERT INTO projects(id, assessment_type, path, name, first_seen, created_at)"
@@ -785,7 +1448,7 @@ def _overlay_dispositions(conn: sqlite3.Connection,
     overlay: dict[tuple[str, str], sqlite3.Row] = {}
     if pairs:
         pids = sorted({p for p, _ in pairs})
-        q = ("SELECT project_id, finding_id, disposition, disposition_unrecoverable,"
+        q = ("SELECT project_id, finding_id, canonical_id, disposition, disposition_unrecoverable,"
              " history_checksum FROM finding_history WHERE project_id IN (%s)" %
              ",".join("?" * len(pids)))
         for r in conn.execute(q, pids).fetchall():
@@ -810,7 +1473,23 @@ def _overlay_dispositions(conn: sqlite3.Connection,
     for f in findings:
         f = dict(f)
         pid = f.pop("_project_id", None)
-        rec = overlay.get((pid, f["id"])) if pid else None
+        # Phase 5 Stage 7 (§7): join on the canonical id when present
+        # (an old member id resolves through the alias table to its
+        # canonical record, whose disposition is the live one);
+        # fall back to the finding's own id. The snapshot id itself
+        # is NOT rewritten here — get_finding does that for a
+        # single-finding read (T-44); list / assessment views keep
+        # snapshot ids and only the disposition is canonical-aware.
+        canonical_id = f["id"]
+        if pid:
+            canonical_id = resolve_alias(conn, pid, f["id"])
+            if canonical_id == f["id"] and f.get("canonical_id"):
+                canonical_id = f["canonical_id"]
+            if canonical_id != f["id"]:
+                f["canonical_id"] = canonical_id
+        rec = overlay.get((pid, canonical_id)) if pid else None
+        if rec is None:
+            rec = overlay.get((pid, f["id"])) if pid else None
         if rec is not None and rec["disposition"]:
             f["status"] = rec["disposition"]
         f["disposition"] = f.get("status") or "open"
@@ -845,17 +1524,63 @@ def list_findings(assessment_id: str | None = None, severity: str | None = None)
 
 
 def get_finding(assessment_id: str, finding_id: str) -> dict | None:
+    """Single-finding read (T-44, PD-14/§4.1a): an old member id
+    resolves through the alias map to the canonical finding — the
+    returned dict has finding_id (``id``) = the canonical id and
+    ``resolved_from`` = the old id that was addressed. 404 (None)
+    only if neither the old id nor any canonical id exists. Lookup
+    order: the canonical row in the named assessment first, then the
+    canonical row in any assessment of the same project (latest
+    first — an old assessment has no canonical row, its snapshot
+    predates the merge), then the addressed row itself, returned
+    with its id rewritten to the canonical id and the canonical
+    disposition overlaid (last resort, when no canonical row exists
+    anywhere yet). A direct canonical id is a plain lookup."""
     conn = connect()
     try:
-        row = conn.execute(
-            "SELECT f.data_json, a.project_id AS _project_id FROM findings f"
-            " JOIN assessments a ON a.id = f.assessment_id"
-            " WHERE f.assessment_id=? AND f.finding_id=?",
-            (assessment_id, finding_id)).fetchone()
+        proj_row = conn.execute(
+            "SELECT project_id FROM assessments WHERE id=?",
+            (assessment_id,)).fetchone()
+        project_id = proj_row["project_id"] if proj_row else None
+        canonical_id = resolve_alias(conn, project_id, finding_id) \
+            if project_id else finding_id
+
+        def _fetch(aid: str, fid: str):
+            return conn.execute(
+                "SELECT f.data_json, a.project_id AS _project_id FROM findings f"
+                " JOIN assessments a ON a.id = f.assessment_id"
+                " WHERE f.assessment_id=? AND f.finding_id=?",
+                (aid, fid)).fetchone()
+
+        def _overlay_one(row) -> dict:
+            raw = [{"_project_id": row["_project_id"],
+                    **json.loads(row["data_json"])}]
+            return _overlay_dispositions(conn, raw)[0]
+
+        if canonical_id != finding_id:
+            row = _fetch(assessment_id, canonical_id)
+            if row is None and project_id:
+                row = conn.execute(
+                    "SELECT f.data_json, a.project_id AS _project_id FROM findings f"
+                    " JOIN assessments a ON a.id = f.assessment_id"
+                    " WHERE a.project_id=? AND f.finding_id=?"
+                    " ORDER BY a.created_at DESC, f.assessment_id DESC LIMIT 1",
+                    (project_id, canonical_id)).fetchone()
+            if row is not None:
+                out = _overlay_one(row)
+                out["resolved_from"] = finding_id
+                return out
+            row = _fetch(assessment_id, finding_id)
+            if row is not None:
+                out = _overlay_one(row)
+                out["id"] = canonical_id
+                out["resolved_from"] = finding_id
+                return out
+            return None
+        row = _fetch(assessment_id, finding_id)
         if not row:
             return None
-        raw = [{"_project_id": row["_project_id"], **json.loads(row["data_json"])}]
-        return _overlay_dispositions(conn, raw)[0]
+        return _overlay_one(row)
     finally:
         conn.close()
 
@@ -895,12 +1620,40 @@ def check_history_consistency(conn: sqlite3.Connection, project_id: str,
     by_id = {r["finding_id"]: r for r in rows}
     hist_findings = history.get("findings") or {}
     hist_updated_at = history.get("updated_at")
+    # Phase 5 Stage 7 (§6 item 7): resolve aliases before comparing.
+    # A superseded member record's disposition lives on its canonical
+    # record now, so it is checked for *existence* only — via its own
+    # projection row or via the canonical row — never compared field
+    # by field against the canonical row (that would report every
+    # migrated finding as mismatched). A non-superseded record is
+    # compared as before, against its own row (or, if it is addressed
+    # only by an alias, the canonical row). The DB alias table is a
+    # second alias source alongside history.json's id_aliases.
+    db_aliases = _alias_map_for_project(conn, project_id)
+
+    def _resolve(fid: str) -> str:
+        canonical = history_mod.resolve_canonical_id(history, fid)
+        if canonical != fid:
+            return canonical
+        current = fid
+        seen: set[str] = set()
+        while current in db_aliases and current not in seen:
+            seen.add(current)
+            current = db_aliases[current]
+        return current
+
     for fid, rec in hist_findings.items():
-        row = by_id.get(fid)
+        canonical_id = _resolve(fid)
+        is_superseded = bool(rec.get("superseded_by")) or canonical_id != fid
+        row = by_id.get(fid) or by_id.get(canonical_id)
         if row is None:
             mismatches.append({"finding_id": fid, "field": "missing_in_sqlite",
                                "history_value": rec.get("disposition"),
                                "sqlite_value": None})
+            continue
+        if is_superseded:
+            # Existence via alias is enough; the disposition lives on
+            # the canonical record, which is compared in its own turn.
             continue
         if (rec.get("disposition") or "open") != (row["disposition"] or "open"):
             mismatches.append({"finding_id": fid, "field": "disposition",
@@ -915,7 +1668,7 @@ def check_history_consistency(conn: sqlite3.Connection, project_id: str,
                                "history_value": hist_updated_at,
                                "sqlite_value": row["updated_at"]})
     for fid, row in by_id.items():
-        if fid not in hist_findings:
+        if fid not in hist_findings and _resolve(fid) not in hist_findings:
             mismatches.append({"finding_id": fid, "field": "missing_in_history",
                                "history_value": None,
                                "sqlite_value": row["disposition"]})
@@ -940,10 +1693,35 @@ def repair_history_projection(conn: sqlite3.Connection, project_id: str,
     checksum = history.get("checksum") or history_mod.compute_checksum(
         history.get("findings") or {})
     keep = set((history.get("findings") or {}).keys())
-    if keep:
-        conn.execute(
-            "DELETE FROM finding_history WHERE project_id=? AND finding_id NOT IN (%s)"
-            % ",".join("?" * len(keep)), (project_id, *sorted(keep)))
-    else:
-        conn.execute("DELETE FROM finding_history WHERE project_id=?", (project_id,))
+    # Phase 5 Stage 7 (§6 item 7): alias-aware deletion. A projection
+    # row whose id resolves (history.json id_aliases or the DB alias
+    # table) to a history record is a migrated row — an old member id,
+    # or an old canonical id after a re-key — and must NOT be deleted
+    # even though its exact id is not a history key. Only rows that
+    # resolve to nothing in history are removed. The upsert below
+    # then re-derives every history record (canonical and superseded
+    # members alike) with the current checksum, and the alias table
+    # is re-synced from the authoritative map.
+    db_aliases = _alias_map_for_project(conn, project_id)
+
+    def _resolve(fid: str) -> str:
+        canonical = history_mod.resolve_canonical_id(history, fid)
+        if canonical != fid:
+            return canonical
+        current = fid
+        seen: set[str] = set()
+        while current in db_aliases and current not in seen:
+            seen.add(current)
+            current = db_aliases[current]
+        return current
+
+    existing = [r["finding_id"] for r in conn.execute(
+        "SELECT finding_id FROM finding_history WHERE project_id=?",
+        (project_id,)).fetchall()]
+    for fid in existing:
+        if fid not in keep and _resolve(fid) not in keep:
+            conn.execute(
+                "DELETE FROM finding_history WHERE project_id=? AND finding_id=?",
+                (project_id, fid))
     write_history_projection(conn, project_id, history, checksum)
+    _sync_aliases(conn, project_id, history.get("id_aliases") or {})

@@ -33,7 +33,11 @@ from dataclasses import dataclass, field, replace as _dc_replace
 from pathlib import Path
 from typing import Callable
 
-from .normalize import Confidence, Evidence, Finding, Provenance, Severity
+from .identity import credential_token, extract_env_var_name, resolve_env_credential
+from .normalize import (
+    CANONICAL_SCANNER_ORDER, Confidence, Evidence, Finding, Provenance,
+    Severity, canonical_rule_for,
+)
 from .privacy import redact_secret_value, redact_text
 
 TIMEOUT = 180
@@ -195,10 +199,11 @@ class ScannerSpec:
     timeout: int = TIMEOUT
 
 
-# Canonical scanner order. dedupe() is first-wins and order-dependent, so
-# parallel results are ALWAYS re-assembled in this order before dedupe —
-# never in completion order — or merged findings would vary run to run.
-CANONICAL_ORDER = ("gitleaks", "semgrep", "trivy", "osv-scanner", "vulnora-check")
+# Canonical scanner order. Parallel results are ALWAYS re-assembled in this
+# order before dedupe — never in completion order — or merged findings
+# would vary run to run. (Defined in normalize.py so dedupe()'s
+# deterministic tie-breaks can use it without an import cycle.)
+CANONICAL_ORDER = CANONICAL_SCANNER_ORDER
 
 
 def _is_vulnora_managed(rel: str) -> bool:
@@ -691,7 +696,8 @@ def _timed_out(scanner: str, t0: float, retries: int = 0) -> ScannerResult:
 
 
 def run_gitleaks(root: Path, tmpdir: Path | None = None,
-                 deadline: float | None = None) -> ScannerResult:
+                 deadline: float | None = None,
+                 identity_key: bytes | None = None) -> ScannerResult:
     t0 = time.monotonic()
     tool = resolve_tool("gitleaks")
     if not tool:
@@ -728,12 +734,22 @@ def run_gitleaks(root: Path, tmpdir: Path | None = None,
         # Identify the secret by its variable name, never by its value:
         # read the matched line from disk and keep only the key name.
         key_name = ""
+        # Phase 5 Stage 2 (PD-11): the RHS after the first `=` is the
+        # candidate raw value. It is passed straight to the HMAC and
+        # the reference is dropped immediately after; it is never
+        # stored, logged, or copied into any field.
+        token = None
         try:
             ftext = (Path(root) / fpath).read_text(errors="ignore").splitlines()
             if line_no and 1 <= line_no <= len(ftext):
-                key_name = ftext[line_no - 1].split("=", 1)[0].strip()
+                matched_line = ftext[line_no - 1]
+                key_name = matched_line.split("=", 1)[0].strip()
+                if identity_key is not None and "=" in matched_line:
+                    token = credential_token(
+                        matched_line.split("=", 1)[1], identity_key)
         except Exception:
             key_name = ""
+            token = None
         is_service_role = "SERVICE_ROLE" in key_name.upper()
         # Gitleaks --redact already replaces the secret with "***REDACTED***";
         # re-masking that placeholder produced "REDA***REDACTED***".
@@ -754,7 +770,10 @@ def run_gitleaks(root: Path, tmpdir: Path | None = None,
                                scanner_rule_id=str(item.get("RuleID", "")))],
             impact="A leaked credential can give an attacker access to the service it belongs to.",
             remediation="Rotate the secret immediately, remove it from the repository history, and move it to a secret manager / environment variable that is never committed.",
-            provenance=Provenance.deterministic))
+            provenance=Provenance.deterministic,
+            credential_token=token, key_name=key_name or None,
+            canonical_rule=canonical_rule_for(
+                "gitleaks", str(item.get("RuleID", "secret")))))
     return ScannerResult(findings=findings, status=STATUS_OK,
                          duration_s=time.monotonic() - t0,
                          report_bytes=att.report_bytes, retries=retries)
@@ -762,7 +781,8 @@ def run_gitleaks(root: Path, tmpdir: Path | None = None,
 
 def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
                 deadline: float | None = None,
-                targets: list[str] | None = None) -> ScannerResult:
+                targets: list[str] | None = None,
+                identity_key: bytes | None = None) -> ScannerResult:
     """Run Semgrep. targets=None scans the whole tree (full run).
     targets (repo-relative paths) scans only those files (scoped run,
     D6 — only when the rule pack passed the file-locality audit; see
@@ -817,6 +837,17 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
         sev = sev_map.get(extra.get("severity", "WARNING"), Severity.medium)
         if "service-role" in str(res.get("check_id", "")):
             sev = Severity.critical
+        # Phase 5 Stage 2 (PD-11): a service-role finding sees only a
+        # key *name* in code, never a value — resolve the name via the
+        # project's .env* files (unambiguous-only rule). Unresolved
+        # (no name, or ambiguous/absent definition) -> token None.
+        token = None
+        key_name = None
+        if "service-role" in str(res.get("check_id", "")) and identity_key is not None:
+            excerpt_text = res.get("extra", {}).get("lines", "") or ""
+            key_name = extract_env_var_name(excerpt_text)
+            if key_name:
+                token = resolve_env_credential(key_name, root, identity_key)
         findings.append(Finding.new(
             title=extra.get("message", res.get("check_id", "Semgrep finding"))[:200],
             description=extra.get("message", "") or res.get("check_id", ""),
@@ -831,7 +862,9 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
                                scanner_rule_id=res.get("check_id", ""))],
             impact=meta.get("impact", ""),
             remediation=meta.get("remediation", "Review the flagged code and apply the safer pattern described in the rule."),
-            provenance=Provenance.deterministic))
+            provenance=Provenance.deterministic,
+            credential_token=token, key_name=key_name,
+            canonical_rule=canonical_rule_for("semgrep", res.get("check_id", ""))))
     return ScannerResult(findings=findings, status=STATUS_OK,
                          duration_s=time.monotonic() - t0,
                          report_bytes=att.report_bytes, retries=retries,
@@ -839,7 +872,8 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
 
 
 def run_trivy(root: Path, tmpdir: Path | None = None,
-              deadline: float | None = None) -> ScannerResult:
+              deadline: float | None = None,
+              identity_key: bytes | None = None) -> ScannerResult:
     t0 = time.monotonic()
     tool = resolve_tool("trivy")
     if not tool:
@@ -875,15 +909,18 @@ def run_trivy(root: Path, tmpdir: Path | None = None,
         if att.error is not None:
             return _result_from_error(
                 "trivy", att, t0, retries,
-                parse_fn=lambda d: _parse_trivy(root, d) if isinstance(d, dict) else [])
+                parse_fn=lambda d: _parse_trivy(root, d, identity_key)
+                if isinstance(d, dict) else [])
         data = att.data
-    findings = _parse_trivy(root, data if isinstance(data, dict) else {})
+    findings = _parse_trivy(root, data if isinstance(data, dict) else {},
+                            identity_key)
     return ScannerResult(findings=findings, status=STATUS_OK,
                          duration_s=time.monotonic() - t0,
                          report_bytes=att.report_bytes, retries=retries)
 
 
-def _parse_trivy(root: Path, data: dict) -> list[Finding]:
+def _parse_trivy(root: Path, data: dict,
+                 identity_key: bytes | None = None) -> list[Finding]:
     findings = []
     for result in data.get("Results", []) or []:
         target = _rel(root, result.get("Target", ""))
@@ -909,28 +946,51 @@ def _parse_trivy(root: Path, data: dict) -> list[Finding]:
                 impact="A known-vulnerable dependency can be exploited if the vulnerable code path is reachable.",
                 remediation=f"Upgrade {v.get('PkgName')} to {v.get('FixedVersion') or 'a patched version'} and re-scan.",
                 provenance=Provenance.deterministic))
-        # Secrets: previously ignored, so Trivy JWTs never corroborated the
-        # Gitleaks findings. Emit them with the same rule id ("jwt") and
-        # file:line as Gitleaks so dedupe merges them (confidence becomes
-        # corroborated) instead of creating a second secret finding.
-        # Trivy already masks secret values with asterisks in its output.
+        # Secrets: Trivy already masks secret values with asterisks in
+        # its output. The stored rule_id is Trivy's native RuleID
+        # ("jwt-token" for the fixture secrets — Stage 5, Option A,
+        # PLAN-PHASE5-AUDIT.md §4.5): the Stage 3 bridge that stored
+        # "jwt" so the L1 dedupe merged Trivy secrets with their
+        # Gitleaks counterparts is removed here, in the same change as
+        # the L2 canonical merge, which reunites them via canonical_rule
+        # ("secret-jwt") + credential token — so fixture totals go
+        # 54 -> 51 directly and never 56.
         for s in result.get("Secrets", []) or []:
+            native_rule_id = str(s.get("RuleID", "") or "")
             match = str(s.get("Match", "") or "")
             key_name = match.split("=", 1)[0].strip() if "=" in match else ""
             line_no = s.get("StartLine")
+            # Phase 5 Stage 2 (PD-11): the `Match` field is masked and
+            # must NOT be used as a value source. Re-read the matched
+            # line from disk the same way Gitleaks does; the RHS after
+            # the first `=` is the candidate value, HMAC'd and dropped.
+            token = None
+            if identity_key is not None and line_no:
+                try:
+                    lines = (Path(root) / target).read_text(
+                        errors="ignore").splitlines()
+                    if 1 <= line_no <= len(lines):
+                        matched_line = lines[line_no - 1]
+                        if "=" in matched_line:
+                            token = credential_token(
+                                matched_line.split("=", 1)[1], identity_key)
+                except Exception:
+                    token = None
             findings.append(Finding.new(
-                title=f"Secret detected: jwt" + (f" ({key_name})" if key_name else ""),
+                title=f"Secret detected: {native_rule_id}" + (f" ({key_name})" if key_name else ""),
                 description=f"Trivy secret rule {s.get('RuleID')} matched in {target}" + (f" line {line_no}" if line_no else "") + ". Secret value is masked by Trivy.",
                 category="secret",
                 severity=Severity.critical if "SERVICE_ROLE" in key_name.upper() else Severity.high,
                 confidence=Confidence.single_source, cwe="CWE-798", owasp="A07:2025",
-                asset=target, source_scanner="trivy", rule_id="jwt",
+                asset=target, source_scanner="trivy", rule_id=native_rule_id,
                 evidence=[Evidence(file=target, line=line_no,
                                    excerpt=redact_text(f"{key_name or 'secret'}=***REDACTED*** (rule {s.get('RuleID')})"),
                                    scanner_rule_id=str(s.get("RuleID", "")))],
                 impact="A leaked credential can give an attacker access to the service it belongs to.",
                 remediation="Rotate the secret immediately and move it to a secret manager / environment variable that is never committed.",
-                provenance=Provenance.deterministic))
+                provenance=Provenance.deterministic,
+                credential_token=token, key_name=key_name or None,
+                canonical_rule=canonical_rule_for("trivy", native_rule_id)))
         for m in result.get("Misconfigurations", []) or []:
             sev = str(m.get("Severity", "medium")).lower()
             findings.append(Finding.new(
@@ -1011,7 +1071,13 @@ def _parse_osv(root: Path, data: dict) -> list[Finding]:
     findings = []
     for result in data.get("results", []) or []:
         src_path = str(result.get("source", {}).get("path", ""))
-        asset = src_path.split("/")[-1] or src_path  # match Trivy's relative target
+        # Phase 5 Stage 3 (§4.5): normalize to the repo-relative path,
+        # the same `_rel` Trivy targets go through — NOT the basename.
+        # The old basename split lost the directory, so an OSV finding
+        # for `apps/web/package-lock.json` carried asset
+        # `package-lock.json` and could never share a dependency
+        # canonical key with Trivy's `apps/web/package-lock.json`.
+        asset = _rel(root, src_path)
         for pkg in result.get("packages", []) or []:
             for vuln in pkg.get("vulnerabilities", []) or []:
                 vid = vuln.get("id", "")
@@ -1061,15 +1127,28 @@ def _parse_osv(root: Path, data: dict) -> list[Finding]:
     return findings
 
 
+def _identity_kwargs(identity_key: bytes | None) -> dict:
+    """Pass the identity key to a runner only when one was loaded.
+
+    Phase 5 Stage 2: runners accept an optional `identity_key` kwarg,
+    but pre-Phase-5 test fakes (and any 4-arg runner) do not — passing
+    the kwarg unconditionally would break them. The key is None only
+    for callers that predate Phase 5; the CLI always loads one."""
+    return {"identity_key": identity_key} if identity_key is not None else {}
+
+
 SCANNER_SPECS = [
     # All runners resolve via module globals at call time (not bound at
     # import): tests monkeypatch run_* to inject fakes, and every spec
     # behaves the same way. Do NOT bind run_semgrep directly here — the
     # old code did, which silently ignored a patched run_semgrep.
-    ScannerSpec("gitleaks", lambda root, rules_dir, tmpdir, deadline: run_gitleaks(root, tmpdir, deadline)),
-    ScannerSpec("semgrep", lambda root, rules_dir, tmpdir, deadline: run_semgrep(root, rules_dir, tmpdir, deadline)),
-    ScannerSpec("trivy", lambda root, rules_dir, tmpdir, deadline: run_trivy(root, tmpdir, deadline)),
-    ScannerSpec("osv-scanner", lambda root, rules_dir, tmpdir, deadline: run_osv(root, tmpdir, deadline)),
+    # `identity_key` (Phase 5 Stage 2, PD-11) is optional so existing
+    # callers/fakes that pass only (root, rules_dir, tmpdir, deadline)
+    # keep working; run_all_scanners passes it only when set.
+    ScannerSpec("gitleaks", lambda root, rules_dir, tmpdir, deadline, identity_key=None: run_gitleaks(root, tmpdir, deadline, **_identity_kwargs(identity_key))),
+    ScannerSpec("semgrep", lambda root, rules_dir, tmpdir, deadline, identity_key=None: run_semgrep(root, rules_dir, tmpdir, deadline, **_identity_kwargs(identity_key))),
+    ScannerSpec("trivy", lambda root, rules_dir, tmpdir, deadline, identity_key=None: run_trivy(root, tmpdir, deadline, **_identity_kwargs(identity_key))),
+    ScannerSpec("osv-scanner", lambda root, rules_dir, tmpdir, deadline, identity_key=None: run_osv(root, tmpdir, deadline)),
 ]
 
 # Backwards-compatible name -> runner map (now complete: Semgrep included).
@@ -1082,7 +1161,8 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
                      tmpdir: Path | None = None,
                      total_timeout: float | None = DEFAULT_SCAN_TIMEOUT,
                      cache=None, cache_keys: dict | None = None,
-                     semgrep_targets: list[str] | None = None
+                     semgrep_targets: list[str] | None = None,
+                     identity_key: bytes | None = None
                      ) -> dict[str, ScannerResult]:
     """Run the wanted scanners concurrently; return {name: ScannerResult} in canonical order.
 
@@ -1123,8 +1203,10 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
       the other scanners. A failed scanner is therefore visible in the
       assessment status, never silently reported as a zero-finding clean run.
     - Results are re-assembled in CANONICAL_ORDER before return, so the
-      caller can feed them to dedupe() (first-wins) deterministically
-      regardless of completion order.
+      caller can feed them to dedupe() deterministically regardless of
+      completion order (dedupe() is a union merge since Stage 4, so
+      input order no longer changes merged values — but canonical order
+      keeps the survivor object deterministic too).
     """
     def _cached_task(name: str, fn: Callable[[], ScannerResult]
                      ) -> Callable[[], ScannerResult]:
@@ -1169,10 +1251,10 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
                 tasks[spec.name] = (
                     lambda spec=spec: run_semgrep(
                         root, rules_dir, tmpdir, deadline,
-                        targets=semgrep_targets))
+                        targets=semgrep_targets, **_identity_kwargs(identity_key)))
             else:
                 tasks[spec.name] = _cached_task(
-                    spec.name, (lambda spec=spec: spec.runner(root, rules_dir, tmpdir, deadline)))
+                    spec.name, (lambda spec=spec: spec.runner(root, rules_dir, tmpdir, deadline, identity_key=identity_key) if identity_key is not None else spec.runner(root, rules_dir, tmpdir, deadline)))
     for name, fn in (extra_tasks or {}).items():
         tasks[name] = _cached_task(name, fn)
 

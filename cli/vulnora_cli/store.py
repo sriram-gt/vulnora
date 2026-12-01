@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .discovery import Discovery
-from .normalize import Finding
+from .normalize import Finding, FindingGroup
 from .privacy import redact_finding_dict
 
 
@@ -35,6 +35,7 @@ def save_assessment(project: Path, discovery: Discovery, findings: list[Finding]
                     change_summary: dict | None = None,
                     lifecycle_summary: dict | None = None,
                     resolved: list[Finding] | None = None,
+                    finding_groups: list[FindingGroup] | None = None,
                     history_recovery: dict | None = None) -> dict:
     aid = aid or uuid.uuid4().hex[:12]
     now = datetime.now(timezone.utc).isoformat()
@@ -54,8 +55,15 @@ def save_assessment(project: Path, discovery: Discovery, findings: list[Finding]
             "total": len(findings),
             "by_severity": {s: sum(1 for f in findings if f.severity.value == s)
                             for s in ("critical", "high", "medium", "low", "info")},
-            "by_scanner": {s: sum(1 for f in findings if f.source_scanner == s)
-                           for s in sorted({f.source_scanner for f in findings})},
+            # Phase 5 Stage 4 (T-19): count by `sources` (the union), not
+            # by the single `source_scanner` — a corroborated finding
+            # counts under every scanner that contributed to it. Display
+            # only: `total` is unchanged (the by_scanner values may now
+            # sum to more than `total`).
+            "by_scanner": {s: sum(1 for f in findings
+                                  if s in (f.sources or [f.source_scanner]))
+                           for s in sorted({s for f in findings
+                                           for s in (f.sources or [f.source_scanner])})},
         },
     }
     # Phase 2 (additive only — the scanner_status strings above are the
@@ -88,6 +96,14 @@ def save_assessment(project: Path, discovery: Discovery, findings: list[Finding]
     if resolved is not None:
         data["resolved"] = [redact_finding_dict(f.model_dump(mode="json"))
                             for f in resolved]
+    # Phase 5 Stage 5 (PD-2b, §4.3/§4.6): finding groups (RLS,
+    # unresolved secrets) — always written, default empty so old
+    # readers see []. Group keys carry no secret material by
+    # construction (16-hex tokens, key names, table/file names), so no
+    # redaction is applied to them.
+    data["finding_groups"] = [
+        g.model_dump(mode="json") if isinstance(g, FindingGroup) else g
+        for g in (finding_groups or [])]
     if history_recovery is not None:
         data["history_recovery"] = history_recovery
     path = assessment_dir(project) / f"{aid}.json"

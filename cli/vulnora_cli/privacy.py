@@ -73,15 +73,68 @@ def redact_secret_value(value: str) -> str:
     return mask_value(value.strip()) if value else "***REDACTED***"
 
 
+def _is_safe_canonical_key(value: str) -> bool:
+    """True only for a well-formed Phase 5 canonical key whose asset
+    component carries no secret-like text (F-R1 guard). The key grammar
+    is: `service-role:<16-hex token>:browser-exposed`,
+    `cve:{CVE-...[,GHSA-...]}:<repo-relative asset>`, or
+    `secret:<canonical-rule>:<16-hex token>:<repo-relative asset>`.
+    Anything else -- including a key whose asset part redact_text would
+    change (e.g. a crafted filename containing secret-like text) --
+    is NOT passed through and gets the normal redaction. The check
+    fails safe: a too-strict grammar redacts a legitimate key (data
+    loss, visible), it never leaks a raw secret."""
+    if not isinstance(value, str):
+        return False
+    if value.startswith("service-role:"):
+        parts = value.split(":")
+        return (len(parts) == 3 and re.fullmatch(r"[0-9a-f]{16}", parts[1])
+                and parts[2] == "browser-exposed")
+    if value.startswith("cve:{"):
+        m = re.fullmatch(r"cve:\{([A-Za-z0-9,\-]*)\}:(.+)", value, re.S)
+        if not m:
+            return False
+        return redact_text(m.group(2)) == m.group(2)
+    if value.startswith("secret:"):
+        parts = value.split(":", 3)
+        if len(parts) != 4:
+            return False
+        _prefix, rule, token, asset = parts
+        if not re.fullmatch(r"[A-Za-z0-9_.\-]+", rule):
+            return False
+        if not re.fullmatch(r"[0-9a-f]{16}", token):
+            return False
+        return redact_text(asset) == asset
+    return False
+
+
 def redact_finding_dict(obj):
     """Defence-in-depth: recursively redact every string in a finding /
-    assessment dict before storage or display. Idempotent."""
+    assessment dict before storage or display. Idempotent.
+
+    Exception (Stage 9 review, F-R1): a well-formed structured
+    `canonical_key` field is passed through unredacted (see
+    _is_safe_canonical_key). It is built only from (class,
+    canonical_rule, the 16-hex HMAC credential token, repo-relative
+    asset) -- it contains no raw secret by construction, and the
+    16-hex token is explicitly storable (PD-11, section 4.10).
+    Redacting it destroys the key: the labelled-secret pattern
+    matches `secret:<rule>:<token>:<file>` (the `secret:` label plus
+    the rest of the string as the "value") and rewrites every
+    secret-class canonical key to `secret:***REDACTED***` on save
+    (assessment JSON, cache, server import, report). Free-text fields
+    (titles, descriptions, excerpts) are still redacted as before,
+    and any malformed canonical_key -- or one whose asset part looks
+    secret-like -- is redacted normally."""
     if isinstance(obj, str):
         return redact_text(obj)
     if isinstance(obj, list):
         return [redact_finding_dict(v) for v in obj]
     if isinstance(obj, dict):
-        return {k: redact_finding_dict(v) for k, v in obj.items()}
+        return {k: (v if k == "canonical_key"
+                    and isinstance(v, str) and _is_safe_canonical_key(v)
+                    else redact_finding_dict(v))
+                for k, v in obj.items()}
     return obj
 
 

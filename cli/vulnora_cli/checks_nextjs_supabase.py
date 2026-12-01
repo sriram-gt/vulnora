@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 from .discovery import Discovery
+from .identity import credential_token, extract_env_var_name, resolve_env_credential
 from .normalize import Confidence, Evidence, Finding, Provenance, Severity
 from .privacy import is_secret_key, mask_value, redact_text
 
@@ -33,13 +34,19 @@ def _ev(root: Path, rel: str, line_no: int | None, excerpt: str, rule: str) -> E
 
 
 def _line_no(text: str, needle: str) -> int | None:
+    """First line containing `needle`, case-insensitive (PD-7, §4.8:
+    the fixture's service-role line in lib/supabase-client.ts contains
+    SERVICE_ROLE uppercase, so a case-sensitive search missed it and
+    the 003 client finding had line None)."""
+    needle_lower = needle.lower()
     for i, line in enumerate(text.splitlines(), 1):
-        if needle in line:
+        if needle_lower in line.lower():
             return i
     return None
 
 
-def run_checks(root: Path, disc: Discovery) -> list[Finding]:
+def run_checks(root: Path, disc: Discovery,
+               identity_key: bytes | None = None) -> list[Finding]:
     root = Path(root)
     out: list[Finding] = []
 
@@ -103,6 +110,13 @@ def run_checks(root: Path, disc: Discovery) -> list[Finding]:
         for i, line in enumerate(text.splitlines(), 1):
             if NEXT_PUBLIC_SECRET.search(line):
                 key = line.split("=", 1)[0].strip()
+                # Phase 5 Stage 2 (PD-11): the check already holds the
+                # matched line; RHS after the first `=` is the candidate
+                # value — HMAC'd and dropped, never stored. Unresolved
+                # (no `=`, empty value, or no key) -> token None.
+                token = None
+                if identity_key is not None and "=" in line:
+                    token = credential_token(line.split("=", 1)[1], identity_key)
                 out.append(Finding.new(
                     title=f"Secret exposed to the browser via {key}",
                     description=f"{rel} defines {key} with the NEXT_PUBLIC_ prefix, so its value is embedded in client JavaScript. A service-role key bypasses Row Level Security entirely.",
@@ -112,7 +126,8 @@ def run_checks(root: Path, disc: Discovery) -> list[Finding]:
                     evidence=[Evidence(file=rel, line=i, excerpt=f"{key}={mask_value('x' * 20)}", scanner_rule_id="VULNORA-NEXTJS-003")],
                     impact="Anyone can extract the key from the shipped bundle and use it with full database privileges.",
                     remediation="Remove the NEXT_PUBLIC_ prefix, keep the service-role key server-only, and rotate it immediately if it was ever shipped.",
-                    provenance=Provenance.vulnora_check))
+                    provenance=Provenance.vulnora_check,
+                    credential_token=token, key_name=key or None))
         # service_role referenced in client code
     for rel in disc.supabase_client_files:
         if (
@@ -123,6 +138,15 @@ def run_checks(root: Path, disc: Discovery) -> list[Finding]:
 ):
             text = _read(root / rel)
             if SERVICE_ROLE.search(text):
+                # Phase 5 Stage 2 (PD-11): the client code sees only a
+                # key *name* — resolve it via the project's .env* files
+                # (unambiguous-only rule). Unresolved -> token None.
+                token = None
+                key_name = None
+                if identity_key is not None:
+                    key_name = extract_env_var_name(text)
+                    if key_name:
+                        token = resolve_env_credential(key_name, root, identity_key)
                 out.append(Finding.new(
                     title="Service-role key referenced in client-side code",
                     description=f"{rel} references a service-role key in code that can reach the browser.",
@@ -132,7 +156,8 @@ def run_checks(root: Path, disc: Discovery) -> list[Finding]:
                     evidence=[_ev(root, rel, _line_no(text, "service_role"), "service_role referenced in client code (value redacted)", "VULNORA-NEXTJS-003")],
                     impact="Service-role keys bypass RLS. Exposing one is equivalent to giving every visitor full database access.",
                     remediation="Use the service-role key only in server-only code (Route Handlers / Server Actions / server components) and rotate it if exposed.",
-                    provenance=Provenance.vulnora_check))
+                    provenance=Provenance.vulnora_check,
+                    credential_token=token, key_name=key_name))
 
     # --- Middleware-only auth (VULNORA-NEXTJS-004) — REMOVED in validation
     # The old check fired whenever no route/action performed its own auth

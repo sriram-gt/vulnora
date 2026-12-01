@@ -161,6 +161,11 @@ OSV is network-backed, so an unchanged lockfile does not prove the
 intelligence is unchanged: OSV entries expire after a conservative TTL
 of **24 hours** (`VULNORA_OSV_CACHE_TTL_HOURS` to change it).
 
+**Cache format is v2 (Phase 5).** After the upgrade the first scan is
+cold — v1 entries are invalidated, never served — and the second scan
+is warm with finding IDs identical to `--no-cache`. `--cache-info`
+reports the format version.
+
 **Controls:**
 
 | Flag | Meaning |
@@ -199,14 +204,70 @@ GET  /api/projects/{project_id}/history-consistency  # + POST to repair from his
 
 `history.json` is authoritative; the server's SQLite is a projection of it. The PATCH endpoint validates the project path and identity first (403/409), writes `history.json` first, and only then updates SQLite — a failure returns 5xx and never reports success.
 
+## Finding normalization & groups
+
+One underlying issue, one finding — without losing information. A
+finding keeps its per-scanner fingerprint id (`rule|asset|line`), and
+a **canonical id** groups the findings that are the same issue seen
+by different scanners:
+
+- **Canonical merge.** Findings for the same issue merge into one
+  canonical finding (id = `sha256(canonical key)[:16]`) that unions
+  *all* fields: every contributing rule id, every source scanner,
+  the complete evidence union, severities and CVSS per source, fixed
+  versions, remediations, and CWEs. The display severity is the
+  highest member severity, and a severity disagreement between
+  sources is recorded explicitly (`severities_by_source`,
+  `severity_disagreement`) instead of being averaged away. Every
+  member id stays recoverable in `merged_from`, and old member ids
+  stay resolvable: history keeps an `id_aliases` map (mirrored in
+  the server's `finding_id_aliases` table, keyed by
+  `(old_id, project_id)`), and a PATCH on an old id returns 200 on
+  the canonical finding with `resolved_from` naming the old id.
+- **Secret identity.** Secrets merge only when they are provably the
+  same credential: a 16-hex HMAC token derived from the credential
+  value with a project-local key (`.vulnora/identity.key`, mode
+  `0600`, never uploaded, committed, or included in any payload).
+  Two different credentials sharing a key name never merge, and a
+  secret whose credential cannot be resolved is never merged on
+  key-name alone — the report says so explicitly ("Credential
+  identity unresolved — not merged"). No raw secret value, HMAC
+  preimage, or key material appears in any assessment, report, or
+  server payload; only the 16-hex token is stored.
+- **Finding groups.** Overlapping but distinct checks are grouped,
+  not merged — e.g. the RLS checks on one table (disabled RLS vs
+  `USING (true)` vs missing `WITH CHECK`) form one group whose
+  members keep their own severity, disposition, and lifecycle, and
+  still count individually in the total. Groups are listed in the
+  assessment JSON (`finding_groups`) and in the HTML report.
+- **Evidence is never truncated in storage.** The stored finding
+  carries the complete deduplicated evidence union (no cap, no
+  `evidence_truncated` field). Only the HTML report limits
+  presentation: the first 10 excerpts render inline and the rest sit
+  behind a plain `<details>Show all N excerpts</details>` expand.
+  Evidence carried forward from an earlier scan is marked
+  "(carried forward — not observed this scan)".
+
+**The 54 → 51 change (Phase 5, 2026-12-01).** Before Phase 5 the
+vulnerable fixture reported 54 findings because one exposed
+Supabase service-role credential was counted four times (Gitleaks
+`jwt` + Trivy `jwt` + Semgrep service-role + Vulnora
+`VULNORA-NEXTJS-003`). Those four are now one canonical finding
+(5 critical, 21 high, 21 medium, 4 low = 51 total); the clean
+fixture is unchanged at 0. Nothing was deleted or suppressed: the
+merged finding carries all four contributing rules, all four
+sources, and the full evidence union, and the per-scanner raw counts
+are unchanged. A finding that disappears from the total because it
+merged is still recoverable in full from `merged_from`.
+
 ## Verified results
 
-Scanned 2026-11-30, after Phase 4:
+Scanned 2026-12-01, after Phase 5:
 
 | Fixture | Findings | Breakdown |
 |---|---|---|
-| Vulnerable (`fixtures/vulnerable-nextjs-supabase/`) | **54** | 8 critical, 21 high, 21 medium, 4 low — assessment `71779011f380` (new=0, existing=54 after backfill) |
-| Clean (`fixtures/clean-nextjs-supabase/`) | **0** | — assessment `93ae3e217ef0` |
+| Vulnerable (`fixtures/vulnerable-nextjs-supabase/`) | **51** | 5 critical, 21 high, 21 medium, 4 low — assessment `861a78523d3c` (new=0, existing=51 after backfill + migration) |
+| Clean (`fixtures/clean-nextjs-supabase/`) | **0** | — assessment `ca58a1e8de2a` |
 
 The clean fixture now scans clean (0 findings) because its dependencies were upgraded in the 2026-11-30 baseline (Next 15.5.29). The freeze-era numbers (vulnerable 53, clean 30 with 3 critical dependency findings in `next` 14.2.32) are recorded in [VALIDATION.md](VALIDATION.md) §1–§2. No scan result is a claim that an application is secure — see [VALIDATION.md](VALIDATION.md) and [PLAN-PHASES.md](PLAN-PHASES.md).
 

@@ -288,7 +288,7 @@ def test_osv_ttl_expiry_invalidates(tmp_path):
 def _fake_run_all_scanners(captured):
     def fake(root, rules_dir, wanted=None, max_workers=None, extra_tasks=None,
              tmpdir=None, total_timeout=None, cache=None, cache_keys=None,
-             semgrep_targets=None):
+             semgrep_targets=None, identity_key=None):
         captured["semgrep_targets"] = semgrep_targets
         captured["wanted"] = wanted
         # Mimic the real contract: a semgrep result exists when semgrep
@@ -359,7 +359,12 @@ def test_cmd_scan_corrupt_state_falls_back_to_full(tmp_path, monkeypatch):
 def test_warm_scan_all_existing_first_seen_preserved(tmp_path, monkeypatch):
     """Second scan on the vulnerable fixture: observed findings all
     existing (0 new), first_seen preserved; the stale backfilled pile
-    (110 - 54) resolves under full coverage."""
+    reconciles under full coverage. (Stage 5: 54 -> 51; the history
+    after scan 1 holds 110 backfilled records + 2 canonical records
+    = 112. Stage 6: 6 of the 61 non-current records are superseded
+    member/predecessor records — the 5 old service-role/anon member
+    ids plus the pre-Stage-5 003-env predecessor — which never
+    resolve as standalone findings, so 55 resolve, not 61.)"""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
         assert main_mod.main(["scan", str(copy)]) == 0
@@ -368,11 +373,15 @@ def test_warm_scan_all_existing_first_seen_preserved(tmp_path, monkeypatch):
         first_seen = {fid: rec["first_seen"] for fid, rec in h1["findings"].items()}
         assert main_mod.main(["scan", str(copy)]) == 0
         data = _latest_assessment(copy)
-        assert data["summary"]["total"] == 54
+        assert data["summary"]["total"] == 51
         ls = data["lifecycle_summary"]
-        assert ls["new"] == 0 and ls["existing"] == 54
-        assert ls["resolved"] == len(h1["findings"]) - 54  # stale pile reconciles
+        assert ls["new"] == 0 and ls["existing"] == 51
+        assert ls["resolved"] == len(h1["findings"]) - 51 - 6
         assert ls["reappeared"] == 0
+        resolved_ids = {f["id"] for f in data.get("resolved", [])}
+        assert not (resolved_ids & {
+            "8dd2447e12d41b24", "6eb312f93cfd2e19", "b479de10d5e4965c",
+            "efdd380f18febe19", "cb26ebbe185aae17", "f8fa9be3ac3b5754"})
         with history_mod.acquire_history_lock(copy):
             h2, _ = history_mod.load_history(copy)
         for fid, seen in first_seen.items():
@@ -381,18 +390,50 @@ def test_warm_scan_all_existing_first_seen_preserved(tmp_path, monkeypatch):
 
 
 def test_delete_secret_file_resolves_its_findings(tmp_path, monkeypatch):
-    """Deleting .env.local from a COPY of the fixture resolves exactly
-    the findings whose asset is .env.local (and nothing else)."""
+    """Deleting .env.local from a COPY of the fixture resolves the
+    anon canonical secret finding (both its members lived in
+    .env.local) — and, Stage 6 (PD-13), NOT the service-role
+    canonical: its two lib/supabase-client.ts members survive as
+    standalone UNRESOLVED findings (no .env file left to resolve the
+    credential against) — the Semgrep member as `existing` (id
+    b479de10d5e4965c, already in history) and the 003 client member
+    as `new` (its new Stage 5 id 05059aa80e1ae932, line 5 — the old
+    line-None id is not in history under the new id). The canonical
+    finding resolves only when every member is observed or
+    resolved-with-coverage, and its lib members are still observed,
+    so its record survives with member_coverage recording the env
+    members "resolved" and the lib members "observed". So the total
+    stays 51: -2 canonicals +2 survivors — not 54 - len(env_ids)."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
         assert main_mod.main(["scan", str(copy)]) == 0
         data1 = _latest_assessment(copy)
         env_ids = {f["id"] for f in data1["findings"] if f["asset"] == ".env.local"}
-        assert len(env_ids) >= 1
+        assert len(env_ids) == 2  # the two canonical secret findings
+        service_canon = "814ff0f2385d19cd"
+        anon_canon = "4cb89a29aea32ec6"
+        assert env_ids == {service_canon, anon_canon}
         (copy / ".env.local").unlink()
         assert main_mod.main(["scan", str(copy)]) == 0
         data2 = _latest_assessment(copy)
-        assert data2["summary"]["total"] == 54 - len(env_ids)
+        assert data2["summary"]["total"] == 51  # -2 canonicals, +2 survivors
         resolved_ids = {f["id"] for f in data2.get("resolved", [])}
-        assert env_ids <= resolved_ids
-        assert data2["lifecycle_summary"]["new"] == 0
+        assert anon_canon in resolved_ids
+        # PD-13: the service-role canonical does NOT resolve while its
+        # lib members are still observed as standalone findings.
+        assert service_canon not in resolved_ids
+        with history_mod.acquire_history_lock(copy):
+            history, _ = history_mod.load_history(copy)
+        service_rec = history["findings"][service_canon]
+        assert service_rec["lifecycle"] != "resolved"
+        assert service_rec["coverage_gap"] is False
+        assert service_rec["member_coverage"]["05059aa80e1ae932"] == "observed"
+        assert service_rec["member_coverage"]["b479de10d5e4965c"] == "observed"
+        assert service_rec["member_coverage"]["8dd2447e12d41b24"] == "resolved"
+        assert data2["lifecycle_summary"]["new"] == 1
+        survivors = {f["id"]: f for f in data2["findings"]
+                     if f["asset"] == "lib/supabase-client.ts"
+                     and f.get("credential_token") is None}
+        assert set(survivors) == {"05059aa80e1ae932", "b479de10d5e4965c"}
+        assert survivors["05059aa80e1ae932"]["rule_id"] == "VULNORA-NEXTJS-003"
+        assert "service-role" in survivors["b479de10d5e4965c"]["rule_id"]

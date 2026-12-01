@@ -10,7 +10,8 @@ could hold locks on different inodes and proceed concurrently.
 Interface is FIXED (a parallel server stream imports this module):
 project_id_for, history_path, history_lock_path, acquire_history_lock,
 compute_checksum, new_history, load_history, save_history,
-backfill_history, recover_history, apply_scan, acknowledge_recovery.
+backfill_history, recover_history, apply_scan, acknowledge_recovery,
+resolve_canonical_id, lookup_history.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .normalize import Confidence, Finding, Provenance, Severity
+from .normalize import Confidence, Evidence, Finding, Provenance, Severity
 from .privacy import redact_finding_dict
 from .store import list_assessments
 
@@ -101,6 +102,9 @@ def new_history(project_id: str) -> dict:
         "recovery_warning": None,
         "unrecoverable_dispositions": [],
         "recovery_acknowledgements": [],
+        # Phase 5 Stage 6 (PD-6, §4.7): old member finding ids ->
+        # canonical id. Additive; format_version stays 1.
+        "id_aliases": {},
         "findings": {},
     }
 
@@ -130,6 +134,14 @@ def load_history(root: Path) -> tuple[dict | None, str]:
     if not isinstance(findings, dict):
         return None, "corrupt"
     if data.get("checksum") != compute_checksum(findings):
+        return None, "corrupt"
+    # Phase 5 Stage 6 (PD-6): id_aliases is additive and optional in
+    # older files; normalise it in memory so every caller can rely on
+    # it being a dict. A non-dict value is corrupt (fail closed).
+    aliases = data.get("id_aliases")
+    if aliases is None:
+        data["id_aliases"] = {}
+    elif not isinstance(aliases, dict):
         return None, "corrupt"
     return data, "ok"
 
@@ -208,6 +220,304 @@ def reconstruct_sources(rec: dict, scanners_ran: list[str] | None = None) -> lis
         else:
             found |= set(_ALL_SCANNERS)
     return sorted(found)
+
+
+# --- Phase 5 Stage 6 (PD-6/PD-13/PD-14): canonical history migration ---
+_HUMAN_ONLY_DISPOSITIONS = frozenset(
+    {"acknowledged", "false-positive", "resolved"})
+
+
+def resolve_canonical_id(history: dict, finding_id: str) -> str:
+    """Resolve an old member id through history.json's `id_aliases` map
+    to the canonical id it now belongs to (PD-6, §4.1a). Follows chains
+    (old canonical -> new canonical after a re-key) with a cycle guard;
+    ids with no alias resolve to themselves."""
+    aliases = (history or {}).get("id_aliases") or {}
+    seen: set[str] = set()
+    current = finding_id
+    while current in aliases and current not in seen:
+        seen.add(current)
+        nxt = aliases.get(current)
+        if not isinstance(nxt, str) or not nxt:
+            break
+        current = nxt
+    return current
+
+
+def lookup_history(root: Path, finding_id: str) -> tuple[str, dict | None]:
+    """CLI history lookup by any id (T-43): resolve `finding_id`
+    through `id_aliases` and return (canonical_id, record | None).
+    The record is the canonical record — disposition and first_seen
+    are read from it, never from a superseded member record. Returns
+    (finding_id, None) when there is no usable history or no record."""
+    root = Path(root)
+    with acquire_history_lock(root):
+        history, status = load_history(root)
+        if history is None:
+            return finding_id, None
+        canonical_id = resolve_canonical_id(history, finding_id)
+        record = (history.get("findings") or {}).get(canonical_id)
+        return canonical_id, (dict(record) if record is not None else None)
+
+
+def _transfer_disposition(candidates: list[tuple]) -> tuple:
+    """PD-6 step 4 disposition transfer (PD-14 tie-break).
+
+    Candidates are (finding_id, disposition, disposition_updated_at,
+    disposition_unrecoverable). If any member carries a human-set
+    disposition (acknowledged / false-positive / resolved), the
+    canonical record takes the MOST RECENTLY UPDATED one; equal
+    timestamps (including both None, which can happen for backfilled
+    records) break toward the lexicographically smallest finding_id —
+    the rule is deterministic and total. Every human disposition that
+    differs from the transferred one is recorded in
+    `disposition_conflict`. `open` never overrides a human disposition.
+    If any candidate is unrecoverable, the transferred disposition is
+    `unknown` (Phase 4 recovery rule) and the flag transfers.
+    Returns (disposition, disposition_updated_at,
+    disposition_unrecoverable, disposition_conflict)."""
+    unrecoverable = any(bool(c[3]) for c in candidates)
+    human = [(fid, disp, ts) for fid, disp, ts, _unr in candidates
+             if disp in _HUMAN_ONLY_DISPOSITIONS]
+    if not human:
+        return ("unknown" if unrecoverable else "open"), None, \
+            unrecoverable, []
+    max_ts = max(ts or "" for _fid, _disp, ts in human)
+    winners = [h for h in human if (h[2] or "") == max_ts]
+    winner = min(winners, key=lambda h: h[0])
+    transferred = "unknown" if unrecoverable else winner[1]
+    conflict = [{"finding_id": fid, "disposition": disp,
+                 "disposition_updated_at": ts}
+                for fid, disp, ts in human if disp != transferred]
+    return transferred, winner[2], unrecoverable, conflict
+
+
+def _evidence_key(item) -> tuple:
+    """Dedupe key for one evidence item (PD-12/PD-13):
+    (file, line, scanner_rule_id). Accepts a dict or an Evidence."""
+    if isinstance(item, dict):
+        return (item.get("file") or "", item.get("line"),
+                item.get("scanner_rule_id") or "")
+    return (item.file or "", item.line, item.scanner_rule_id or "")
+
+
+def _evidence_key_str(key: tuple) -> str:
+    return json.dumps([key[0], key[1], key[2]])
+
+
+def _evidence_plain(item) -> dict:
+    """One evidence item as a plain stored dict — WITHOUT the
+    `observed_this_scan` flag (PD-13: the flag is computed at merge
+    time from membership in the current scan's observed-evidence set,
+    so it is never stored stale)."""
+    if isinstance(item, dict):
+        return {"file": item.get("file") or "", "line": item.get("line"),
+                "excerpt": item.get("excerpt") or "",
+                "scanner_rule_id": item.get("scanner_rule_id") or ""}
+    return {"file": item.file or "", "line": item.line,
+            "excerpt": item.excerpt or "",
+            "scanner_rule_id": item.scanner_rule_id or ""}
+
+
+def _member_entries_for(rec: dict, finding=None) -> list[dict]:
+    """Member identity entries for evidence attribution: [{id, rule_id,
+    asset}] from the canonical record's stored `members` map plus the
+    finding's `merged_from` (which wins on overlap)."""
+    entries: dict[str, dict] = {}
+    for mid, info in (rec.get("members") or {}).items():
+        if isinstance(info, dict):
+            entries[mid] = {"id": mid, "rule_id": info.get("rule_id") or "",
+                            "asset": info.get("asset") or ""}
+    if finding is not None:
+        for e in (finding.merged_from or []):
+            if isinstance(e, dict) and e.get("id"):
+                entries[e["id"]] = {"id": e["id"],
+                                    "rule_id": e.get("rule_id") or "",
+                                    "asset": e.get("asset") or ""}
+    return list(entries.values())
+
+
+def _attribute_evidence(key: tuple, member_entries: list[dict],
+                        allowed: set[str] | None = None) -> str | None:
+    """Attribute one evidence item to the member that produced it:
+    exact (rule_id == scanner_rule_id AND asset == file) wins; a
+    rule-only match is the fallback. Returns the member id or None
+    (unattributed evidence is never dropped — the safe direction).
+    When `allowed` is given, members outside it are considered only
+    if no allowed member matches: an excerpt that could belong to a
+    still-present member must never be attributed to (and dropped
+    with) a resolved one — e.g. the pre-Stage-5 003-client id and the
+    current 003-client id share (rule_id, asset)."""
+    file, _line, rule = key
+    pools = [member_entries]
+    if allowed is not None:
+        pools = [[e for e in member_entries if e.get("id") in allowed],
+                 member_entries]
+    for pool in pools:
+        for entry in pool:
+            if entry.get("rule_id") == rule and entry.get("asset") == file:
+                return entry.get("id")
+        for entry in pool:
+            if entry.get("rule_id") == rule:
+                return entry.get("id")
+    return None
+
+
+def _canonical_member_ids(history: dict, rec_id: str, rec: dict) -> list[str]:
+    """All member ids known for one canonical record: its stored
+    `member_ids` plus every id the alias map points at it."""
+    aliases = (history or {}).get("id_aliases") or {}
+    ids = set(rec.get("member_ids") or [])
+    ids |= {mid for mid, c in aliases.items() if c == rec_id}
+    ids.discard(rec_id)
+    return sorted(ids)
+
+
+def _member_coverage(history: dict, rec_id: str, rec: dict, records: dict,
+                     observed_ids: set[str], observed_member_ids: set[str],
+                     results: dict, wanted: set[str],
+                     semgrep_targets: list[str] | None,
+                     finding=None) -> dict[str, str]:
+    """Per-member coverage for one canonical record (PD-13, §4.11).
+
+    Returns {member_id: "observed" | "resolved" | "gap"}:
+    - "observed": the member was observed this scan (in `merged_from`
+      of an observed canonical, observed standalone, alias-resolved,
+      or — for an observed canonical — its evidence is in the scan's
+      observed evidence union with a UNIQUE attribution: a warm scan
+      L1-merges the Trivy secret into the Gitleaks finding, so the
+      Trivy member id is not in `merged_from`, but its jwt-token
+      excerpt proves it was observed. Ambiguous evidence (two members
+      share (rule_id, asset), e.g. a line-drifted predecessor) never
+      counts as observation for either member.
+    - "resolved": absent WITH coverage — every scanner in the member's
+      sources ran ok and covered its asset. The member record is
+      marked resolved (lifecycle/resolved_at) but stays superseded_by.
+    - "gap": absent WITHOUT coverage (a producer failed / timed out /
+      was scoped out / no coverage info at all) — its evidence is
+      carried forward and the canonical finding never resolves.
+    A member with no record and no stored provenance is "gap" (the
+    safe direction: absence without verifiable coverage never counts
+    as a clean resolution)."""
+    coverage: dict[str, str] = {}
+    members_info = rec.get("members") or {}
+    evidence_observed: set[str] = set()
+    if finding is not None:
+        entries = _member_entries_for(rec, finding)
+        for e in (finding.evidence or []):
+            key = _evidence_key(e)
+            matches = [en for en in entries
+                       if en.get("rule_id") == key[2]
+                       and en.get("asset") == key[0]]
+            if len(matches) == 1:
+                evidence_observed.add(matches[0]["id"])
+    for mid in _canonical_member_ids(history, rec_id, rec):
+        if mid in observed_member_ids or mid in observed_ids \
+                or mid in evidence_observed:
+            coverage[mid] = "observed"
+            continue
+        mrec = records.get(mid)
+        if mrec is not None:
+            probe = mrec
+        else:
+            info = members_info.get(mid) or {}
+            probe = {"sources": info.get("sources") or [],
+                     "asset": info.get("asset") or ""}
+        if _has_coverage(probe, results, wanted, semgrep_targets):
+            coverage[mid] = "resolved"
+            if mrec is not None:
+                mrec["lifecycle"] = "resolved"
+                mrec["resolved_at"] = _now()
+        else:
+            coverage[mid] = "gap"
+    return coverage
+
+
+def _finalize_canonical_evidence(rec: dict, finding,
+                                 coverage: dict) -> tuple:
+    """Union stored + observed evidence for a canonical finding
+    (PD-13). Returns (evidence_for_finding, stored_plain_list,
+    evidence_members). Carried-forward items get
+    `observed_this_scan=False`; items attributed to a member whose
+    coverage is "resolved" are dropped from the union; unattributed
+    items are always kept."""
+    member_entries = _member_entries_for(rec, finding)
+    observed_keys = {_evidence_key(e) for e in (finding.evidence or [])}
+    resolved_members = {mid for mid, state in (coverage or {}).items()
+                        if state == "resolved"}
+    # Observed evidence is attributed preferring non-resolved members,
+    # so an excerpt shared by a line-drifted predecessor and the
+    # current member is kept with the current member, never dropped
+    # with the resolved predecessor.
+    keep_members = {mid for mid in
+                    {e["id"] for e in member_entries}
+                    if mid not in resolved_members}
+    union: dict[tuple, tuple] = {}
+    stored_members = rec.get("evidence_members") or {}
+    for item in (rec.get("evidence") or []):
+        if not isinstance(item, dict):
+            continue
+        key = _evidence_key(item)
+        # Prefer a non-resolved attribution over the stored one: a
+        # stored mapping made when a member was still present must
+        # not condemn an excerpt shared with a still-present member.
+        mid = _attribute_evidence(key, member_entries,
+                                  allowed=keep_members) \
+            or stored_members.get(_evidence_key_str(key))
+        union[key] = (Evidence(
+            file=item.get("file") or "", line=item.get("line"),
+            excerpt=item.get("excerpt") or "",
+            scanner_rule_id=item.get("scanner_rule_id") or "",
+            observed_this_scan=key in observed_keys), mid)
+    for e in (finding.evidence or []):
+        key = _evidence_key(e)
+        mid = _attribute_evidence(key, member_entries, allowed=keep_members)
+        union[key] = (Evidence(
+            file=e.file or "", line=e.line, excerpt=e.excerpt or "",
+            scanner_rule_id=e.scanner_rule_id or "",
+            observed_this_scan=True), mid)
+    kept = {k: v for k, v in union.items() if v[1] not in resolved_members}
+    ordered = sorted(
+        kept.items(),
+        key=lambda kv: (kv[0][0],
+                        kv[0][1] if kv[0][1] is not None else -1, kv[0][2]))
+    evidence = [ev for _k, (ev, _m) in ordered]
+    stored = [_evidence_plain(ev) for ev in evidence]
+    evidence_members = {_evidence_key_str(k): m
+                        for k, (_ev, m) in ordered if m}
+    return evidence, stored, evidence_members
+
+
+def _prune_canonical_evidence(rec: dict, coverage: dict) -> None:
+    """Drop stored evidence attributed to resolved members of a
+    canonical record that was NOT observed this scan (PD-13). Gap and
+    observed members' evidence is kept verbatim."""
+    resolved_members = {mid for mid, state in (coverage or {}).items()
+                        if state == "resolved"}
+    if not resolved_members:
+        return
+    member_entries = _member_entries_for(rec)
+    # Attribute preferring non-resolved members, so an excerpt shared
+    # by a resolved predecessor and a still-present member is kept.
+    keep_members = {e["id"] for e in member_entries
+                    if e["id"] not in resolved_members}
+    stored_members = rec.get("evidence_members") or {}
+    kept: list[dict] = []
+    kept_members: dict[str, str] = {}
+    for item in (rec.get("evidence") or []):
+        if not isinstance(item, dict):
+            continue
+        key = _evidence_key(item)
+        mid = _attribute_evidence(key, member_entries,
+                                  allowed=keep_members) \
+            or stored_members.get(_evidence_key_str(key))
+        if mid in resolved_members:
+            continue
+        kept.append(item)
+        if mid:
+            kept_members[_evidence_key_str(key)] = mid
+    rec["evidence"] = kept
+    rec["evidence_members"] = kept_members
 
 
 def _record_from_snapshot(rec: dict, created_at: str, assessment_id: str,
@@ -302,6 +612,57 @@ def backfill_history(root: Path, project_id: str, assessments: list[dict],
         if last_created >= latest_created:
             latest_created = last_created
             latest_overall = last_aid
+    # Phase 5 Stage 6 (PD-6): canonical findings in the snapshots
+    # carry their member list in `merged_from`. Record the alias map
+    # and the per-member provenance on the canonical record, so a
+    # later scan can resolve members and compute member coverage even
+    # when the canonical finding itself is not observed (e.g. a scan
+    # fed raw L1 findings). Latest assessment wins when a member was
+    # re-keyed between assessments; the superseded old canonical
+    # record is marked, never deleted. Member records themselves are
+    # NOT marked superseded here — that is apply_scan's migration.
+    for assessment in sorted(
+            assessments or [],
+            key=lambda a: (a.get("created_at") or "", a.get("id") or "")):
+        for key in ("findings", "resolved"):
+            for entry in assessment.get(key) or []:
+                if not isinstance(entry, dict):
+                    continue
+                cid = entry.get("canonical_id")
+                merged = entry.get("merged_from") or []
+                if not cid or not merged:
+                    continue
+                aliases = history.setdefault("id_aliases", {})
+                for m in merged:
+                    if not isinstance(m, dict) or not m.get("id"):
+                        continue
+                    mid = m["id"]
+                    previous = aliases.get(mid)
+                    if previous and previous != cid \
+                            and previous in history["findings"]:
+                        history["findings"][previous]["superseded_by"] = cid
+                    aliases[mid] = cid
+                crec = history["findings"].get(cid)
+                if crec is not None:
+                    mids = sorted({m["id"] for m in merged
+                                   if isinstance(m, dict) and m.get("id")})
+                    crec["member_ids"] = sorted(
+                        set(crec.get("member_ids") or []) | set(mids))
+                    members = dict(crec.get("members") or {})
+                    for m in merged:
+                        if not isinstance(m, dict) or not m.get("id"):
+                            continue
+                        mid = m["id"]
+                        mrec = history["findings"].get(mid)
+                        members[mid] = {
+                            "sources": sorted(mrec.get("sources") or [])
+                            if mrec else ([m.get("source_scanner")]
+                                          if m.get("source_scanner") else []),
+                            "asset": m.get("asset")
+                            or (mrec.get("asset") if mrec else "") or "",
+                            "rule_id": m.get("rule_id") or "",
+                        }
+                    crec["members"] = members
     history["updated_by_assessment"] = latest_overall
     history["sources_repair_version"] = 1
     return history
@@ -497,6 +858,7 @@ def _finding_from_record(fid: str, record: dict) -> Finding:
         sev = Severity(severity)
     except ValueError:
         sev = Severity.medium
+    is_canonical = bool(record.get("member_ids"))
     return Finding(
         id=fid,
         title=record.get("title") or fid,
@@ -517,7 +879,233 @@ def _finding_from_record(fid: str, record: dict) -> Finding:
         disposition_unrecoverable=bool(record.get("disposition_unrecoverable")),
         sources=list(record.get("sources") or []),
         possible_previous_id=record.get("possible_previous_id"),
+        # Phase 5 Stage 6: a resolved canonical finding keeps its
+        # canonical identity, member coverage and recorded disposition
+        # conflicts, so a consumer can tell it was a merged finding.
+        canonical_id=fid if is_canonical else None,
+        member_coverage=dict(record.get("member_coverage") or {}),
+        disposition_conflict=list(record.get("disposition_conflict") or []),
     )
+
+
+def _migrate_canonical(history: dict, finding, records: dict,
+                       aliases: dict, observed_ids: set[str],
+                       observed_member_ids: set[str], now: str,
+                       assessment_id: str, warnings: list[str]) -> dict | None:
+    """PD-6 history migration (§4.7 steps 2–4, 7) for one observed
+    canonical finding. Runs under the history lock, before the
+    observed loop, and is idempotent: re-running it on an
+    already-migrated history changes nothing but `last_seen`.
+
+    - Member set: the finding's `merged_from` ids, plus ids the alias
+      map already points at this canonical, plus D2-style predecessors
+      (exactly one unobserved, not-yet-superseded record with the same
+      (rule_id, asset) as a member — a line-drifted earlier id for the
+      same member, e.g. the pre-Stage-5 003-client id whose line was
+      None; ≥2 candidates means ambiguous, so none is claimed).
+    - The canonical record is created by merging the member records:
+      first_seen = min(member first_seen), sources = union,
+      disposition per the transfer rule (§4.7 step 4, PD-14 tie-break),
+      members marked `superseded_by: C` (retained, never deleted),
+      `id_aliases` written. Old assessment snapshots are never
+      rewritten. Members with no history record are skipped (no record
+      is fabricated) but still join `id_aliases`, so a later standalone
+      observation of one resolves to the canonical.
+    - If the canonical record ALREADY EXISTS (created by a Stage 5
+      scan, whose first_seen is the Stage 5 scan time), the merge runs
+      INTO it — first_seen is backfilled to the min member first_seen
+      and already-resolved members are absorbed too.
+    - Re-key (step 7): an alias target != the computed canonical id
+      means the identity key changed. The old canonical record is
+      marked `superseded_by` the new id, the alias map is re-pointed
+      (including old-canonical -> new, so old ids keep resolving),
+      the new record takes first_seen = min(member first_seen, old
+      canonical first_seen) and the disposition transferred from the
+      superseded canonical record by the same rule, and a visible
+      warning is recorded. No data is lost; the new canonical appears
+      as `new` in this scan's lifecycle summary.
+    Returns {"is_rekey_new": bool, "first_seen": str} when the
+    migration created or updated the canonical record, else None
+    (brand-new canonical with no member history at all — the observed
+    loop creates its record as `new`)."""
+    cid = finding.id
+    merged = [e for e in (finding.merged_from or [])
+              if isinstance(e, dict) and e.get("id")]
+    member_ids = {e["id"] for e in merged if e["id"] != cid}
+    member_ids |= {mid for mid, c in aliases.items() if c == cid}
+    # "Not already a member elsewhere" (Stage 9 review, F-R2): backfill
+    # creates canonical records + alias entries WITHOUT marking member
+    # records superseded_by, so superseded_by alone cannot prove a
+    # record is unclaimed. A record already aliased to another
+    # canonical, or listed in another canonical record's member_ids /
+    # members, is that canonical's member -- claiming it here would
+    # silently merge two distinct credentials (e.g. the anon-key jwt
+    # member into the service-role canonical) and would even trip the
+    # re-key detector below, because its alias target != this
+    # canonical id (a false re-key that re-points the other canonical
+    # at this one and transfers its disposition onto this finding).
+    other_member_ids: set[str] = set()
+    for _rid, _rec in records.items():
+        if _rid == cid:
+            continue
+        other_member_ids |= set(_rec.get("member_ids") or [])
+        _members = _rec.get("members") or {}
+        if isinstance(_members, dict):
+            other_member_ids |= set(_members.keys())
+    # D2-style predecessors of members (single-candidate only).
+    for e in merged:
+        if not e.get("rule_id") or not e.get("asset"):
+            continue
+        candidates = [
+            rid for rid, rec in records.items()
+            if rid != cid and rid not in member_ids
+            and rid not in observed_ids and rid not in observed_member_ids
+            and rid not in other_member_ids
+            and aliases.get(rid) in (None, cid)
+            and not rec.get("member_ids")
+            and (rec.get("superseded_by") in (None, cid))
+            and rec.get("rule_id") == e.get("rule_id")
+            and rec.get("asset") == e.get("asset")]
+        if len(candidates) == 1:
+            member_ids.add(candidates[0])
+    member_ids = sorted(member_ids)
+    existing = records.get(cid)
+    old_targets = {aliases[mid] for mid in member_ids if mid in aliases}
+    old_targets.discard(cid)
+    rekey = bool(old_targets)
+    old_cid = sorted(old_targets)[0] if len(old_targets) == 1 else None
+    old_rec = records.get(old_cid) if old_cid else None
+    has_member_history = any(mid in records for mid in member_ids)
+    if not member_ids and existing is None:
+        return None
+    if not has_member_history and existing is None and old_rec is None:
+        # No history at all for this canonical: still write the aliases
+        # so future standalone observations of a member resolve here.
+        for mid in member_ids:
+            aliases[mid] = cid
+        return None
+    # Disposition transfer candidates: member records, the existing
+    # canonical record (its disposition may have been human-set after
+    # a Stage 5 scan), and the superseded canonical on a re-key.
+    candidates: list[tuple] = []
+    first_seens: list[str] = []
+    sources_union: set[str] = set(
+        finding.sources or [finding.source_scanner])
+    member_entries: dict[str, dict] = {}
+    for mid in member_ids:
+        mrec = records.get(mid)
+        entry = next((e for e in merged if e["id"] == mid), None)
+        if mrec is not None:
+            candidates.append((mid, mrec.get("disposition") or "open",
+                               mrec.get("disposition_updated_at"),
+                               bool(mrec.get("disposition_unrecoverable"))))
+            if mrec.get("first_seen"):
+                first_seens.append(mrec["first_seen"])
+            sources_union |= set(mrec.get("sources") or [])
+            member_entries[mid] = {
+                "sources": sorted(mrec.get("sources") or []),
+                "asset": mrec.get("asset") or (entry or {}).get("asset") or "",
+                "rule_id": (entry or {}).get("rule_id")
+                or mrec.get("rule_id") or "",
+            }
+        elif entry is not None:
+            member_entries[mid] = {
+                "sources": ([entry["source_scanner"]]
+                            if entry.get("source_scanner") else []),
+                "asset": entry.get("asset") or "",
+                "rule_id": entry.get("rule_id") or "",
+            }
+    if existing is not None:
+        candidates.append((cid, existing.get("disposition") or "open",
+                           existing.get("disposition_updated_at"),
+                           bool(existing.get("disposition_unrecoverable"))))
+        if existing.get("first_seen"):
+            first_seens.append(existing["first_seen"])
+        sources_union |= set(existing.get("sources") or [])
+        for mid in (existing.get("member_ids") or []):
+            if mid not in member_entries:
+                info = (existing.get("members") or {}).get(mid) or {}
+                member_entries[mid] = {
+                    "sources": sorted(info.get("sources") or []),
+                    "asset": info.get("asset") or "",
+                    "rule_id": info.get("rule_id") or "",
+                }
+        member_ids = sorted(set(member_ids)
+                            | set(existing.get("member_ids") or []))
+    if old_rec is not None:
+        candidates.append((old_cid, old_rec.get("disposition") or "open",
+                           old_rec.get("disposition_updated_at"),
+                           bool(old_rec.get("disposition_unrecoverable"))))
+        if old_rec.get("first_seen"):
+            first_seens.append(old_rec["first_seen"])
+        sources_union |= set(old_rec.get("sources") or [])
+        for mid in (old_rec.get("member_ids") or []):
+            if mid not in member_entries:
+                info = (old_rec.get("members") or {}).get(mid) or {}
+                member_entries[mid] = {
+                    "sources": sorted(info.get("sources") or []),
+                    "asset": info.get("asset") or "",
+                    "rule_id": info.get("rule_id") or "",
+                }
+        member_ids = sorted(set(member_ids)
+                            | set(old_rec.get("member_ids") or []))
+    disposition, disp_updated_at, unrecoverable, conflict = \
+        _transfer_disposition(candidates)
+    # Conflicts recorded on a superseded canonical are carried over
+    # (no data loss on re-key / repeated migration).
+    for rec in (old_rec, existing):
+        if rec is not None:
+            for c in (rec.get("disposition_conflict") or []):
+                if c not in conflict:
+                    conflict.append(c)
+    for mid in member_ids:
+        mrec = records.get(mid)
+        if mrec is not None:
+            mrec["superseded_by"] = cid
+        aliases[mid] = cid
+    is_rekey_new = bool(rekey and old_rec is not None)
+    if old_rec is not None:
+        old_rec["superseded_by"] = cid
+        aliases[old_cid] = cid
+        warnings.append(
+            f"identity key changed: canonical finding {old_cid} was "
+            f"re-migrated to {cid}; first_seen and disposition were "
+            f"carried over (re-key re-migration, PD-6 step 7).")
+    first_seen = min(first_seens) if first_seens else now
+    if existing is None:
+        records[cid] = {
+            "first_seen": first_seen, "last_seen": now,
+            "lifecycle": "new" if is_rekey_new else "existing",
+            "disposition": disposition,
+            "disposition_unrecoverable": unrecoverable,
+            "disposition_updated_at": disp_updated_at,
+            "last_assessment_id": assessment_id, "resolved_at": None,
+            "reappeared_count": 0, "coverage_gap": False,
+            "possible_previous_id": finding.possible_previous_id,
+            "scanner": finding.source_scanner,
+            "sources": sorted(sources_union),
+            "rule_id": finding.rule_id, "asset": finding.asset,
+            "severity": finding.severity.value, "title": finding.title,
+            "disposition_conflict": conflict,
+            "member_ids": sorted(member_ids),
+            "members": member_entries,
+            "evidence": [], "evidence_members": {}, "member_coverage": {},
+        }
+    else:
+        existing["first_seen"] = first_seen
+        existing["disposition"] = disposition
+        existing["disposition_unrecoverable"] = unrecoverable
+        existing["disposition_updated_at"] = disp_updated_at
+        existing["disposition_conflict"] = conflict
+        existing["sources"] = sorted(sources_union)
+        existing["member_ids"] = sorted(
+            set(existing.get("member_ids") or []) | set(member_ids))
+        members = dict(existing.get("members") or {})
+        members.update(member_entries)
+        existing["members"] = members
+        existing["last_seen"] = now
+        existing["last_assessment_id"] = assessment_id
+    return {"is_rekey_new": is_rekey_new, "first_seen": first_seen}
 
 
 def apply_scan(root: Path, project_id: str, assessment_id: str,
@@ -586,7 +1174,54 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
                 # never touches disposition/lifecycle/timestamps.
                 repair_backfilled_sources(root, history)
         records: dict = history.get("findings") or {}
+        aliases: dict = history.setdefault("id_aliases", {})
         observed_ids = {f.id for f in findings}
+        # Phase 5 Stage 6 (PD-6): alias resolution for standalone
+        # observations FIRST: a superseded member observed on its own
+        # (its canonical was not merged this scan) resolves to the
+        # canonical finding, so it re-enters as a member and never
+        # resurrects the old id. Only when EXACTLY ONE finding in this
+        # scan resolves to a canonical id: if several members are
+        # observed standalone (a scan that bypassed the L2 canonical
+        # pass), they keep their own ids and their member records
+        # update normally — rewriting all of them to one id would
+        # count the canonical once per member.
+        observed_member_ids: set[str] = set()
+        for _cf in findings:
+            if _cf.canonical_id and _cf.id == _cf.canonical_id:
+                observed_member_ids |= {
+                    e["id"] for e in (_cf.merged_from or [])
+                    if isinstance(e, dict) and e.get("id")}
+        _by_canonical: dict[str, list] = {}
+        for _f in findings:
+            if _f.canonical_id and _f.id == _f.canonical_id:
+                continue
+            _resolved = resolve_canonical_id(history, _f.id)
+            if _resolved != _f.id:
+                _by_canonical.setdefault(_resolved, []).append(_f)
+        for _cid, _group in _by_canonical.items():
+            if len(_group) != 1:
+                continue
+            _f = _group[0]
+            observed_member_ids.add(_f.id)
+            _f.id = _cid
+            _f.canonical_id = _cid
+        observed_ids = {f.id for f in findings}
+        # Canonical migration SECOND, before any lookup — it
+        # creates/updates the canonical records (including ones just
+        # produced by alias resolution above), marks members
+        # superseded_by and writes id_aliases, so the observed loop
+        # below finds the canonical record (not a miss) and the
+        # not-observed loop never resolves a member as a standalone
+        # finding.
+        migrated: dict[str, dict] = {}
+        for _cf in findings:
+            if _cf.canonical_id and _cf.id == _cf.canonical_id:
+                _info = _migrate_canonical(
+                    history, _cf, records, aliases, observed_ids,
+                    observed_member_ids, now, assessment_id, warnings)
+                if _info is not None:
+                    migrated[_cf.id] = _info
         # D2: possible_previous_id — investigation-only metadata. For
         # each NEW finding, if exactly one history record not observed
         # this run has the same (rule_id, asset) with a different id
@@ -606,10 +1241,13 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
         counts = {"new": 0, "existing": 0, "resolved": 0, "reappeared": 0,
                   "coverage_gap": 0}
         unknown_seen: list[str] = []
+        canonical_findings: dict[str, Finding] = {}
         for f in findings:
             sources = list(f.sources) if f.sources else [f.source_scanner]
             f.sources = sources
             rec = records.get(f.id)
+            is_canonical = bool(f.canonical_id and f.id == f.canonical_id)
+            mig = migrated.get(f.id)
             if rec is None:
                 # Rule 1: new.
                 records[f.id] = {
@@ -623,6 +1261,38 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
                     "rule_id": f.rule_id, "asset": f.asset,
                     "severity": f.severity.value, "title": f.title,
                 }
+                if is_canonical:
+                    # Brand-new canonical with no member history: the
+                    # record still carries its member list, provenance
+                    # and evidence, so a later partial scan can compute
+                    # member coverage for it.
+                    _mids = sorted({e["id"] for e in (f.merged_from or [])
+                                    if isinstance(e, dict) and e.get("id")})
+                    records[f.id]["member_ids"] = _mids
+                    records[f.id]["members"] = {
+                        e["id"]: {
+                            "sources": ([e["source_scanner"]]
+                                        if e.get("source_scanner") else []),
+                            "asset": e.get("asset") or "",
+                            "rule_id": e.get("rule_id") or ""}
+                        for e in (f.merged_from or [])
+                        if isinstance(e, dict) and e.get("id")}
+                    records[f.id]["disposition_conflict"] = list(
+                        f.disposition_conflict or [])
+                    records[f.id]["evidence"] = [
+                        _evidence_plain(e) for e in (f.evidence or [])]
+                    records[f.id]["evidence_members"] = {
+                        _evidence_key_str(_evidence_key(e)):
+                        _attribute_evidence(
+                            _evidence_key(e),
+                            _member_entries_for(records[f.id], f))
+                        for e in (f.evidence or [])}
+                    records[f.id]["evidence_members"] = {
+                        k: v for k, v in
+                        records[f.id]["evidence_members"].items() if v}
+                    records[f.id]["member_coverage"] = {
+                        mid: "observed" for mid in _mids}
+                    canonical_findings[f.id] = f
                 f.lifecycle = "new"
                 f.first_seen = now
                 f.last_seen = now
@@ -635,7 +1305,15 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
             # Rules 2-3: observed again. first_seen preserved verbatim.
             was_resolved = rec.get("lifecycle") == "resolved"
             disposition = rec.get("disposition") or "open"
-            if was_resolved:
+            if mig is not None and mig["is_rekey_new"]:
+                # PD-6 step 7: a re-keyed canonical appears as `new`
+                # in this scan's lifecycle summary (its first_seen and
+                # disposition were already carried over by the
+                # migration above).
+                rec["lifecycle"] = "new"
+                rec["resolved_at"] = None
+                counts["new"] += 1
+            elif was_resolved:
                 rec["lifecycle"] = "reappeared"
                 rec["reappeared_count"] = int(rec.get("reappeared_count") or 0) + 1
                 rec["resolved_at"] = None
@@ -647,7 +1325,10 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
             rec["last_assessment_id"] = assessment_id
             rec["coverage_gap"] = False
             rec["scanner"] = f.source_scanner
-            rec["sources"] = sorted(sources)
+            # PD-7 (§3.7): union with stored sources on re-observation;
+            # never narrow on a scan where a producer failed. (The
+            # server already unions; the CLI history path must match.)
+            rec["sources"] = sorted(set(rec.get("sources") or []) | set(sources))
             rec["rule_id"] = f.rule_id
             rec["asset"] = f.asset
             rec["severity"] = f.severity.value
@@ -664,6 +1345,30 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
                 unknown_seen.append(f.id)
             f.reappeared_despite_manual_resolution = bool(
                 was_resolved and disposition == "resolved")
+            if is_canonical:
+                # The migration already merged member records into
+                # this record; keep the member list / provenance in
+                # step with this scan's merged_from, and carry the
+                # recorded disposition conflicts onto the finding so
+                # the assessment JSON shows them.
+                _mids = sorted({e["id"] for e in (f.merged_from or [])
+                                if isinstance(e, dict) and e.get("id")}
+                               | set(rec.get("member_ids") or []))
+                rec["member_ids"] = _mids
+                _members = dict(rec.get("members") or {})
+                for e in (f.merged_from or []):
+                    if isinstance(e, dict) and e.get("id"):
+                        _members[e["id"]] = {
+                            "sources": (sorted(records[e["id"]].get("sources") or [])
+                                        if e["id"] in records
+                                        else ([e["source_scanner"]]
+                                              if e.get("source_scanner") else [])),
+                            "asset": e.get("asset") or "",
+                            "rule_id": e.get("rule_id") or ""}
+                rec["members"] = _members
+                f.disposition_conflict = list(
+                    rec.get("disposition_conflict") or [])
+                canonical_findings[f.id] = f
         if unknown_seen:
             warnings.append(
                 f"{len(unknown_seen)} finding(s) have an unrecoverable "
@@ -677,7 +1382,48 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
         for fid, rec in records.items():
             if fid in observed_ids:
                 continue
+            # Superseded member records are not standalone findings:
+            # they never resolve or appear in the resolved array on
+            # their own. Their state is carried by the canonical
+            # record's member_coverage (computed below / in finalize).
+            if rec.get("superseded_by"):
+                continue
             if first_scan:
+                continue
+            if rec.get("member_ids"):
+                # Canonical record not observed this scan (PD-13):
+                # it resolves ONLY when every member is observed or
+                # resolved-with-coverage — i.e. member_coverage has
+                # no "gap" and no "observed" member remains — which
+                # is _has_coverage on the canonical's full source
+                # set, lifted to per-member coverage (a scoped
+                # Semgrep run puts out-of-target members in "gap"
+                # by definition, via the member's own asset).
+                _coverage = _member_coverage(
+                    history, fid, rec, records, observed_ids,
+                    observed_member_ids, results, wanted, semgrep_targets)
+                rec["member_coverage"] = _coverage
+                _prune_canonical_evidence(rec, _coverage)
+                if _coverage and all(
+                        s == "resolved" for s in _coverage.values()) \
+                        and _has_coverage(rec, results, wanted,
+                                          semgrep_targets):
+                    if rec.get("lifecycle") != "resolved":
+                        rec["lifecycle"] = "resolved"
+                        rec["resolved_at"] = now
+                        rec["coverage_gap"] = False
+                        rec["evidence"] = []
+                        rec["evidence_members"] = {}
+                        _resolved_finding = _finding_from_record(fid, rec)
+                        _resolved_finding.member_coverage = dict(_coverage)
+                        resolved.append(_resolved_finding)
+                        counts["resolved"] += 1
+                elif any(s == "gap" for s in _coverage.values()):
+                    rec["coverage_gap"] = True
+                    counts["coverage_gap"] += 1
+                # Members "observed" (standalone) or a mix of observed
+                # + resolved with no gap: the canonical survives,
+                # neither resolved nor coverage_gap.
                 continue
             if _has_coverage(rec, results, wanted, semgrep_targets):
                 if rec.get("lifecycle") != "resolved":
@@ -692,6 +1438,31 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
             else:
                 rec["coverage_gap"] = True
                 counts["coverage_gap"] += 1
+        # PD-13 finalize for canonical findings observed this scan:
+        # member_coverage is recomputed now that absent members have
+        # been classified, carried-forward evidence is flagged
+        # observed_this_scan=False, and resolved members' evidence is
+        # dropped from the union. A gap member sets coverage_gap on
+        # the canonical record and in the lifecycle summary.
+        for _cid, _f in canonical_findings.items():
+            _rec = records.get(_cid)
+            if _rec is None:
+                continue
+            _coverage = _member_coverage(
+                history, _cid, _rec, records, observed_ids,
+                observed_member_ids, results, wanted, semgrep_targets,
+                finding=_f)
+            _rec["member_coverage"] = _coverage
+            _f.member_coverage = dict(_coverage)
+            _rec["coverage_gap"] = any(
+                s == "gap" for s in _coverage.values())
+            if _rec["coverage_gap"]:
+                counts["coverage_gap"] += 1
+            _evidence, _stored, _members_map = \
+                _finalize_canonical_evidence(_rec, _f, _coverage)
+            _f.evidence = _evidence
+            _rec["evidence"] = _stored
+            _rec["evidence_members"] = _members_map
         history["findings"] = records
         history["project_id"] = project_id
         history["assessment_type"] = "repository"
@@ -738,7 +1509,12 @@ def acknowledge_recovery(root: Path, finding_id: str, status: str,
             raise ValueError(
                 f"no usable history.json under {root}/.vulnora "
                 f"(status: {load_status}); nothing to acknowledge")
-        record = (history.get("findings") or {}).get(finding_id)
+        # Phase 5 Stage 6 (PD-6, §4.1a): an old member id — or an old
+        # canonical id after a re-key — resolves through id_aliases to
+        # the canonical record, which is where the disposition lives.
+        # A canonical id resolves to itself (16-hex unchanged).
+        canonical_id = resolve_canonical_id(history, finding_id)
+        record = (history.get("findings") or {}).get(canonical_id)
         if record is None:
             raise ValueError(f"finding {finding_id} not present in history.json")
         if record.get("disposition") != "unknown":
@@ -753,13 +1529,13 @@ def acknowledge_recovery(root: Path, finding_id: str, status: str,
         record["disposition_unrecoverable"] = False
         record["disposition_updated_at"] = _now()
         unrecoverable = history.get("unrecoverable_dispositions") or []
-        if finding_id in unrecoverable:
+        if canonical_id in unrecoverable:
             history["unrecoverable_dispositions"] = [
-                fid for fid in unrecoverable if fid != finding_id]
+                fid for fid in unrecoverable if fid != canonical_id]
         history.setdefault("recovery_acknowledgements", []).append({
             "at": _now(),
             "actor": actor,
-            "finding_id": finding_id,
+            "finding_id": canonical_id,
             "action": f"re-set disposition to {status} after corrupt-history recovery",
             "corrupt_file": corrupt_files[-1] if corrupt_files else None,
         })
