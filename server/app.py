@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -25,13 +26,15 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import db as store
+import scan_jobs
 from schemas import ScanRequest
+from vulnora_cli.__main__ import PROGRESS_PREFIX
 from vulnora_cli.history import (
     REMEDIATION_STATES,
     InvalidRemediationTransition,
@@ -45,13 +48,15 @@ from vulnora_cli.history import (
 )
 from vulnora_cli.normalize import Finding
 from vulnora_cli.privacy import redact_text
+from vulnora_cli.report import render_html
 
 logger = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, "-m", "vulnora_cli"]
-SCAN_LOCK = threading.Semaphore(1)
+_SCAN_TIMEOUT_S = 900
 _AID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_JOBID_RE = re.compile(r"^[0-9a-f]{12}$")
 _AID12_RE = re.compile(r"^[0-9a-f]{12}$")
 _FID16_RE = re.compile(r"^[0-9a-f]{16}$")
 _PROJECT_ID_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -111,6 +116,63 @@ def assessments():
     return store.list_assessments()
 
 
+@app.get("/api/assessments/compare")
+def compare_assessments(a: str, b: str):
+    """Compare two assessments of the same project (Phase 8 Milestone 7).
+
+    Defined before /api/assessments/{aid} so "compare" is not read as
+    an assessment id. The earlier assessment (by created_at) is the
+    baseline; a reversed request is swapped and the response says so
+    (``swapped``). See store.compare_assessments for the rules: a
+    finding absent from the later scan is "resolved" only under full
+    coverage of its source, otherwise "not_observed"; risk scores are
+    compared only when both assessments share one risk-model version.
+    400 for a same-id or different-project pair, 404 for an unknown id."""
+    if not _AID_RE.match(a or "") or not _AID_RE.match(b or ""):
+        raise HTTPException(400, "invalid assessment id")
+    try:
+        return store.compare_assessments(a, b)
+    except KeyError as exc:
+        raise HTTPException(404, f"assessment not found: {exc.args[0]}")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/assessments/{aid}/export/html")
+def export_html(aid: str):
+    """HTML export (Phase 8 Milestone 6): the existing CLI report
+    renderer (cli/vulnora_cli/report.py render_html) run over the same
+    stored assessment the dashboard shows (GET /api/assessments/{aid}
+    data, live dispositions overlaid) — the rendering is reused, not
+    reimplemented. The report carries a print stylesheet, so the PDF
+    route is the browser's Print → Save as PDF on this page; there is
+    no separate PDF file, and the page says so."""
+    if not _AID_RE.match(aid or ""):
+        raise HTTPException(400, "invalid assessment id")
+    data = store.get_assessment(aid)
+    if not data:
+        raise HTTPException(404, "assessment not found")
+    return HTMLResponse(content=render_html(data), media_type="text/html")
+
+
+@app.get("/api/assessments/{aid}/export/json")
+def export_json(aid: str):
+    """JSON export (Phase 8 Milestone 6): the same assessment JSON the
+    dashboard renders (GET /api/assessments/{aid} — canonical
+    findings, risk, remediation, scanner status, lifecycle) — one
+    source of truth, so the export cannot drift from the dashboard.
+    Served as a download."""
+    if not _AID_RE.match(aid or ""):
+        raise HTTPException(400, "invalid assessment id")
+    data = store.get_assessment(aid)
+    if not data:
+        raise HTTPException(404, "assessment not found")
+    return JSONResponse(
+        content=data,
+        headers={"Content-Disposition":
+                 f'attachment; filename="vulnora-assessment-{aid}.json"'})
+
+
 @app.get("/api/assessments/{aid}")
 def assessment(aid: str):
     if not _AID_RE.match(aid or ""):
@@ -122,10 +184,52 @@ def assessment(aid: str):
 
 
 @app.get("/api/findings")
-def findings(assessment_id: str | None = None, severity: str | None = None):
+def findings(assessment_id: str | None = None, severity: str | None = None,
+             risk_band: str | None = None, scanner: str | None = None,
+             category: str | None = None, applicability: str | None = None,
+             reachability: str | None = None, remediation_state: str | None = None,
+             q: str | None = None, sort_by: str | None = None,
+             sort_dir: str | None = None, page: int | None = None,
+             page_size: int | None = None):
+    """Findings list, two shapes (Phase 8 Milestone 4).
+
+    Legacy shape — called with only ``assessment_id`` / ``severity``
+    (or neither): a plain JSON list of findings, as before, so
+    existing callers keep working. New shape — any of the query
+    parameters below is present: a paged envelope
+    ``{"items", "total", "page", "page_size", "total_pages",
+    "by_severity", "by_risk_band"}`` from ``store.query_findings``:
+    server-side filtering (severity, risk band incl. "unassessed",
+    scanner, category, applicability, reachability, remediation
+    state, assessment), full-text search ``q`` (title / rule / asset
+    / category / id / description), stable sorting (``sort_by`` in
+    severity | risk_score | risk_band | title | created_at, default
+    severity critical-first; ``sort_dir`` asc | desc), and
+    pagination (``page`` 1-based, default 1; ``page_size`` 1–100,
+    default 20). ``items`` is one row per canonical finding per
+    project (latest assessment wins). Invalid values are 400."""
     if assessment_id and not _AID_RE.match(assessment_id):
         raise HTTPException(400, "invalid assessment id")
-    return store.list_findings(assessment_id, severity)
+    if severity and severity not in ("critical", "high", "medium", "low", "info"):
+        raise HTTPException(400, f"invalid severity: {severity!r}")
+    new_params = (risk_band is not None or scanner is not None or category is not None
+                  or applicability is not None or reachability is not None
+                  or remediation_state is not None or q is not None
+                  or sort_by is not None or sort_dir is not None
+                  or page is not None or page_size is not None)
+    if not new_params:
+        return store.list_findings(assessment_id, severity)
+    try:
+        return store.query_findings(
+            assessment_id=assessment_id, severity=severity,
+            risk_band=risk_band, scanner=scanner, category=category,
+            applicability=applicability, reachability=reachability,
+            remediation_state=remediation_state, q=q,
+            sort_by=sort_by or "severity", sort_dir=sort_dir or "asc",
+            page=page if page is not None else 1,
+            page_size=page_size if page_size is not None else 20)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 @app.get("/api/assessments/{aid}/findings/{fid}")
@@ -507,7 +611,14 @@ def history_consistency(project_id: str):
 def repair_history_consistency(project_id: str):
     """Repair by re-deriving the SQLite finding_history rows from
     history.json (history.json always wins; never the reverse), then
-    return the consistency result (consistent after repair). The whole
+    return the consistency result (consistent after repair) plus a
+    `repair` report of what was done. Phase 8 Milestone 1: before
+    re-deriving, any stored assessment whose findings history.json does
+    not know about is re-merged into history.json with the import-time
+    merge (the same merge a successful import would have run -- a
+    snapshot never sources a disposition, remediation state, or risk
+    assessment), so a repair converges even after an import interrupted
+    between the assessment commit and the history merge. The whole
     load+repair+re-check runs under the history lock so a concurrent
     writer cannot interleave a newer history between the load and the
     repair."""
@@ -531,8 +642,16 @@ def repair_history_consistency(project_id: str):
             conn = store.connect()
             try:
                 with conn:
-                    store.repair_history_projection(conn, project_id, history)
-                return store.check_history_consistency(conn, project_id, history)
+                    report = store.repair_history_projection(
+                        conn, project_id, history, root)
+                result = store.check_history_consistency(conn, project_id, history)
+                # Phase 8 Milestone 1: the repair report is part of the
+                # response so a caller can see what the repair did
+                # (which assessments were re-merged, whether history
+                # changed, how many orphan rows were removed) instead
+                # of only learning that the check now passes.
+                result["repair"] = report
+                return result
             finally:
                 conn.close()
     except OSError as exc:
@@ -541,48 +660,206 @@ def repair_history_consistency(project_id: str):
             status_code=503)
 
 
-@app.post("/api/scans")
-def run_scan(req: ScanRequest):
-    target = _check_target(req.path)
-    if not SCAN_LOCK.acquire(blocking=False):
-        raise HTTPException(429, "a scan is already running")
+def _run_cli_streaming(target: Path, line_cb) -> tuple[int | None, str, str, bool]:
+    """Run the CLI scan as a subprocess, calling ``line_cb`` with each
+    stdout line as it arrives (the CLI's VULNORA-PROGRESS lines are
+    how the job learns per-scanner state live).
+
+    Returns ``(returncode, stdout, stderr, timed_out)``. ``-u`` makes
+    the child unbuffered so progress lines arrive promptly; the child
+    runs in its own process group (``start_new_session``) so a timeout
+    can kill the whole scanner tree, not just the Python wrapper.
+    ``returncode`` is None when the run timed out. Stderr is read
+    after the process exits; stdout is accumulated by the reader
+    thread (``proc.stdout`` iteration blocks until a line arrives,
+    which is what we want — the reader never spins)."""
+    # Explicit keys last: the old code put **os.environ last, so the
+    # inherited PATH/PYTHONPATH overrode the intended values, and the
+    # full server env (possibly holding secrets) went to the scanners.
+    env = {**os.environ, "PATH": str(REPO / "tools") + ":" + os.environ.get("PATH", ""),
+           "PYTHONPATH": str(REPO / "cli")}
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-m", "vulnora_cli", "scan", str(target)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=REPO, env=env, start_new_session=True)
+    stdout_lines: list[str] = []
+
+    def _reader() -> None:
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                stdout_lines.append(line)
+                try:
+                    line_cb(line)
+                except Exception:
+                    # A bad progress consumer must never kill the scan.
+                    pass
+        except Exception:
+            pass
+
+    reader = threading.Thread(target=_reader, daemon=True,
+                              name="vulnora-scan-stdout-reader")
+    reader.start()
+    timed_out = False
+    try:
+        returncode = proc.wait(timeout=_SCAN_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        returncode = None
+        # Terminate the whole process group (the CLI + its scanner
+        # children), then escalate if it does not die promptly.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait(timeout=10)
+    reader.join(timeout=10)
+    stderr = ""
+    try:
+        if proc.stderr is not None:
+            stderr = proc.stderr.read()
+    except Exception:
+        pass
+    return returncode, "".join(stdout_lines), stderr, timed_out
+
+
+def _run_scan_job(job_id: str, target_raw: str) -> None:
+    """Background-thread worker for one scan job (see scan_jobs.py).
+
+    Runs the CLI streaming, then imports the exact assessment file
+    the scan wrote — the same import the old synchronous endpoint
+    did, with the same rules: exit 0 = completed, exit 3 = PARTIAL
+    (assessment stored with its scanner failure information, never
+    presented as a clean scan), any other non-zero exit = failed with
+    no assessment. The job dict is the only shared state; every
+    update goes through the registry."""
+    target = Path(target_raw)
+    jobs = scan_jobs.JOBS
+    jobs.update(job_id, status="running", stage="starting",
+                started_at=datetime.now(timezone.utc).isoformat())
     try:
         before = {p.name for p in (target / ".vulnora" / "assessments").glob("*.json")} \
             if (target / ".vulnora" / "assessments").exists() else set()
-        # Explicit keys last: the old code put **os.environ last, so the
-        # inherited PATH/PYTHONPATH overrode the intended values, and the
-        # full server env (possibly holding secrets) went to the scanners.
-        env = {**os.environ, "PATH": str(REPO / "tools") + ":" + os.environ.get("PATH", ""),
-               "PYTHONPATH": str(REPO / "cli")}
-        try:
-            r = subprocess.run([sys.executable, "-m", "vulnora_cli", "scan", str(target)],
-                               capture_output=True, text=True, timeout=900, cwd=REPO, env=env)
-        except subprocess.TimeoutExpired:
-            raise HTTPException(504, "scan timed out")
+
+        def on_line(line: str) -> None:
+            if not line.startswith(PROGRESS_PREFIX):
+                return
+            try:
+                event = json.loads(line[len(PROGRESS_PREFIX):])
+            except (json.JSONDecodeError, ValueError):
+                return
+            if not isinstance(event, dict):
+                return
+            if event.get("kind") == "plan":
+                scanners = event.get("scanners")
+                if isinstance(scanners, list):
+                    jobs.set_scanners_planned(
+                        job_id, [str(s) for s in scanners])
+                    jobs.update(job_id, stage="scanning")
+            elif event.get("kind") == "scanner":
+                jobs.set_scanner(job_id, event)
+
+        returncode, stdout, stderr, timed_out = _run_cli_streaming(target, on_line)
+        jobs.update(job_id, log=redact_text(stdout[-2000:]))
+        if timed_out:
+            jobs.finish(job_id, "failed",
+                        error=f"scan timed out after {_SCAN_TIMEOUT_S}s; "
+                              "still-running scanners were terminated")
+            return
         # Phase 2 exit codes: 0 = all scanners ok; 3 = assessment
         # completed but one or more scanners failed. Exit 3 is a PARTIAL
         # success — the assessment is imported and returned with its
         # scanner failure information, never presented as a clean scan.
         # Any other non-zero code (e.g. 2 = unusable environment) is a
         # real failure with no assessment to import.
-        if r.returncode not in (0, 3):
-            raise HTTPException(500, f"scan failed: {redact_text(r.stderr[-500:])}")
+        if returncode not in (0, 3):
+            jobs.finish(job_id, "failed",
+                        error=f"scan failed: {redact_text(stderr[-500:])}")
+            return
         # Import the exact file this scan wrote (new files only), not the
         # newest file by mtime — the old behaviour was plantable/racy.
+        # F4 (Phase 8 review): there is NO fallback to the newest old
+        # file. The CLI writes a fresh assessment file on every exit
+        # 0/3, so no new file means this scan produced nothing — and
+        # importing a stale assessment and reporting it as this scan's
+        # result would be a phantom success.
+        jobs.update(job_id, stage="importing")
         adir = target / ".vulnora" / "assessments"
         after = sorted(adir.glob("*.json"), key=lambda p: p.stat().st_mtime) if adir.exists() else []
         new = [p for p in after if p.name not in before]
-        newest = new[-1] if new else (after[-1] if after else None)
-        if newest is None:
-            raise HTTPException(500, "scan produced no assessment")
+        if not new:
+            jobs.finish(job_id, "failed", error="scan produced no assessment")
+            return
+        newest = new[-1]
         data = _validate_assessment(json.loads(newest.read_text()))
-        store.save_assessment(data)
-        return {"id": data["id"], "summary": data["summary"], "scanner_status": data["scanner_status"],
-                "partial": r.returncode == 3,
-                "incomplete_scanners": data.get("incomplete_scanners", []),
-                "log": redact_text(r.stdout[-2000:])}
-    finally:
-        SCAN_LOCK.release()
+        sync = store.save_assessment(data)
+        jobs.apply_scanner_details(job_id, data.get("scanner_details") or {})
+        jobs.finish(job_id, "partial" if returncode == 3 else "completed",
+                    assessment_id=data["id"], summary=data["summary"],
+                    scanner_status=data["scanner_status"],
+                    project_name=data.get("project_name") or data.get("target", ""),
+                    partial=returncode == 3,
+                    incomplete_scanners=data.get("incomplete_scanners", []),
+                    # Phase 8 Milestone 1: the projection-sync outcome is
+                    # part of the job — a failed sync is visible here
+                    # (and via history-consistency), never a silent
+                    # success. The assessment itself is stored regardless.
+                    projection_sync=sync)
+    except Exception as exc:
+        logger.exception("scan job %s failed", job_id)
+        jobs.finish(job_id, "failed", error=f"scan job failed: {exc}")
+
+
+@app.post("/api/scans", status_code=202)
+def run_scan(req: ScanRequest):
+    """Start a scan as a background job and return its id immediately.
+
+    Phase 8 Milestone 3: this endpoint used to block until the CLI
+    finished and return the assessment. It now returns 202
+    ``{"job_id", "status", "stage", "path"}``; poll
+    ``GET /api/scan-jobs/{job_id}`` for the stage, per-scanner state,
+    and (when terminal) the assessment id. A second scan while one is
+    running is 409 ``scan_already_running`` naming the running job —
+    the single-scan semaphore is preserved, only the status code
+    changed (429 → 409: this is a conflict with the running scan, not
+    rate limiting). A bad path is still 400, before any job exists."""
+    target = _check_target(req.path)
+    try:
+        job = scan_jobs.start_scan(str(target), _run_scan_job)
+    except scan_jobs.ScanBusy as exc:
+        detail = "a scan is already running"
+        if exc.running_job_id:
+            detail += f" (job {exc.running_job_id})"
+        return JSONResponse(content={"error": "scan_already_running",
+                                     "detail": detail,
+                                     "job_id": exc.running_job_id},
+                            status_code=409)
+    return {"job_id": job["id"], "status": job["status"],
+            "stage": job["stage"], "path": job["path"]}
+
+
+@app.get("/api/scan-jobs")
+def scan_jobs_list():
+    """All known scan jobs, newest first (capped at 50, in-memory —
+    jobs do not survive a server restart; see scan_jobs.py)."""
+    return scan_jobs.JOBS.list()
+
+
+@app.get("/api/scan-jobs/{job_id}")
+def scan_job(job_id: str):
+    if not _JOBID_RE.match(job_id or ""):
+        raise HTTPException(400, "invalid scan job id")
+    job = scan_jobs.JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "scan job not found")
+    return job
 
 
 @app.post("/api/assessments/{aid}/import")
@@ -597,6 +874,13 @@ def import_assessment(aid: str, req: ScanRequest):
     if not p.exists():
         raise HTTPException(404, "assessment file not found")
     data = _validate_assessment(json.loads(p.read_text()))
-    store.save_assessment(data)
-    return {"id": data["id"], "summary": data["summary"]}
+    sync = store.save_assessment(data)
+    # Phase 8 Milestone 1: the projection-sync outcome is part of the
+    # response -- a failed sync (corrupt history.json, a crash between
+    # the history write and the projection write) is visible here as
+    # {"status": "failed", ...} instead of a silent 200. The
+    # assessment itself is stored regardless; the projection is
+    # repairable via POST /api/projects/{id}/history-consistency.
+    return {"id": data["id"], "summary": data["summary"],
+            "projection_sync": sync}
 

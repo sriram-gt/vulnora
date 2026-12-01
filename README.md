@@ -69,9 +69,40 @@ PYTHONPATH=cli .venv/bin/python -m vulnora_cli serve
 
 cd web && npm install && npm run dev
 # Vite on http://127.0.0.1:5173 — proxies /api to :8000
+#
+# Dashboard pages (all numbers come from the API; nothing is mocked):
+#   /            Overview — latest assessment: severity + risk-band
+#                distributions, scanner coverage, recent assessments.
+#   /findings    Every finding from every stored assessment, filterable
+#                by severity and source scanner.
+#   /assessments Assessment history, grouped by project, newest first:
+#                status (completed / PARTIAL), scanner coverage, risk
+#                distribution, lifecycle counts, remediation changes,
+#                and a comparison picker for projects with 2+ scans.
+#   /reports     Exports per assessment: HTML, JSON, and Print / PDF.
+#   /compare     Assessment comparison (also reached from /assessments):
+#                introduced / resolved / not-observed findings, severity
+#                and risk changes, remediation changes, scanner-coverage
+#                differences. Risk scores are compared only when both
+#                assessments share one risk-model version.
+#   /scans       Start a scan and watch it live: stage-based progress
+#                (no percentages) plus per-scanner status as each
+#                scanner reports. A second scan while one runs is
+#                rejected (409) naming the running job.
+#   /settings    Server status (live /api/health), stored-data counts,
+#                and the real CLI cache commands. No decorative settings.
+#
+# Scan jobs (Phase 8 Milestone 3): POST /api/scans returns 202 with a
+# job id immediately; poll GET /api/scan-jobs/{job_id} for the stage
+# (queued / starting / scanning / importing / done / failed) and the
+# per-scanner state. Jobs are in-memory only — a server restart loses
+# them (GET is then 404); an assessment a killed scan managed to write
+# can still be imported with POST /api/assessments/{aid}/import.
+#
+# Frontend tests: cd web && npm run test   # Vitest + Testing Library
 
 # 6. Tests
-.venv/bin/python -m pytest tests/ -q   # 138 passed
+.venv/bin/python -m pytest tests/ -q   # 597 passed (Phase 8 review, 2026-12-01: 591 + 6 review-fix regressions)
 cd web && npm run build
 ```
 
@@ -203,6 +234,8 @@ GET  /api/projects/{project_id}/history-consistency  # + POST to repair from his
 ```
 
 `history.json` is authoritative; the server's SQLite is a projection of it. The PATCH endpoint validates the project path and identity first (403/409), writes `history.json` first, and only then updates SQLite — a failure returns 5xx and never reports success.
+
+**Reconciliation (Phase 8 Milestone 1).** Imports and scans report how the projection sync went in the response (`projection_sync: {"status": "ok" | "failed" | "skipped", ...}`) instead of silently succeeding when the sync failed — e.g. `history_corrupt` when `history.json` cannot be read at import time (the assessment is still stored; the projection is repaired later). `GET /api/projects/{project_id}/history-consistency` reports per-finding mismatches, checksum mismatches, and `assessment_not_merged` — a stored assessment whose findings `history.json` never learned about, the signature of an import interrupted after the assessment rows committed but before the history merge. `POST` to the same path repairs by re-merging any such stored assessments into `history.json` with the import-time merge and then re-deriving the projection from `history.json` (never the reverse), and returns a `repair` report of what it did. Findings served by the API carry `projection_stale: true` while the projection disagrees with `history.json`. Full detail: `docs/STORE-RECONCILIATION.md`.
 
 ## Finding normalization & groups
 
@@ -360,6 +393,141 @@ severity (GHSA/CVSS where available) and is never changed by risk.
   moved 2 → 3 for the parse-time CVSS fields (risk itself is
   post-merge and never cached).
 
+## Findings & risk in the dashboard (Phase 8, Milestones 4–5)
+
+- **Findings page — one row per canonical finding.** Findings for the
+  same underlying issue are grouped into a single row (latest
+  assessment wins), expandable to show every contributing scanner's
+  evidence, its own severity and rule, and the original member
+  finding IDs. Each row shows severity and, separately, risk band +
+  risk score (risk-model-v1, from the backend engine — the frontend
+  never recalculates risk), plus a remediation-state indicator.
+- **Server-side query.** `GET /api/findings` with any of `page`,
+  `page_size`, `sort_by`, `sort_dir`, `q`, `severity`, `risk_band`
+  (incl. `unassessed`), `scanner`, `category`, `applicability`,
+  `reachability`, `remediation_state`, `assessment_id` returns a
+  paged envelope `{items, total, page, page_size, total_pages,
+  by_severity, by_risk_band}` — filtering, search, sorting and
+  pagination all run in SQL, and the risk distribution on the page
+  is rendered from the server's facet counts over the same filtered
+  set. Called with only `assessment_id` / `severity` it still
+  returns the legacy plain list. Navigating to an old member ID
+  resolves through the alias map to the canonical finding.
+- **Finding detail** shows title/description, canonical ID, member
+  IDs, severity, risk score + band + applicability + reachability +
+  confidence + exposure + contributions + explanation + model
+  version, CVSS per authority, evidence, affected asset + location,
+  scanner provenance, first/last seen, lifecycle/disposition,
+  remediation recommendation + verification + recommended versions,
+  remediation state + its append-only history, and limitations.
+  Fields the backend did not return read "not available" — nothing
+  is invented. Severity is never replaced by risk, and the page
+  keeps the explainer that severity is not equivalent to
+  exploitability or practical risk. Remediation-state changes go
+  through the real PATCH endpoint and the page re-fetches the
+  server-confirmed state.
+- Reports/exports and assessment history comparison are Phase 8
+  Milestones 6–7 (below); the premium UI redesign is Phase 8
+  Milestones 8–9 (below).
+
+## Reports, exports & comparison (Phase 8, Milestones 6–7)
+
+- **Reports page (`/reports`).** One row per stored assessment with
+  HTML, JSON and Print / PDF exports. Every export is generated from
+  the same stored assessment the dashboard shows — the HTML export
+  is the existing CLI report renderer (`cli/vulnora_cli/report.py`
+  `render_html`) run server-side (`GET /api/assessments/{aid}/export/html`),
+  the JSON export is the assessment JSON itself
+  (`GET /api/assessments/{aid}/export/json`, same data as
+  `GET /api/assessments/{aid}`), so the export cannot drift from the
+  dashboard: same finding counts, same risk bands, same scanner
+  coverage. Every export contains assessment metadata, project info,
+  scanner status + coverage, finding summaries, canonical finding
+  groups, severity + risk distributions, applicability/reachability,
+  confidence/exposure, CVSS provenance, remediation details +
+  lifecycle, evidence and limitations, with all honesty labels
+  preserved — including an explicit PARTIAL banner naming the failed
+  scanners when coverage was incomplete, and the lifecycle summary
+  (new/existing/resolved/reappeared/coverage-gap) plus the findings
+  resolved by that scan.
+- **PDF is print-to-PDF, honestly.** There is no separate PDF file
+  and no generated PDF is faked: the HTML report carries a print
+  stylesheet (`@media print`, white background, dark text) and the
+  page and the report itself say to use the browser's Print → Save
+  as PDF. The limitation is stated where the action is: the PDF
+  requires the browser's print flow.
+- **Assessment history.** `GET /api/assessments` now also returns
+  `project_id`, `by_risk_band`, `lifecycle_summary`,
+  `incomplete_scanners`, `scan_mode`, `previous_assessment_id` and
+  `remediation_changes` (events carrying that assessment's id in the
+  projection's append-only histories). The Assessments page shows
+  per assessment: date/time, project, overall status
+  (completed/partial), scanner coverage, finding counts, risk
+  distribution, new/existing/resolved/reappeared counts and
+  remediation-state changes. The assessment detail page shows the
+  lifecycle summary, the remediation-state changes that assessment
+  carries, and the same three export links.
+- **Comparison (`GET /api/assessments/compare?a=…&b=…`, `/compare`).**
+  Two assessments of the same project, the earlier one the baseline
+  (a reversed request is swapped and the response says so). It
+  identifies findings introduced, findings resolved, findings whose
+  severity changed, findings whose risk changed, applicability /
+  reachability changes, remediation changes (from the projection's
+  append-only event histories in the window between the two scans),
+  and scanner-coverage differences. Two honesty rules are enforced
+  in the endpoint, not just the UI: a finding absent from the later
+  scan is "resolved" only when that scan had full coverage of its
+  sources (every contributing scanner completed ok **and** the scan was full, not
+  incremental — or the later assessment's own `resolved` array names
+  it); otherwise it is "not_observed" with the reason named
+  (failed scanner, or incremental scan). And risk scores are compared
+  only when both assessments carry the same risk-model version set;
+  when they differ the response says `risk_scores_comparable: false`,
+  names both versions in `risk_model_warning`, and reports no score
+  comparison at all. Full detail: `docs/REPORTING.md`.
+
+## Premium UI & accessibility (Phase 8, Milestones 8–9)
+
+Visual only — no data, control, label or honesty wording changed.
+The design system lives in `web/src/index.css` as Tailwind v4
+`@theme` tokens plus a small set of component classes
+(`.vn-card`, `.vn-btn-primary`, `.vn-btn-ghost`, `.vn-field`,
+`.vn-link`, `.vn-table`, `.vn-banner-warn`, `.vn-banner-danger`,
+`.vn-panel-risk`).
+
+- **Surfaces:** AMOLED black page (`#04050a`), deep navy cards
+  (`#0b1220`), crisp 1px borders, 12px card / 8px control radii,
+  one subtle shadow. The only glass is the sticky nav's backdrop
+  blur; there are no decorative gradients and no neon.
+- **Accents:** electric blue primary (`#38bdf8`), violet secondary
+  (`#a78bfa`, used for the risk panel and risk-band bars).
+  Severity colours: critical `#f87171`, high `#fb923c`, medium
+  `#fde047`, low `#60a5fa`, info `#94a3b8`. Distribution bars are
+  coloured by the same severity/band hues as their badges.
+- **Typography:** system sans stack (the dashboard works offline
+  against a loopback server, so no webfont is fetched); monospace
+  for code, CVEs, hashes, paths and ids.
+- **Layout:** sticky nav with a filled-pill active item; dense
+  readable pages (`16px` gutters at 360px, `24px` tablet, `32px`
+  desktop); one shared table style with row hover; every wide
+  table scrolls horizontally inside its own container instead of
+  overflowing the page; finding-detail definition lists stack to
+  one column below `640px`.
+- **Accessibility:** a skip link (first tab stop) to the `<main>`
+  landmark; a visible 2px electric-blue `:focus-visible` ring on
+  every focusable element; `prefers-reduced-motion` restrains all
+  animation/transition durations; every text colour in the system
+  meets WCAG AA (≥ 4.5:1) on the dark surfaces — the old
+  slate-500 (`#64748b`, 3.6:1) is no longer used for text anywhere.
+  Frontend tests in `web/src/test/Accessibility.test.tsx` assert
+  the skip link, the focus/reduced-motion rules, the token
+  definitions, the computed contrast ratios, and that no
+  interactive element is `aria-hidden`.
+- **What did not change:** every metric, chart, button, filter and
+  status is still backed by the same real data; PARTIAL banners,
+  coverage warnings, the D6 limitation text and "not available"
+  states keep their exact wording.
+
 ## Verified results
 
 Scanned 2026-12-01, after Phase 7 (fixture copies in /tmp, `VULNORA_MIN_TMP_MB=10`):
@@ -391,13 +559,14 @@ vulnora/
                      normalisation, privacy, report, store, history,
                      incremental state, remediation intelligence,
                      risk engine
-  docs/              Risk model document (docs/RISK-MODEL.md)
+  docs/              Risk model document (docs/RISK-MODEL.md) and
+                     store-reconciliation record (docs/STORE-RECONCILIATION.md)
   server/            FastAPI backend over SQLite (loopback only)
   web/               React + TypeScript + Vite + Tailwind dashboard
   rules/             Vulnora-owned Semgrep rules only
                      (never Semgrep registry rules — see VALIDATION.md)
   fixtures/          Seeded vulnerable and clean Next.js + Supabase samples
-  tests/             pytest — 528 tests (Phase 7 complete, 2026-12-01)
+  tests/             pytest — 597 tests (Phase 8 review, 2026-12-01)
   PLAN.md            Plan, acceptance criteria, and deferred list
   VALIDATION.md      Validation & hardening report (§1–§10)
   PLAN-PHASES.md     Phased plan (Phases 0–10) with measured results

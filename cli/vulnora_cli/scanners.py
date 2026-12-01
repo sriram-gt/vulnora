@@ -1239,6 +1239,24 @@ SCANNER_SPECS = [
 SCANNERS = {spec.name: spec.runner for spec in SCANNER_SPECS}
 
 
+def _emit_progress(progress_cb: Callable[[dict], None] | None,
+                   event: dict) -> None:
+    """Deliver one progress event; a failing callback never breaks a scan."""
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(event)
+    except Exception:
+        pass
+
+
+def _scanner_event(name: str, r: "ScannerResult") -> dict:
+    return {"kind": "scanner", "name": name, "status": r.status,
+            "detail": r.detail, "duration_s": round(r.duration_s, 3),
+            "findings": len(r.findings), "cached": r.cached,
+            "cache_status": r.cache_status, "scoped": r.scoped}
+
+
 def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None,
                      max_workers: int | None = None,
                      extra_tasks: dict[str, Callable[[], ScannerResult]] | None = None,
@@ -1246,7 +1264,8 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
                      total_timeout: float | None = DEFAULT_SCAN_TIMEOUT,
                      cache=None, cache_keys: dict | None = None,
                      semgrep_targets: list[str] | None = None,
-                     identity_key: bytes | None = None
+                     identity_key: bytes | None = None,
+                     progress_cb: Callable[[dict], None] | None = None,
                      ) -> dict[str, ScannerResult]:
     """Run the wanted scanners concurrently; return {name: ScannerResult} in canonical order.
 
@@ -1291,6 +1310,18 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
       completion order (dedupe() is a union merge since Stage 4, so
       input order no longer changes merged values — but canonical order
       keeps the survivor object deterministic too).
+    - `progress_cb` (Phase 8, Milestone 3): an optional callback invoked
+      with one dict per progress event, as it happens — first a
+      `{"kind": "plan", "scanners": [...]}` event naming exactly the
+      tasks this run will execute (the four scanners plus any extra
+      task such as `vulnora-check`, which only exists for Next.js /
+      Supabase projects), then one `{"kind": "scanner", ...}` event per
+      scanner as its result lands (status / findings / duration /
+      cached / scoped / detail). A callback that raises never breaks
+      the scan: the exception is swallowed. The callback is the only
+      live per-scanner signal — the CLI's per-scanner summary lines
+      are printed after every scanner has finished, so they cannot
+      drive a progress UI.
     """
     def _cached_task(name: str, fn: Callable[[], ScannerResult]
                      ) -> Callable[[], ScannerResult]:
@@ -1342,6 +1373,11 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
     for name, fn in (extra_tasks or {}).items():
         tasks[name] = _cached_task(name, fn)
 
+    # Phase 8 Milestone 3: announce the exact task list before any
+    # scanner runs, so a progress consumer knows which scanners to
+    # expect (vulnora-check only exists for Next.js/Supabase projects).
+    _emit_progress(progress_cb, {"kind": "plan", "scanners": sorted(tasks)})
+
     workers = resolve_max_workers(max_workers)
     if not tasks:
         return {}
@@ -1367,6 +1403,8 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
                     results[name] = ScannerResult(
                         status=STATUS_FAILED,
                         detail=f"runner crashed: {redact_text(str(e))[:200]}")
+                _emit_progress(progress_cb,
+                               _scanner_event(name, results[name]))
         if pending:
             # Cumulative deadline expired with scanners still running.
             # Terminate the actual scanner process groups, then collect
@@ -1391,6 +1429,8 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
                         status=STATUS_TIMEOUT,
                         detail=f"cumulative scan timeout ({total_timeout:g}s) exceeded; "
                                "scanner process terminated")
+                _emit_progress(progress_cb,
+                               _scanner_event(name, results[name]))
     ordered: dict[str, ScannerResult] = {}
     for name in CANONICAL_ORDER:
         if name in results:

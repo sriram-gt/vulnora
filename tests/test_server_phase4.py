@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -190,6 +191,25 @@ def newest_assessment_id(project: Path) -> str:
     adir = project / ".vulnora" / "assessments"
     newest = sorted(adir.glob("*.json"), key=lambda p: p.stat().st_mtime)[-1]
     return newest.stem
+
+
+def poll_scan_job(client, job_id: str, timeout: int = 600) -> dict:
+    """Poll GET /api/scan-jobs/{job_id} until the job is terminal.
+
+    Phase 8 Milestone 3: POST /api/scans is async now (202 + job id),
+    so tests that used to read the assessment straight out of the
+    scan response poll the job instead. A job that never finishes is
+    a test failure, not a silent pass."""
+    deadline = time.time() + timeout
+    job: dict = {}
+    while time.time() < deadline:
+        resp = client.get(f"/api/scan-jobs/{job_id}")
+        assert resp.status_code == 200, resp.text
+        job = resp.json()
+        if job["status"] in ("completed", "partial", "failed"):
+            return job
+        time.sleep(0.5)
+    raise AssertionError(f"scan job {job_id} did not finish in {timeout}s: {job}")
 
 
 # --- Migrations ------------------------------------------------------------
@@ -798,11 +818,14 @@ def test_disposition_end_to_end_rescan(client, tmp_path):
         fid = data["findings"][0]["id"]
         assert client.patch(f"/api/assessments/{aid1}/findings/{fid}/status",
                             json={"status": "acknowledged"}).status_code == 200
-        # Rescan through the dashboard path (POST /api/scans runs the CLI).
+        # Rescan through the dashboard path (POST /api/scans starts a
+        # background job now; poll it to completion).
         resp = client.post("/api/scans", json={"path": str(copy)})
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["summary"]["total"] == 51  # Stage 5: 54 -> 51
-        aid2 = resp.json()["id"]
+        assert resp.status_code == 202, resp.text
+        job = poll_scan_job(client, resp.json()["job_id"])
+        assert job["status"] == "completed", job
+        assert job["summary"]["total"] == 51  # Stage 5: 54 -> 51
+        aid2 = job["assessment_id"]
         assert aid2 != aid1
         for aid in (aid1, aid2):
             got = client.get(f"/api/assessments/{aid}/findings/{fid}")
@@ -820,9 +843,11 @@ def test_health_and_clean_scan_import(client, tmp_path):
         "status": "ok", "version": "0.1.0", "mode": "local-prototype"}
     with fixture_copy(tmp_path, "clean-nextjs-supabase") as copy:
         resp = client.post("/api/scans", json={"path": str(copy)})
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["summary"]["total"] == 0
-        assert resp.json()["partial"] is False
+        assert resp.status_code == 202, resp.text
+        job = poll_scan_job(client, resp.json()["job_id"])
+        assert job["status"] == "completed", job
+        assert job["summary"]["total"] == 0
+        assert job["partial"] is False
 
 # --- Review fixes: import identity, planted dispositions, re-import --------
 def test_import_stale_identity_first_then_owner(client, tmp_path):

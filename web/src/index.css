@@ -1,3 +1,600 @@
 @import "tailwindcss";
-body { background: #05060a; color: #e5e7eb; }
 
+/* ================================================================
+ * VULNORA design system — complete visual redesign (Apple × Netflix).
+ *
+ * A distinct product identity, not a restyled admin template:
+ * cinematic dark environments, deliberate typography, spacious
+ * composition, restrained colour. Every token below is the spec
+ * §2 palette; contrast verified against the new surfaces
+ * (see web/src/test/Accessibility.test.tsx — all text tokens
+ * ≥ 4.5:1 on #050609 / #101725 / #141C2B).
+ *
+ * Surfaces step #050609 → #090D16 → #101725 → #141C2B.
+ * Severity keeps restrained warm hues (red/orange/amber/blue/grey).
+ * Risk uses a SEPARATE violet/blue scale so a risk band can never
+ * be mistaken for a severity (spec §2).
+ * ================================================================ */
+@theme {
+  /* --- Surfaces --- */
+  --color-void: #050609; /* main background */
+  --color-abyss: #090d16; /* secondary background */
+  --color-surface: #101725; /* elevated surface */
+  --color-surface-2: #141c2b; /* secondary surface */
+  --color-surface-3: #1a2438; /* hover / bar tracks / pressed */
+  --color-track: #1a2438;
+
+  /* --- Borders: fine hairlines, never heavy outlines --- */
+  --color-line: rgb(255 255 255 / 0.09);
+  --color-line-strong: rgb(255 255 255 / 0.16);
+
+  /* --- Text: three steps, all AA on every surface --- */
+  --color-ink: #f4f6fc; /* primary text */
+  --color-ink-body: #a1aabd; /* secondary text */
+  --color-ink-muted: #78849a; /* muted text */
+
+  /* --- Accents --- */
+  --color-primary: #42b9ff; /* electric blue */
+  --color-primary-bright: #8ed2ff;
+  --color-primary-deep: #1d8fe0;
+  --color-primary-ink: #031018; /* text on a filled primary button */
+  --color-secondary: #9270ff; /* violet */
+  --color-secondary-deep: #7b4dff;
+
+  /* --- Severity: restrained warm hues --- */
+  --color-sev-critical: #f87171;
+  --color-sev-high: #fb923c;
+  --color-sev-medium: #fde047;
+  --color-sev-low: #60a5fa;
+  --color-sev-info: #94a3b8;
+
+  /* --- Risk: a separate violet/blue scale, visually distinct
+   * from severity. A risk band is a ranking, never a severity. --- */
+  --color-risk-critical: #c084fc;
+  --color-risk-high: #9270ff;
+  --color-risk-medium: #42b9ff;
+  --color-risk-low: #7fa3c7;
+  --color-risk-minimal: #78849a;
+  --color-risk-unassessed: #78849a;
+
+  /* --- Status --- */
+  --color-ok: #34d399;
+  --color-ok-bright: #6ee7b7;
+  --color-warn: #fcd34d;
+  --color-warn-deep: #b45309;
+  --color-danger: #f87171;
+
+  /* --- Typography: Inter self-hosted (web/public/fonts/), so the
+   * dashboard works offline against a loopback server; the system
+   * stack is the fallback when the font file is unavailable.
+   * Monospace for CVEs, hashes, paths, code and evidence. --- */
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  /* --- Shape: restrained radii; badges stay pill, cards 16px --- */
+  --radius-card: 1rem;
+  --radius-control: 0.625rem;
+
+  /* --- Elevation: one soft shadow, used sparingly --- */
+  --shadow-card: 0 8px 30px rgb(0 0 0 / 0.35);
+  --shadow-lift: 0 12px 40px rgb(0 0 0 / 0.45);
+}
+
+/* Inter variable font, self-hosted (OFL). 48 KB latin subset. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/inter-var-latin.woff2") format("woff2");
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: var(--color-void);
+    /* Atmospheric lighting (spec §2): very subtle radial blue and
+     * violet glows, fixed so long pages keep the same ambience.
+     * Alphas are low by design — readability first. */
+    background-image:
+      radial-gradient(1100px 520px at 75% -10%, rgb(66 185 255 / 0.07), transparent 60%),
+      radial-gradient(820px 480px at 8% -5%, rgb(146 112 255 / 0.05), transparent 55%);
+    background-attachment: fixed;
+    color: var(--color-ink-body);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  h1,
+  h2,
+  h3 {
+    color: var(--color-ink);
+  }
+
+  ::selection {
+    background: rgb(66 185 255 / 0.3);
+    color: var(--color-ink);
+  }
+
+  /* Visible keyboard focus everywhere: a 2px electric-blue ring
+   * with offset, on every focusable element. Mouse users never
+   * see it (:focus-visible only). */
+  :focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
+
+  ::placeholder {
+    color: var(--color-ink-muted);
+    opacity: 1;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-line-strong) transparent;
+  }
+
+  /* Subtle, purposeful motion (spec §11). Entrance: fade + 6px
+   * rise, 400ms. Reduced motion: restrain everything. */
+  @keyframes vn-fade-up {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+@layer components {
+  /* --- Motion helper: apply to hero / section blocks. --- */
+  .vn-anim-in {
+    animation: vn-fade-up 400ms ease both;
+  }
+
+  /* --- Typography scale (spec §2). Desktop sizes; mobile scales
+   * down via clamp. Tracking is tight on display type, loose on
+   * eyebrows. --- */
+  .vn-hero-title {
+    font-size: clamp(2.75rem, 5vw, 3.5rem);
+    line-height: 1.05;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    color: var(--color-ink);
+  }
+  .vn-page-title {
+    font-size: clamp(2rem, 3.5vw, 2.5rem);
+    line-height: 1.1;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--color-ink);
+  }
+  .vn-section-title {
+    font-size: clamp(1.25rem, 2vw, 1.5rem);
+    line-height: 1.25;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--color-ink);
+  }
+  .vn-card-title {
+    font-size: 1rem;
+    line-height: 1.4;
+    font-weight: 600;
+    color: var(--color-ink);
+  }
+  .vn-eyebrow {
+    font-size: 0.6875rem;
+    line-height: 1rem;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--color-ink-muted);
+  }
+  .vn-lede {
+    font-size: 0.9375rem;
+    line-height: 1.6;
+    color: var(--color-ink-body);
+  }
+  .vn-meta {
+    font-size: 0.75rem;
+    line-height: 1.35;
+    color: var(--color-ink-muted);
+  }
+
+  /* --- Page shell: wider than Phase 8 (76rem) for cinematic
+   * compositions; generous gutters. --- */
+  .vn-page {
+    width: 100%;
+    max-width: 76rem;
+    margin-inline: auto;
+    padding: 2rem 1rem 3rem;
+  }
+  @media (min-width: 640px) {
+    .vn-page {
+      padding: 2.5rem 1.5rem 3.5rem;
+    }
+  }
+  @media (min-width: 1024px) {
+    .vn-page {
+      padding: 3rem 2rem 4rem;
+    }
+  }
+
+  /* --- Application header (spec §3): sticky, hairline border,
+   * translucent void with blur. The wordmark is letterspaced;
+   * the nav is text links with an underline indicator, never
+   * pill buttons. --- */
+  .vn-header {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    border-bottom: 1px solid var(--color-line);
+    background: rgb(5 6 9 / 0.82);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+  }
+  .vn-header-inner {
+    margin-inline: auto;
+    display: flex;
+    width: 100%;
+    max-width: 76rem;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.625rem 1rem;
+  }
+  @media (min-width: 640px) {
+    .vn-header-inner {
+      padding-inline: 1.5rem;
+    }
+  }
+  @media (min-width: 1024px) {
+    .vn-header-inner {
+      padding-inline: 2rem;
+    }
+  }
+  .vn-wordmark {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.625rem;
+    margin-right: 1.25rem;
+    color: var(--color-ink);
+    text-decoration: none;
+  }
+  .vn-wordmark-text {
+    font-size: 1.0625rem;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+  }
+  .vn-nav-link {
+    position: relative;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    color: var(--color-ink-body);
+    text-decoration: none;
+    transition: color 150ms ease;
+    white-space: nowrap;
+  }
+  .vn-nav-link:hover {
+    color: var(--color-ink);
+  }
+  .vn-nav-link[aria-current="page"] {
+    color: var(--color-ink);
+  }
+  .vn-nav-link[aria-current="page"]::after {
+    content: "";
+    position: absolute;
+    left: 0.75rem;
+    right: 0.75rem;
+    bottom: -0.125rem;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--color-primary);
+  }
+  /* Mobile drawer: a full-width panel under the header, shown
+   * only while open (conditional render — no duplicate links in
+   * the DOM when closed). */
+  .vn-drawer {
+    border-top: 1px solid var(--color-line);
+    background: var(--color-abyss);
+    animation: vn-fade-up 200ms ease both;
+  }
+  .vn-drawer-link {
+    display: block;
+    padding: 0.875rem 1rem;
+    font-size: 1rem;
+    color: var(--color-ink-body);
+    text-decoration: none;
+    border-bottom: 1px solid var(--color-line);
+  }
+  .vn-drawer-link[aria-current="page"] {
+    color: var(--color-ink);
+    font-weight: 600;
+  }
+
+  /* --- Hero: spacious, atmospheric, content-first. The glow is
+   * a faint radial wash behind the headline, never behind body
+   * copy at full strength. --- */
+  .vn-hero {
+    position: relative;
+    padding: 1.5rem 0 2.5rem;
+    /* Clip the decorative glow: the ::before extends past the
+     * hero's sides (negative insets), and without this the page
+     * measured 406px wide at a 390px viewport. */
+    overflow-x: clip;
+  }
+  .vn-hero::before {
+    content: "";
+    position: absolute;
+    inset: -6rem -2rem auto;
+    height: 22rem;
+    pointer-events: none;
+    background: radial-gradient(560px 260px at 30% 0%, rgb(66 185 255 / 0.1), transparent 70%);
+  }
+  .vn-hero > * {
+    position: relative;
+  }
+
+  /* --- Surfaces: layered, hairline borders, soft shadow. --- */
+  .vn-card {
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-card);
+    background: var(--color-surface);
+    padding: 1.25rem;
+    box-shadow: var(--shadow-card);
+  }
+  .vn-card-inset {
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-card);
+    background: var(--color-abyss);
+    padding: 0.75rem;
+  }
+  /* Elevated panel: one step above .vn-card, for the hero-adjacent
+   * posture block and the sticky risk panel. */
+  .vn-panel {
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-card);
+    background: var(--color-surface-2);
+    padding: 1.25rem;
+    box-shadow: var(--shadow-card);
+  }
+
+  /* --- Banners: warning (amber) and danger (red). Wording is
+   * never changed by a redesign; only the surface is tokenised. --- */
+  .vn-banner-warn {
+    border: 1px solid rgb(180 83 9 / 0.5);
+    border-radius: var(--radius-card);
+    background: rgb(69 26 3 / 0.35);
+    padding: 1rem 1.25rem;
+  }
+  .vn-banner-danger {
+    border: 1px solid rgb(127 29 29 / 0.6);
+    border-radius: var(--radius-card);
+    background: rgb(69 10 10 / 0.35);
+    padding: 1rem 1.25rem;
+  }
+  /* Risk panel: violet tint, distinct from severity surfaces. */
+  .vn-panel-risk {
+    border: 1px solid rgb(146 112 255 / 0.35);
+    border-radius: var(--radius-card);
+    background: rgb(146 112 255 / 0.08);
+    padding: 1.25rem;
+  }
+
+  /* --- Buttons: primary = filled electric blue with near-black
+   * text; ghost = hairline border. 150ms feedback, no wrapping. --- */
+  .vn-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    border-radius: var(--radius-control);
+    padding: 0.5rem 1rem;
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1.25rem;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease, transform 100ms ease;
+  }
+  .vn-btn:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+  .vn-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .vn-btn-primary {
+    background: var(--color-primary);
+    color: var(--color-primary-ink);
+  }
+  .vn-btn-primary:hover:not(:disabled) {
+    background: var(--color-primary-bright);
+  }
+  .vn-btn-ghost {
+    border: 1px solid var(--color-line-strong);
+    background: transparent;
+    color: var(--color-ink-body);
+  }
+  .vn-btn-ghost:hover:not(:disabled) {
+    border-color: var(--color-primary);
+    color: var(--color-ink);
+  }
+
+  /* --- Form fields: deep wells, hairline border. --- */
+  .vn-field {
+    border: 1px solid var(--color-line-strong);
+    border-radius: var(--radius-control);
+    background: var(--color-abyss);
+    color: var(--color-ink-body);
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+  }
+  .vn-field:disabled {
+    opacity: 0.5;
+  }
+  select.vn-field {
+    color-scheme: dark;
+  }
+
+  /* --- Links: electric blue, underline on hover only. --- */
+  .vn-link {
+    color: var(--color-primary);
+  }
+  .vn-link:hover {
+    text-decoration: underline;
+  }
+
+  /* --- Inline code: monospace, bright blue, breakable ids/paths --- */
+  .vn-code {
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    color: var(--color-primary-bright);
+    overflow-wrap: anywhere;
+  }
+
+  /* --- Badges: small, semibold, tinted fill + tinted border.
+   * Severity badges keep the warm hues; risk badges use the
+   * violet/blue risk scale (see ScannerBadge.tsx). --- */
+  .vn-badge {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid;
+    border-radius: 9999px;
+    padding: 0.125rem 0.5625rem;
+    font-size: 0.75rem;
+    line-height: 1.125rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  /* --- Finding rows (spec §5): a hybrid list, not a default
+   * table. Each row is a composed block with a severity rail on
+   * the left, a hover wash, and a clear detail affordance. --- */
+  .vn-finding-row {
+    display: block;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-card);
+    background: var(--color-surface);
+    padding: 1rem 1.25rem;
+    transition: border-color 150ms ease, background-color 150ms ease;
+  }
+  .vn-finding-row:hover {
+    border-color: var(--color-line-strong);
+    background: var(--color-surface-2);
+  }
+
+  /* --- Tables: kept for the pages that still present tabular
+   * data (Scans jobs, Reports, Assessments history). Dense,
+   * readable; wide tables scroll inside .vn-table-wrap. --- */
+  .vn-table-wrap {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .vn-table {
+    width: 100%;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    border-collapse: collapse;
+  }
+  .vn-table thead th {
+    text-align: left;
+    color: var(--color-ink-muted);
+    font-weight: 600;
+    font-size: 0.75rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 0.5rem 0.75rem 0.5rem 0;
+    white-space: nowrap;
+  }
+  .vn-table tbody td {
+    padding: 0.75rem 0.75rem 0.75rem 0;
+    vertical-align: top;
+  }
+  .vn-table tbody tr {
+    border-top: 1px solid var(--color-line);
+  }
+  .vn-table tbody tr:hover {
+    background: var(--color-surface-2);
+  }
+
+  /* --- Skip link: visually hidden until keyboard focus, then a
+   * visible pill at the top of the page. --- */
+  .vn-skip-link {
+    position: absolute;
+    left: 1rem;
+    top: -4rem;
+    z-index: 50;
+    border-radius: var(--radius-control);
+    background: var(--color-primary);
+    color: var(--color-primary-ink);
+    padding: 0.5rem 1rem;
+    font-size: 0.875rem;
+    font-weight: 600;
+    transition: top 150ms ease;
+  }
+  .vn-skip-link:focus-visible {
+    top: 0.75rem;
+    outline-offset: 2px;
+  }
+
+  /* --- Distribution bars: track + fill; fill colour is set
+   * inline per severity/band from the same tokens as the badges.
+   * Width animates 400ms when the data changes. --- */
+  .vn-bar-track {
+    flex: 1;
+    height: 0.5rem;
+    border-radius: 9999px;
+    background: var(--color-track);
+    overflow: hidden;
+  }
+  .vn-bar-fill {
+    height: 100%;
+    border-radius: 9999px;
+    transition: width 400ms ease;
+  }
+
+  /* --- Stat: a large editorial number with a muted label. --- */
+  .vn-stat-value {
+    font-size: 2.25rem;
+    line-height: 1.1;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--color-ink);
+    font-variant-numeric: tabular-nums;
+  }
+  .vn-stat-label {
+    font-size: 0.75rem;
+    line-height: 1.35;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--color-ink-muted);
+  }
+
+  /* --- Definition lists used for finding metadata: term in
+   * muted small caps, value in body ink. --- */
+  .vn-dl dt {
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--color-ink-muted);
+  }
+  .vn-dl dd {
+    margin-top: 0.25rem;
+    color: var(--color-ink-body);
+  }
+}

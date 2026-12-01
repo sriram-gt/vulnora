@@ -95,15 +95,21 @@ def test_cli_scan_prints_isolation_warning(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli_main, "run_all_scanners",
                         lambda root, rules, wanted=None, max_workers=None,
                         extra_tasks=None, tmpdir=None, total_timeout=None,
-                        cache=None, cache_keys=None, identity_key=None: {})
+                        cache=None, cache_keys=None, identity_key=None,
+                        progress_cb=None: {})
     rc = cli_main.main(["scan", str(tmp_path)])
     assert rc == 0
     assert WARNING in capsys.readouterr().out
 
 
 def test_dashboard_contains_isolation_warning():
-    src = (REPO / "web" / "src" / "pages" / "Dashboard.tsx").read_text()
-    assert src.count(WARNING) >= 2  # top banner + scan-trigger area
+    # Phase 8 Milestone 2: the scan trigger moved from the Dashboard to
+    # the Scans page, so the warning must appear in both places — the
+    # Overview top banner and the scan-trigger area on Scans.
+    dashboard = (REPO / "web" / "src" / "pages" / "Dashboard.tsx").read_text()
+    scans = (REPO / "web" / "src" / "pages" / "Scans.tsx").read_text()
+    assert dashboard.count(WARNING) >= 1  # top banner
+    assert scans.count(WARNING) >= 1  # scan-trigger area
 
 
 # --- 5. Loopback only ------------------------------------------------------

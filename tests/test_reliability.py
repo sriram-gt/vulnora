@@ -620,6 +620,13 @@ def _cli_results(failed=None):
 def _run_cli(monkeypatch, tmp_path, results=None, argv_extra=None, preflight_ok=True):
     import vulnora_cli.__main__ as cli_main
 
+    # The /tmp tmpfs is 512 MB against a 500 MB pre-flight floor: a
+    # long test session accumulates enough pytest scratch that the
+    # floor trips spuriously (rc 2, "only 499 MB free"). The
+    # established mitigation is VULNORA_MIN_TMP_MB=10 for tests that
+    # run the real cmd_scan pre-flight; the floor itself is pinned by
+    # test_preflight_min_tmp_mb_resolution, not by these tests.
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     if not preflight_ok:
         monkeypatch.setattr(cli_main, "choose_temp_dir", lambda root: (None, "no usable temp dir"))
     monkeypatch.setattr(cli_main, "run_all_scanners",
@@ -721,62 +728,101 @@ def _write_assessment(target, aid="a" * 12, statuses=None, incomplete=None):
     return data
 
 
+def _run_job_to_completion(server_app, target: Path) -> dict:
+    """Run one scan job synchronously in the test thread and return
+    the finished job dict.
+
+    Phase 8 Milestone 3: POST /api/scans is async now (202 + job
+    id), so these tests drive the job worker directly instead of
+    calling the old synchronous run_scan — the exit-code mapping
+    (0 = completed, 3 = partial, other = failed, timeout = failed)
+    is what is being pinned here, and it lives in _run_scan_job."""
+    job = server_app.scan_jobs.JOBS.create(str(target))
+    server_app._run_scan_job(job["id"], str(target))
+    finished = server_app.scan_jobs.JOBS.get(job["id"])
+    assert finished is not None
+    return finished
+
+
 def test_server_exit_3_returns_partial_assessment(monkeypatch, tmp_path):
     server_app = _server_app()
-    from schemas import ScanRequest
     saved = {}
-    monkeypatch.setattr(server_app.store, "save_assessment", lambda data: saved.setdefault("data", data))
 
-    def fake_run(*a, **k):
+    def fake_save(data):
+        saved["data"] = data
+        return {"status": "ok", "mode": "projection-only"}
+
+    monkeypatch.setattr(server_app.store, "save_assessment", fake_save)
+
+    def fake_streaming(target, line_cb):
         _write_assessment(tmp_path)  # the CLI "writes" this during the run
-        return _fake_completed(3, stdout="WARNING: 1 of 5 scanners failed")
+        return 3, "WARNING: 1 of 5 scanners failed", "", False
 
-    monkeypatch.setattr(server_app.subprocess, "run", fake_run)
-    resp = server_app.run_scan(ScanRequest(path=str(tmp_path)))
-    assert resp["partial"] is True
-    assert resp["incomplete_scanners"] == ["trivy"]
-    assert resp["scanner_status"] == {"gitleaks": "ok"}
-    assert resp["summary"]["total"] == 1
+    monkeypatch.setattr(server_app, "_run_cli_streaming", fake_streaming)
+    job = _run_job_to_completion(server_app, tmp_path)
+    assert job["status"] == "partial"
+    assert job["partial"] is True
+    assert job["incomplete_scanners"] == ["trivy"]
+    assert job["scanner_status"] == {"gitleaks": "ok"}
+    assert job["summary"]["total"] == 1
     assert saved["data"]["id"] == "a" * 12
 
 
 def test_server_exit_0_is_not_partial(monkeypatch, tmp_path):
     server_app = _server_app()
-    from schemas import ScanRequest
-    monkeypatch.setattr(server_app.store, "save_assessment", lambda data: None)
+    monkeypatch.setattr(server_app.store, "save_assessment",
+                        lambda data: {"status": "ok", "mode": "projection-only"})
 
-    def fake_run(*a, **k):
+    def fake_streaming(target, line_cb):
         _write_assessment(tmp_path, statuses={"gitleaks": "ok"}, incomplete=[])
-        return _fake_completed(0, stdout="Assessment ok")
+        return 0, "Assessment ok", "", False
 
-    monkeypatch.setattr(server_app.subprocess, "run", fake_run)
-    resp = server_app.run_scan(ScanRequest(path=str(tmp_path)))
-    assert resp["partial"] is False
-    assert resp["incomplete_scanners"] == []
+    monkeypatch.setattr(server_app, "_run_cli_streaming", fake_streaming)
+    job = _run_job_to_completion(server_app, tmp_path)
+    assert job["status"] == "completed"
+    assert job["partial"] is False
+    assert job["incomplete_scanners"] == []
 
 
-def test_server_exit_2_is_a_500(monkeypatch, tmp_path):
-    import pytest as _pytest
-    from fastapi import HTTPException
+def test_server_exit_2_fails_job(monkeypatch, tmp_path):
+    """Phase 8 Milestone 3: exit 2 used to be a synchronous 500. The
+    async endpoint returns 202 and the failure is reported on the
+    job — no assessment is produced or imported."""
     server_app = _server_app()
-    from schemas import ScanRequest
-    monkeypatch.setattr(server_app.subprocess, "run",
-                        lambda *a, **k: _fake_completed(2, stderr="error: unusable scan environment"))
-    with _pytest.raises(HTTPException) as exc:
-        server_app.run_scan(ScanRequest(path=str(tmp_path)))
-    assert exc.value.status_code == 500
+    monkeypatch.setattr(server_app, "_run_cli_streaming",
+                        lambda *a, **k: (2, "", "error: unusable scan environment", False))
+    job = _run_job_to_completion(server_app, tmp_path)
+    assert job["status"] == "failed"
+    assert "unusable scan environment" in (job["error"] or "")
+    assert job["assessment_id"] is None
+    assert job["summary"] is None
 
 
-def test_server_scan_timeout_is_504(monkeypatch, tmp_path):
-    import pytest as _pytest
-    from fastapi import HTTPException
+def test_server_scan_timeout_fails_job(monkeypatch, tmp_path):
+    """Phase 8 Milestone 3: a scan timeout used to be a synchronous
+    504. The async endpoint returns 202 and the timeout is reported
+    on the job."""
     server_app = _server_app()
-    from schemas import ScanRequest
+    monkeypatch.setattr(server_app, "_run_cli_streaming",
+                        lambda *a, **k: (None, "", "", True))
+    job = _run_job_to_completion(server_app, tmp_path)
+    assert job["status"] == "failed"
+    assert "timed out" in (job["error"] or "")
+    assert job["assessment_id"] is None
 
-    def fake_run(*a, **k):
-        raise subprocess.TimeoutExpired(cmd="scan", timeout=900)
 
-    monkeypatch.setattr(server_app.subprocess, "run", fake_run)
-    with _pytest.raises(HTTPException) as exc:
-        server_app.run_scan(ScanRequest(path=str(tmp_path)))
-    assert exc.value.status_code == 504
+def test_server_cli_streaming_timeout_kills_process_group(monkeypatch, tmp_path):
+    """The real _run_cli_streaming timeout path: with a 50 ms budget
+    the real CLI (Python startup alone exceeds it) is terminated as
+    a process group and the run reports timed_out — no hang, no
+    orphaned scanner tree left running."""
+    server_app = _server_app()
+    # The child CLI inherits this process's env: lower the pre-flight
+    # floor the same way other tests do, so a nearly-full /tmp tmpfs
+    # cannot turn this timeout test into a fast exit-2 instead.
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
+    monkeypatch.setattr(server_app, "_SCAN_TIMEOUT_S", 0.05)
+    rc, stdout, stderr, timed_out = server_app._run_cli_streaming(
+        tmp_path, lambda line: None)
+    assert timed_out is True
+    assert rc is None
