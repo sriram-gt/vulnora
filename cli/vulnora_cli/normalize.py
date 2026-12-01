@@ -17,6 +17,7 @@ from typing import Optional
 from pydantic import BaseModel, Field, model_validator
 
 from .remediation import Remediation
+from .risk import RiskAssessment, cvss_disagreement_for
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,24 @@ class Finding(BaseModel):
     cvss_score: Optional[float] = None
     cvss_source: Optional[str] = None
     nvd_score: Optional[float] = None
+    # Phase 7: CVSS provenance. The vector string and its version are
+    # recorded per authority (ghsa / nvd / osv) instead of discarding
+    # them at parse time; a V4 score is never stored indistinguishably
+    # from a V3 score. cvss_by_authority values are
+    # {score, version, vector, authority} (see risk.cvss_detail_entry);
+    # score is None when the authority reported only a vector (OSV).
+    # cvss_disagreement is a structured flag (spread >= 1.0 across all
+    # recorded numeric scores, see risk.cvss_disagreement_for) with
+    # the spread in cvss_disagreement_amount — the 10 fixture findings
+    # with |GHSA - NVD| >= 1.0 are visible as data now, not prose.
+    cvss_vector: Optional[str] = None  # vector behind cvss_score
+    cvss_version: Optional[str] = None  # e.g. "3.1" / "4.0", parsed from the vector
+    cvss_by_authority: dict[str, dict] = Field(default_factory=dict)
+    cvss_disagreement: bool = False
+    cvss_disagreement_amount: Optional[float] = None
+    # Phase 7: every CVE/GHSA alias the finding was reported under
+    # (OSV aliases beyond the first CVE, which used to be dropped).
+    cve_aliases: list[str] = Field(default_factory=list)
     owasp: Optional[str] = None  # e.g. "A01:2025", "API1:2023"
     asset: str = ""  # sanitized relative path
     source_scanner: str
@@ -150,6 +169,16 @@ class Finding(BaseModel):
     # finding dicts that lack the key entirely (old assessment JSONs).
     remediation_state: str = "not_started"
     remediation_state_updated_at: Optional[str] = None
+    # Phase 7: deterministic risk assessment, computed post-merge by
+    # risk.RiskEngine (like Phase 6 remediation) and attached in
+    # __main__.cmd_scan before history.apply_scan, so the history
+    # record stores it and resolved findings carry it back. Optional
+    # with default None so old assessments and v2 cache entries
+    # validate; never cached (cache stores per-scanner L1 findings
+    # only), never inherited from a member on merge. Severity is
+    # untouched by risk — RiskAssessment.severity is a snapshot, and
+    # the live severity field is never rewritten.
+    risk: Optional[RiskAssessment] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -206,6 +235,8 @@ class Finding(BaseModel):
             impact="", remediation="", provenance=Provenance.deterministic,
             package=None, installed_version=None, fixed_version=None,
             cvss_score=None, cvss_source=None, nvd_score=None,
+            cvss_vector=None, cvss_version=None, cvss_by_authority=None,
+            cve_aliases=None, cwes=None,
             disposition=None, status=None, credential_token=None,
             key_name=None, canonical_rule=None) -> "Finding":
         now = datetime.now(timezone.utc).isoformat()
@@ -214,6 +245,12 @@ class Finding(BaseModel):
         # Set both to the same value on every construction.
         disp = disposition if disposition is not None else (
             status if status is not None else "open")
+        # Phase 7: a single finding's CVSS disagreement is its own
+        # GHSA-vs-NVD spread (a Trivy finding carries both scores).
+        _dis, _amt = cvss_disagreement_for(
+            [cvss_score, nvd_score] +
+            [((cvss_by_authority or {}).get(a) or {}).get("score")
+             for a in ("ghsa", "nvd", "osv")])
         return cls(
             id=cls.fingerprint(source_scanner, rule_id, asset, line),
             title=title, description=description, category=category,
@@ -224,6 +261,11 @@ class Finding(BaseModel):
             package=package, installed_version=installed_version,
             fixed_version=fixed_version, cvss_score=cvss_score,
             cvss_source=cvss_source, nvd_score=nvd_score,
+            cvss_vector=cvss_vector, cvss_version=cvss_version,
+            cvss_by_authority=dict(cvss_by_authority or {}),
+            cvss_disagreement=_dis, cvss_disagreement_amount=_amt,
+            cve_aliases=list(cve_aliases or []),
+            cwes=list(cwes or ([cwe] if cwe else [])),
             status=disp, disposition=disp,
             credential_token=credential_token, key_name=key_name,
             canonical_rule=canonical_rule,
@@ -658,6 +700,8 @@ def _merged_from_entry(m: Finding) -> dict:
         "package": m.package, "installed_version": m.installed_version,
         "fixed_version": m.fixed_version, "cvss_score": m.cvss_score,
         "cvss_source": m.cvss_source, "category": m.category,
+        "cvss_vector": m.cvss_vector, "cvss_version": m.cvss_version,
+        "nvd_score": m.nvd_score,
         "owasp": m.owasp, "impact": m.impact, "remediation": m.remediation,
         "provenance": m.provenance.value, "status": m.status,
         "disposition": m.disposition, "lifecycle": m.lifecycle,
@@ -722,11 +766,44 @@ def _merge_group(members: list[Finding]) -> Finding:
             _CVSS_AUTHORITY.get((m.cvss_source or "").lower(), 3),
             _canonical_index(m.source_scanner)))
         display_cvss, display_cvss_source = best_cvss.cvss_score, best_cvss.cvss_source
+        display_cvss_vector, display_cvss_version = (
+            best_cvss.cvss_vector, best_cvss.cvss_version)
     else:
         display_cvss, display_cvss_source = None, None
+        # No numeric display score, but a member may still carry a
+        # vector-only CVSS record (OSV): keep the first member's vector
+        # so the provenance is not lost when there is no score.
+        vectored = [m for m in ordered if m.cvss_vector]
+        display_cvss_vector = vectored[0].cvss_vector if vectored else None
+        display_cvss_version = vectored[0].cvss_version if vectored else None
+    # Phase 7: per-authority CVSS provenance is a union (max score per
+    # authority; ties keep the canonical-order-first member's entry),
+    # and disagreement is computed over EVERY recorded numeric score
+    # (display scores, NVD scores, per-authority scores) — never
+    # silently discarded when scanners disagree.
+    cvss_by_authority: dict[str, dict] = {}
+    for m in ordered:
+        for auth, entry in (m.cvss_by_authority or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            prev = cvss_by_authority.get(auth)
+            prev_score = (prev or {}).get("score")
+            new_score = entry.get("score")
+            if prev is None or (new_score is not None and (
+                    prev_score is None or new_score > prev_score)):
+                cvss_by_authority[auth] = dict(entry)
+    _all_scores: list[float | None] = []
+    for m in members:
+        _all_scores += [m.cvss_score, m.nvd_score]
+        for entry in (m.cvss_by_authority or {}).values():
+            if isinstance(entry, dict):
+                _all_scores.append(entry.get("score"))
+    _cvss_dis, _cvss_amt = cvss_disagreement_for(_all_scores)
     fixed_versions = sorted({m.fixed_version for m in members if m.fixed_version})
     remediations = sorted({m.remediation for m in members if m.remediation})
-    cwes = sorted({m.cwe for m in members if m.cwe})
+    cwes = sorted({c for m in members for c in (list(m.cwes) + ([m.cwe] if m.cwe else [])) if c})
+    cve_aliases = sorted({a for m in members for a in (m.cve_aliases or []) if a}
+                         | ({winner.cve} if winner.cve else set()))
     survivor.sources = sources
     survivor.contributing_rule_ids = sorted({m.rule_id for m in members})
     survivor.evidence = evidence
@@ -738,6 +815,12 @@ def _merge_group(members: list[Finding]) -> Finding:
     survivor.cvss_by_source = cvss_by_source
     survivor.cvss_score = display_cvss
     survivor.cvss_source = display_cvss_source
+    survivor.cvss_vector = display_cvss_vector
+    survivor.cvss_version = display_cvss_version
+    survivor.cvss_by_authority = cvss_by_authority
+    survivor.cvss_disagreement = _cvss_dis
+    survivor.cvss_disagreement_amount = _cvss_amt
+    survivor.cve_aliases = cve_aliases
     survivor.nvd_score = winner.nvd_score
     survivor.fixed_versions = fixed_versions
     survivor.fixed_version = _highest_version(fixed_versions)
@@ -777,6 +860,10 @@ def _merge_group(members: list[Finding]) -> Finding:
     # finding, never inherited from one member — a member's remediation
     # would describe the member's evidence, not the merged union.
     survivor.remediation_detail = None
+    # Phase 7: same rule for risk — a member's risk describes the
+    # member, not the merged union. Risk is computed post-merge by
+    # RiskEngine; a stale member value must never survive the merge.
+    survivor.risk = None
     # Union invariant (§4.4): no information lost — every member's
     # rule_id is in the union, and every member is represented in
     # merged_from. Members of one L1 merge share a single fingerprint
@@ -845,6 +932,19 @@ def dedupe(findings: list[Finding]) -> list[Finding]:
             f.sources = list(f.sources) if f.sources else [f.source_scanner]
             # PD-8: disposition canonical, status synced.
             f.status = f.disposition
+            # Phase 7: recompute the CVSS disagreement from the
+            # finding's own scores. Findings loaded from a v2 cache
+            # entry (or an old assessment) predate the structured
+            # flag, so a stored False would otherwise hide a real
+            # GHSA-vs-NVD spread; the flag is a pure function of the
+            # scores, so recomputing it is exact, not a guess. Risk
+            # is left untouched here — it is computed post-merge.
+            _scores = [f.cvss_score, f.nvd_score] + [
+                (e or {}).get("score") for e in
+                (f.cvss_by_authority or {}).values()
+                if isinstance(e, dict)]
+            f.cvss_disagreement, f.cvss_disagreement_amount = \
+                cvss_disagreement_for(_scores)
             out.append(f)
         else:
             out.append(_merge_group(members))

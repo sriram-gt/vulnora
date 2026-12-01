@@ -20,6 +20,33 @@ export interface MergedFromEntry {
   id: string; rule_id?: string | null; source_scanner?: string | null; asset?: string | null;
   title?: string | null; severity?: string | null;
 }
+/** Structured risk (Phase 7) — mirrors cli/vulnora_cli/risk.py
+ * RiskAssessment. Severity stays a separate field on the finding;
+ * risk never replaces it. Absent on pre-Phase-7 assessments. */
+export interface RiskApplicability {
+  status: "applicable" | "not_applicable_in_config" | "unknown";
+  evidence?: string[]; source?: string; explanation?: string; assessed_at?: string;
+}
+export interface RiskReachability {
+  status: "proven" | "unproven" | "unreachable";
+  evidence?: string[]; method?: string; source?: string; explanation?: string; assessed_at?: string;
+}
+export interface RiskConfidence { level: string; evidence?: string[]; note?: string }
+export interface RiskExposure { level: "high" | "medium" | "low" | "unknown"; categories?: string[]; evidence?: string[]; explanation?: string }
+export interface RiskAssessment {
+  model_version: string; score: number; band: string; severity: string;
+  applicability: RiskApplicability; reachability: RiskReachability;
+  confidence: RiskConfidence; exposure: RiskExposure;
+  contributions?: Record<string, number>; evidence_refs?: string[];
+  explanation?: string; coverage_limited?: boolean; limitations?: string[];
+  computed_at?: string;
+}
+/** Per-authority CVSS provenance (Phase 7) — mirrors
+ * cli/vulnora_cli/risk.py cvss_detail_entry. */
+export interface CvssAuthorityEntry {
+  score?: number | null; version?: string | null; vector?: string | null;
+  authority?: string; cvss_type?: string | null;
+}
 export interface Finding {
   id: string; title: string; description: string; category: string;
   severity: "critical" | "high" | "medium" | "low" | "info";
@@ -35,6 +62,16 @@ export interface Finding {
   remediation_detail?: RemediationDetail | null;
   remediation_state?: string; remediation_state_updated_at?: string | null;
   disposition?: string; projection_stale?: boolean;
+  // Phase 7 CVSS provenance + structured risk (absent on pre-Phase-7
+  // assessments). cvss_score/cvss_source/nvd_score arrive in JSON for
+  // older assessments too, but were untyped before Phase 7.
+  cvss_score?: number | null; cvss_source?: string | null; nvd_score?: number | null;
+  cvss_vector?: string | null; cvss_version?: string | null;
+  cvss_by_source?: Record<string, number>; cvss_by_authority?: Record<string, CvssAuthorityEntry>;
+  cvss_disagreement?: boolean; cvss_disagreement_amount?: number | null;
+  severities_by_source?: Record<string, string>; severity_disagreement?: boolean;
+  lifecycle?: string; sources?: string[]; cve_aliases?: string[];
+  risk?: RiskAssessment | null;
 }
 
 /** Human remediation lifecycle states (Phase 6 Stage 7). Must match
@@ -110,6 +147,19 @@ export class RemediationStateError extends Error {
  *   not proof it is exploitable in this application.
  */
 export function reachabilityFor(f: Finding): { applicability: string; reachability: string; reachabilityShort: string } {
+  // Phase 7: prefer the structured risk assessment from the backend
+  // when one exists — it is real backend data, computed post-merge by
+  // the deterministic risk engine. The derivation below is only the
+  // fallback for pre-Phase-7 assessments that carry no risk field.
+  if (f.risk) {
+    const app = f.risk.applicability;
+    const reach = f.risk.reachability;
+    return {
+      applicability: `Applicability: ${app.status}` + (app.explanation ? ` — ${app.explanation}` : ""),
+      reachability: `Reachability: ${reach.status}` + (reach.explanation ? ` — ${reach.explanation}` : ""),
+      reachabilityShort: reach.status === "proven" ? "Proven" : reach.status === "unreachable" ? "Unreachable" : "Unproven",
+    };
+  }
   if (f.category === "dependency") {
     const pkg = f.package && f.installed_version ? `${f.package} ${f.installed_version}` : "the installed package";
     return {
@@ -130,6 +180,7 @@ export function reachabilityFor(f: Finding): { applicability: string; reachabili
 export interface AssessmentSummary {
   id: string; project_name: string; target: string; created_at: string;
   total: number; by_severity: Record<string, number>; scanner_status: Record<string, string>;
+  by_risk_band?: Record<string, number>;
 }
 export interface Assessment extends AssessmentSummary {
   discovery: Record<string, unknown>; findings: Finding[];

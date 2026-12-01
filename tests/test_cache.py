@@ -664,7 +664,7 @@ def test_cli_cache_info(tmp_path, monkeypatch, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "Cache directory" in out
-    assert "Format version: 2" in out  # Phase 5 Stage 1: format bump 1 -> 2
+    assert "Format version: 3" in out  # Phase 7: format bump 2 -> 3 (CVSS provenance fields)
     assert "Entries:" in out
     assert "OSV TTL" in out
 

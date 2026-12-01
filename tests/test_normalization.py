@@ -129,8 +129,13 @@ def test_finding_group_model():
     assert FindingGroup.model_validate(g.model_dump(mode="json")) == g
 
 
-def test_cache_format_version_is_2():
-    assert CACHE_FORMAT_VERSION == 2
+def test_cache_format_version_is_3():
+    # Phase 7 bumped the format from 2 to 3: parse-time CVSS provenance
+    # fields (cvss_vector / cvss_version / cvss_by_authority) cannot be
+    # recomputed from a stale v2 entry, so v2 entries are invalidated
+    # and re-parsed once. Risk itself needs no bump (post-merge, never
+    # cached) — the bump is for the CVSS fields, not for risk.
+    assert CACHE_FORMAT_VERSION == 3
 
 
 def _make_project(tmp_path: Path) -> Path:

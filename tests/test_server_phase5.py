@@ -310,7 +310,7 @@ def test_t16_step9_fresh_db(tmp_path):
     try:
         assert [r[0] for r in conn.execute(
             "SELECT version FROM schema_version ORDER BY version")] == \
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         assert "finding_id_aliases" in tables
@@ -331,7 +331,7 @@ def test_t16_step9_fresh_db(tmp_path):
     try:
         assert [r[0] for r in conn.execute(
             "SELECT version FROM schema_version ORDER BY version")] == \
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     finally:
         conn.close()
 
@@ -425,7 +425,7 @@ def test_t16_step9_hand_built_old_db(monkeypatch, tmp_path):
     try:
         assert [r[0] for r in conn.execute(
             "SELECT version FROM schema_version ORDER BY version")] == \
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         # Canonical ids backfilled from data_json (stated, else own id).
         rows = {r["finding_id"]: r["canonical_id"] for r in conn.execute(
             "SELECT finding_id, canonical_id FROM findings")}

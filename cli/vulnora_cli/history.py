@@ -27,6 +27,7 @@ from pathlib import Path
 
 from .normalize import Confidence, Evidence, Finding, Provenance, Severity
 from .privacy import redact_finding_dict
+from .risk import RiskAssessment
 from .store import list_assessments
 
 PROJECT_ID_NAMESPACE = "vulnora-project-v1"
@@ -40,6 +41,35 @@ _USABLE_DISPOSITIONS = frozenset(
     {"open", "acknowledged", "false-positive", "resolved", "unknown"})
 _HUMAN_DISPOSITIONS = frozenset(
     {"open", "acknowledged", "false-positive", "resolved"})
+
+
+# --- Phase 7: risk assessment on history records ------------------------
+# Risk is computed post-merge and pre-apply_scan (see __main__.cmd_scan),
+# so a finding arriving here already carries its RiskAssessment. The
+# record stores it verbatim (a dict, redacted on save by save_history)
+# and _finding_from_record passes it back, so a resolved finding keeps
+# the risk it had when last observed instead of degrading to unknowns.
+# Risk never changes identity, lifecycle, disposition or remediation
+# state: it is a read-only annotation on the record. Old records
+# without "risk" read back as None — the caller (cmd_scan) computes a
+# fresh assessment for those resolved findings instead.
+def _risk_dict(finding) -> dict | None:
+    risk = getattr(finding, "risk", None)
+    if risk is None:
+        return None
+    if isinstance(risk, dict):
+        return risk
+    return risk.model_dump(mode="json")
+
+
+def _risk_from_record(record: dict):
+    raw = record.get("risk")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return RiskAssessment.model_validate(raw)
+    except Exception:
+        return None
 
 
 # --- Phase 6 Stage 6: remediation state machine ---------------------------
@@ -695,6 +725,10 @@ def _record_from_snapshot(rec: dict, created_at: str, assessment_id: str,
         "remediation_state": REMEDIATION_STATE_DEFAULT,
         "remediation_state_updated_at": None,
         "remediation_state_history": [],
+        # Phase 7: a snapshot that already carries a risk assessment
+        # (Phase 7+ scans) backfills it verbatim; pre-Phase-7
+        # snapshots have none, and the record reads back as None.
+        "risk": rec.get("risk") if isinstance(rec.get("risk"), dict) else None,
     }
 
 
@@ -1024,6 +1058,11 @@ def _finding_from_record(fid: str, record: dict) -> Finding:
         # remediation are distinct, and the state survives resolution.
         remediation_state=record.get("remediation_state") or "not_started",
         remediation_state_updated_at=record.get("remediation_state_updated_at"),
+        # Phase 7: a resolved finding carries the risk it had when
+        # last observed (stored on the record by apply_scan); a record
+        # predating Phase 7 carries none, and the caller computes a
+        # fresh assessment for it instead of showing a default.
+        risk=_risk_from_record(record),
         possible_previous_id=record.get("possible_previous_id"),
         # Phase 5 Stage 6: a resolved canonical finding keeps its
         # canonical identity, member coverage and recorded disposition
@@ -1258,6 +1297,11 @@ def _migrate_canonical(history: dict, finding, records: dict,
             "remediation_state": rem_state,
             "remediation_state_updated_at": rem_updated_at,
             "remediation_state_history": rem_history,
+            # Phase 7: the canonical record carries the risk computed
+            # for this scan's canonical finding; on a re-key it follows
+            # the finding from the superseded record, like disposition.
+            "risk": _risk_dict(finding) or (
+                old_rec.get("risk") if isinstance(old_rec, dict) else None),
         }
         if is_rekey_new and old_rec is not None \
                 and old_rec.get("lifecycle") == "resolved" \
@@ -1298,6 +1342,12 @@ def _migrate_canonical(history: dict, finding, records: dict,
         existing["members"] = members
         existing["last_seen"] = now
         existing["last_assessment_id"] = assessment_id
+        # Phase 7: refresh the stored risk from this scan's canonical
+        # finding when one was computed; a scan that bypassed the risk
+        # engine leaves the stored assessment untouched.
+        _fresh_risk = _risk_dict(finding)
+        if _fresh_risk is not None:
+            existing["risk"] = _fresh_risk
     return {"is_rekey_new": is_rekey_new, "first_seen": first_seen}
 
 
@@ -1468,6 +1518,9 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
                     "remediation_state": REMEDIATION_STATE_DEFAULT,
                     "remediation_state_updated_at": None,
                     "remediation_state_history": [],
+                    # Phase 7: store this scan's risk assessment on the
+                    # record (None for a finding the engine did not see).
+                    "risk": _risk_dict(f),
                 }
                 if is_canonical:
                     # Brand-new canonical with no member history: the
@@ -1572,6 +1625,12 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
             rec["asset"] = f.asset
             rec["severity"] = f.severity.value
             rec["title"] = f.title
+            # Phase 7: refresh the stored risk from this scan's
+            # assessment; a finding the engine did not assess keeps
+            # the previously stored one.
+            _fresh_risk = _risk_dict(f)
+            if _fresh_risk is not None:
+                rec["risk"] = _fresh_risk
             f.lifecycle = rec["lifecycle"]
             f.first_seen = rec["first_seen"]
             f.last_seen = now

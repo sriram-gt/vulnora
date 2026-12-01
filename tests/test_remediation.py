@@ -143,12 +143,15 @@ def test_finding_without_remediation_detail_validates():
 
 
 def test_old_cache_entry_without_remediation_validates(tmp_path):
-    """Stage 2 cache decision: NO format bump (CACHE_FORMAT_VERSION
-    stays 2). A true v2 entry — findings without remediation_detail —
-    loads and re-validates; the field defaults to None."""
+    """Stage 2 cache decision: NO format bump for remediation
+    (CACHE_FORMAT_VERSION stayed 2 through Phase 6). Phase 7 bumped it
+    to 3 for the parse-time CVSS provenance fields — not for risk or
+    remediation, which are both computed post-merge and never cached.
+    A true v3 entry — findings without remediation_detail — loads and
+    re-validates; the field defaults to None."""
     from vulnora_cli.cache import CACHE_FORMAT_VERSION, Cache, CacheKey
     from vulnora_cli.scanners import STATUS_OK, ScannerResult
-    assert CACHE_FORMAT_VERSION == 2
+    assert CACHE_FORMAT_VERSION == 3
     root = tmp_path / "proj"
     root.mkdir()
     cache = Cache(root)
@@ -156,9 +159,9 @@ def test_old_cache_entry_without_remediation_validates(tmp_path):
     cache.store(key, ScannerResult(findings=[_f()], status=STATUS_OK))
     entry_path = cache.dir / f"trivy-{'a' * 24}.json"
     entry = json.loads(entry_path.read_text())
-    assert entry["format_version"] == 2
+    assert entry["format_version"] == 3
     for fd in entry["findings"]:
-        fd.pop("remediation_detail", None)  # simulate a true v2 entry
+        fd.pop("remediation_detail", None)  # simulate a true v3 entry
     entry_path.write_text(json.dumps(entry))
     lookup = cache.lookup(key)
     assert lookup.status == "hit", lookup.reason

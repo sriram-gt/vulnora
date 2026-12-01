@@ -44,7 +44,13 @@ from .normalize import Finding
 from .privacy import redact_finding_dict
 from .scanners import STATUS_OK, ScannerResult, resolve_tool
 
-CACHE_FORMAT_VERSION = 2  # Phase 5 Stage 1: Finding model gained PD-5 fields + disposition rename
+CACHE_FORMAT_VERSION = 3  # Phase 7: Finding gained parse-time CVSS provenance
+# fields (cvss_vector / cvss_version / cvss_by_authority / cve_aliases /
+# cwes) that a stale v2 entry cannot recompute — a v2 entry served warm
+# would report "no CVSS vector" while a fresh parse reports one, so v2
+# entries are invalidated and re-parsed once. Risk itself needs no bump:
+# it is computed post-merge (Phase 6 precedent) and never enters the
+# cache, so warm and --no-cache scans agree on risk either way.
 CACHE_DIRNAME = "cache"
 
 # OSV is network-backed: an unchanged lockfile does NOT mean the
