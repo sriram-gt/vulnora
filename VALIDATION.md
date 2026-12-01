@@ -218,6 +218,45 @@ No features added, no redesign. Six corrections only.
 
 §1 rows 1–3 and §2 deep-dives were rewritten to this wording; §9's verified line was updated to match. The wording "Likely applicable but unproven" no longer appears as a verdict anywhere — it is quoted only to record what was superseded (in §2 and in this §10.1). Regression tests: `tests/test_freeze.py` asserts the table and deep-dive agree for CVE-2026-75604 and that all three deep-dives state reachability unproven and exploitability not confirmed.
 
+### 10.4 Phase 7 migration — CVE-2026-75604 verdict as structured data (2026-12-01)
+
+The §10.1 verdict above is now also stored as structured data on the
+finding itself (`risk.applicability` / `risk.reachability` /
+`risk.score`, model `risk-model-v1`), not only as prose in this
+document. The migration invents no additional evidence; the original
+evidence and reasoning in §1/§2 are preserved verbatim above, and
+the structured record cites this section as its human-verified
+source.
+
+**Evidence decision (documented in `docs/RISK-MODEL.md` §5):
+re-derive live at risk-computation time.** Discovery now records
+`has_pages_dir`, `pages_files`, `next_config_present` and
+`app_router_only` from the scanned tree on every scan, and the risk
+engine applies the verdict only when the live evidence matches:
+
+- No `pages/` directory (live check) → applicability
+  `not_applicable_in_config`, evidence `no-pages-dir`,
+  `app-router-only` (recorded only when discovery confirms the
+  project is App-Router-only), `no-windows-hosting-evidence`;
+  reachability `unproven`; risk **50.0 (high)** from severity critical
+  (100 − 40 − 10). Severity stays **critical**.
+- A `pages/` directory exists → applicability `unknown` (the Pages
+  half may be met; Windows hosting is still not evidenced).
+- No discovery available → applicability `unknown`; the verdict is
+  cited as external human evidence and explicitly NOT applied from
+  prose alone.
+
+The Windows half of the precondition has no observable signal in
+scanned source and is recorded as absent-evidence, never as a proven
+fact. Sibling verdicts GHSA-2464-fhr4-w9xw and GHSA-2xp9-vwfh-vxw4
+("likely not reachable") were deliberately NOT migrated to
+`unreachable`: they rest on ad-hoc grep evidence not stored
+per-finding, and absence of a usage grep is not proof of
+unreachability. They stay `unproven` reachability, like every other
+dependency finding. Regression tests:
+`tests/test_risk.py::test_cve_75604_*` (all three branches) and the
+live-scan test `tests/test_risk_integration.py::test_live_cve_75604_migrated_verdict`.
+
 ### 10.2 Dashboard / report wording — dependency vs applicability vs reachability vs confidence
 
 `web/src/api.ts` gained `reachabilityFor(f)`, derived only from fields already on the finding (category, package/installed_version, evidence files) — no new scanner data:

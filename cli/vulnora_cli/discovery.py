@@ -26,6 +26,15 @@ class Discovery:
     middleware: list[str] = field(default_factory=list)
     migration_files: list[str] = field(default_factory=list)
     supabase_client_files: list[str] = field(default_factory=list)
+    # Phase 7: configuration evidence the risk engine re-derives live
+    # (never copied from VALIDATION.md prose). has_pages_dir is the
+    # Pages Router half of the CVE-2026-75604 precondition; a project
+    # with no pages/ dir is App-Router-only for that verdict.
+    has_pages_dir: bool = False
+    pages_files: list[str] = field(default_factory=list)
+    next_config_present: bool = False
+    next_config_files: list[str] = field(default_factory=list)
+    app_router_only: bool = False
 
     def to_dict(self):
         return {k: v for k, v in self.__dict__.items()}
@@ -97,5 +106,23 @@ def discover(root: str | Path) -> Discovery:
             if "supabase" in text.lower() and ("createClient" in text or "from(" in text or "auth" in text):
                 d.supabase_client_files.append(rel)
     d.routes.sort(); d.server_actions.sort(); d.middleware.sort(); d.env_files.sort()
+    # Phase 7: Pages Router / next.config presence, re-derived live
+    # from the tree (used by the risk engine for config verdicts).
+    # A pages/ dir under either root/ or root/src/ counts; next.config
+    # is any next.config.* file at the project root.
+    pages_dirs = [p for p in (root / "pages", root / "src" / "pages")
+                  if p.is_dir()]
+    d.has_pages_dir = bool(pages_dirs)
+    if pages_dirs:
+        d.pages_files = sorted(
+            str(p.relative_to(root)) for pd in pages_dirs
+            for p in sorted(pd.rglob("*")) if p.is_file())
+    d.next_config_files = sorted(
+        str(p.relative_to(root)) for p in root.glob("next.config.*")
+        if p.is_file())
+    d.next_config_present = bool(d.next_config_files)
+    d.app_router_only = bool(
+        d.is_nextjs and not d.has_pages_dir
+        and any(r.startswith("app/") for r in d.routes))
     return d
 

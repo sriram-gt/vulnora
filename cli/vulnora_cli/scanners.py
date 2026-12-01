@@ -238,20 +238,72 @@ def _rel(root: Path, path: str) -> str:
         return path
 
 
-def _cvss(cvss: dict) -> tuple[float | None, str | None, float | None]:
-    """Return (score, source, nvd_score) from a Trivy CVSS dict.
+def _version_pair(vendor: dict) -> tuple[float | None, str | None]:
+    """(score, vector) from ONE CVSS version of one vendor's record.
+
+    REVIEW FIX (Phase 7 review, D4): the old code paired scores and
+    vectors independently (`V3Score or V40Score` with `V3Vector or
+    V40Vector`), so a V3 score could be labelled with a V4 vector and
+    version (and vice versa) — a V4 version stamped on a V3 score.
+    A score is now paired only with its own version's vector: the V3
+    pair when a V3 score was reported, else the V4 pair. A vector with
+    no score from that vendor is kept as a vector-only record (there
+    is no score it could mismatch); a vector from the OTHER vendor is
+    never borrowed for this vendor's score. Explicit None checks (not
+    `or`) so a 0.0 score is not silently dropped.
+    """
+    score = vendor.get("V3Score")
+    if score is not None:
+        return float(score), vendor.get("V3Vector")
+    score = vendor.get("V40Score")
+    if score is not None:
+        return float(score), vendor.get("V40Vector")
+    return None, vendor.get("V3Vector") or vendor.get("V40Vector")
+
+
+def _cvss(cvss: dict) -> tuple[float | None, str | None, float | None,
+                              str | None, str | None, dict]:
+    """Return (score, source, nvd_score, vector, version, by_authority)
+    from a Trivy CVSS dict.
 
     Trivy reports per-vendor scores; `severity` follows the GHSA score.
     Returning the NVD score alongside it makes GHSA-vs-NVD disagreements
-    visible instead of silently picking one vendor.
+    visible instead of silently picking one vendor. Phase 7: the vector
+    strings and their versions are preserved too (previously discarded)
+    in `by_authority` — {"ghsa": {score, version, vector, authority},
+    "nvd": {...}} — so a V4 score is never stored indistinguishably
+    from a V3 score. The version is parsed from the vector prefix
+    (risk.parse_cvss_vector); a score with no vector carries
+    version None — never invented.
+
+    REVIEW FIX (Phase 7 review, D5): `by_authority` used to always
+    carry ghsa+nvd entries even when a vendor reported nothing, so
+    every Trivy finding looked as if it had CVSS provenance (23 empty
+    entries on the live fixture) and the report rendered a provenance
+    block for findings with no CVSS at all. An authority is now listed
+    only when it reported a score or a vector.
     """
+    from .risk import cvss_detail_entry, parse_cvss_vector
     gh = (cvss or {}).get("ghsa") or {}
     nv = (cvss or {}).get("nvd") or {}
-    score = gh.get("V3Score") or gh.get("V40Score")
-    nvd = nv.get("V3Score") or nv.get("V40Score")
-    return (float(score) if score is not None else None,
-            "ghsa" if score is not None else None,
-            float(nvd) if nvd is not None else None)
+    gh_score, gh_vector = _version_pair(gh)
+    nv_score, nv_vector = _version_pair(nv)
+    score = gh_score
+    nvd = nv_score
+    by_authority = {}
+    if gh_score is not None or gh_vector is not None:
+        by_authority["ghsa"] = cvss_detail_entry(score, gh_vector, "ghsa")
+    if nv_score is not None or nv_vector is not None:
+        by_authority["nvd"] = cvss_detail_entry(nvd, nv_vector, "nvd")
+    # Display vector/version: the vector behind the DISPLAY (GHSA)
+    # score only. The old `gh_vector or nv_vector` fallback stamped
+    # the NVD vector/version onto a GHSA score whenever GHSA reported
+    # no vector (D4) — the NVD vector stays in by_authority["nvd"],
+    # where it belongs, and the display vector is None when GHSA
+    # reported no vector for its score.
+    _version, vector = parse_cvss_vector(gh_vector)
+    return (score, "ghsa" if score is not None else None, nvd,
+            vector, _version, by_authority)
 
 
 def resolve_tool(name: str) -> str | None:
@@ -928,7 +980,7 @@ def _parse_trivy(root: Path, data: dict,
             continue
         for v in result.get("Vulnerabilities", []) or []:
             sev = str(v.get("Severity", "medium")).lower()
-            score, src, nvd = _cvss(v.get("CVSS") or {})
+            score, src, nvd, vector, version, by_authority = _cvss(v.get("CVSS") or {})
             cwe_ids = v.get("CweIDs") or []
             findings.append(Finding.new(
                 title=f"{v.get('VulnerabilityID')}: {v.get('Title', v.get('PkgName', ''))}"[:200],
@@ -937,11 +989,15 @@ def _parse_trivy(root: Path, data: dict,
                 category="dependency", severity=Severity(sev) if sev in ("critical", "high", "medium", "low") else Severity.medium,
                 confidence=Confidence.single_source, cve=v.get("VulnerabilityID"),
                 cwe=cwe_ids[0] if cwe_ids else None,
+                cwes=list(cwe_ids),
                 owasp="A03:2025", asset=target, source_scanner="trivy",
                 rule_id=str(v.get("VulnerabilityID", "")),
                 package=v.get("PkgName"), installed_version=v.get("InstalledVersion"),
                 fixed_version=v.get("FixedVersion") or None,
                 cvss_score=score, cvss_source=src, nvd_score=nvd,
+                cvss_vector=vector, cvss_version=version,
+                cvss_by_authority=by_authority,
+                cve_aliases=([str(v.get("VulnerabilityID"))] if v.get("VulnerabilityID") else []),
                 evidence=[Evidence(file=target, excerpt=redact_text(f"{v.get('PkgName')} {v.get('InstalledVersion')} — {v.get('VulnerabilityID')}"), scanner_rule_id=str(v.get("VulnerabilityID", "")))],
                 impact="A known-vulnerable dependency can be exploited if the vulnerable code path is reachable.",
                 remediation=f"Upgrade {v.get('PkgName')} to {v.get('FixedVersion') or 'a patched version'} and re-scan.",
@@ -1103,16 +1159,44 @@ def _parse_osv(root: Path, data: dict) -> list[Finding]:
                     if fixed:
                         break
                 cwe_ids = (vuln.get("database_specific") or {}).get("cwe_ids") or []
-                # OSV severity entries carry a CVSS vector string, not a
-                # numeric score; the numeric score comes from Trivy, which
-                # merges into this finding via dedupe. Leave cvss_score
-                # unset here rather than inventing one.
+                # Phase 7: the OSV `severity[]` array carries a CVSS
+                # vector string (and its type) — previously never read.
+                # The vector + version are now preserved in
+                # cvss_by_authority under "osv"; the numeric score
+                # stays unset (OSV reports no numeric score here, and
+                # none is invented from the vector). All CVE aliases
+                # are kept in cve_aliases, not just the first.
+                from .risk import cvss_detail_entry
+                osv_vector = None
+                osv_version = None
+                osv_type = None
+                for sev_entry in vuln.get("severity") or []:
+                    if not isinstance(sev_entry, dict):
+                        continue
+                    vec = sev_entry.get("score")
+                    if isinstance(vec, str) and vec.startswith("CVSS:"):
+                        osv_vector = vec
+                        osv_type = sev_entry.get("type")
+                        break
+                osv_detail = {}
+                if osv_vector is not None or osv_type is not None:
+                    entry = cvss_detail_entry(None, osv_vector, "osv")
+                    if osv_type:
+                        entry["cvss_type"] = str(osv_type)
+                    osv_detail = {"osv": entry}
+                    osv_version = entry.get("version")
+                all_cves = [a for a in (vuln.get("aliases") or [])
+                            if isinstance(a, str) and a.startswith("CVE-")]
                 findings.append(Finding.new(
                     title=f"{rule_id}: {pkg.get('package', {}).get('name', '')} {pkg.get('package', {}).get('version', '')} — {summary}"[:200],
                     description=(summary or vid) + (f" Fixed in {fixed}." if fixed else " No fixed version in the OSV record."),
                     category="dependency", severity=sev,
                     confidence=Confidence.single_source, cve=cves[0] if cves else None,
                     cwe=cwe_ids[0] if cwe_ids else None,
+                    cwes=list(cwe_ids),
+                    cve_aliases=all_cves,
+                    cvss_vector=osv_vector, cvss_version=osv_version,
+                    cvss_by_authority=osv_detail,
                     owasp="A03:2025", asset=asset,
                     source_scanner="osv-scanner", rule_id=rule_id,
                     package=pkg.get("package", {}).get("name"),

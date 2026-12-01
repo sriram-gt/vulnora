@@ -310,14 +310,64 @@ never conflicting duplicates from several scanners.
   show the remediation, its verification, versions, provenance,
   patch, limitations, and current state.
 
+## Risk engine
+
+Every canonical finding now carries a deterministic risk assessment
+(`risk`, model `risk-model-v1`), computed post-merge from the union
+of member evidence — one risk record per underlying issue. Risk is
+**separate from severity**: severity stays the vulnerability's
+severity (GHSA/CVSS where available) and is never changed by risk.
+
+- **Formula (documented in [docs/RISK-MODEL.md](docs/RISK-MODEL.md)):**
+  `score = severity base (critical 100 / high 75 / medium 50 / low 25
+  / info 5) + applicability (applicable 0 / unknown −5 /
+  not-applicable-in-config −40) + reachability (proven 0 / unproven
+  −10 / unreachable −50) + confidence (verified 0 / corroborated 0 /
+  single-source −5 / hypothesis −15) + exposure (high +10 / medium +5
+  / low 0 / unknown 0)`, clamped 0–100, bands critical ≥75 / high ≥50
+  / medium ≥25 / low ≥10 / minimal <10. Every factor's contribution
+  is stored on the assessment, so the score is reproducible by hand.
+- **Applicability** (`applicable / not_applicable_in_config /
+  unknown`) is about this scanned configuration, with evidence — never
+  applicable merely because a package exists, never inapplicable
+  without concrete evidence. **Reachability** (`proven / unproven /
+  unreachable`) is proven only by positive evidence; dependency
+  reachability stays `unproven` because there is no call-graph or
+  runtime evidence in this version — `unreachable` is never assigned.
+  **Confidence** stays categorical and is never a percentage.
+  **Exposure** uses only evidence already available (browser-exposed
+  credential, unauthenticated endpoint, RLS disabled); unknown
+  exposure is unknown, never low.
+- **CVE-2026-75604 migrated:** the VALIDATION.md §2 verdict is now
+  structured data — applicability `not_applicable_in_config`
+  (re-derived live: no `pages/` directory, App-Router-only),
+  reachability `unproven`, risk **50.0 (high)**, severity kept
+  **critical**. See VALIDATION.md §10.4 and docs/RISK-MODEL.md §5.
+- **CVSS provenance** is now preserved per authority (GHSA/NVD/OSV):
+  score, version (parsed from the vector — a V4 score is never stored
+  as V3), and vector string. Conflicting scores are flagged
+  structurally (`cvss_disagreement`, spread ≥ 1.0); missing CVSS is
+  unavailable, never invented.
+- **Coverage:** a partial scan never resolves a finding or marks anything safe, and never changes severity, applicability, reachability or exposure. The one factor it can move is confidence — a finding that would have been corroborated by the failed scanner is scored single-source instead, a drop bounded to 5 points, always disclosed via `coverage_limited` and the limitation (D6, decided 2026-12-01).
+  Unknown evidence never makes a finding artificially low-risk.
+- Risk is stored on the history record (resolved findings carry the
+  risk they had when last observed), summarised per assessment as
+  `by_risk_band`, and shown in the HTML report (Risk column + risk
+  block, next to the unchanged Severity column) and the dashboard
+  Finding detail page, from real backend data. Old assessments render
+  "Risk not assessed" instead of a fabricated score. No AI, no
+  exploitation, no call-graph scanner was added; the cache format
+  moved 2 → 3 for the parse-time CVSS fields (risk itself is
+  post-merge and never cached).
+
 ## Verified results
 
-Scanned 2026-12-01, after Phase 5:
+Scanned 2026-12-01, after Phase 7 (fixture copies in /tmp, `VULNORA_MIN_TMP_MB=10`):
 
 | Fixture | Findings | Breakdown |
 |---|---|---|
-| Vulnerable (`fixtures/vulnerable-nextjs-supabase/`) | **51** | 5 critical, 21 high, 21 medium, 4 low — assessment `861a78523d3c` (new=0, existing=51 after backfill + migration) |
-| Clean (`fixtures/clean-nextjs-supabase/`) | **0** | — assessment `ca58a1e8de2a` |
+| Vulnerable (`fixtures/vulnerable-nextjs-supabase/`) | **51** | 5 critical, 21 high, 21 medium, 4 low — assessment `41f4fe36920e` (warm, 5 cache hits; `--no-cache` assessment `924fc39cc1a8` identical apart from timestamps). Risk bands: 8 critical, 18 high, 21 medium, 4 low, 0 minimal, 0 unassessed. CVE-2026-75604: severity critical, risk 50.0 (high). |
+| Clean (`fixtures/clean-nextjs-supabase/`) | **0** | — assessment `76cc276df9c3` |
 
 The clean fixture now scans clean (0 findings) because its dependencies were upgraded in the 2026-11-30 baseline (Next 15.5.29). The freeze-era numbers (vulnerable 53, clean 30 with 3 critical dependency findings in `next` 14.2.32) are recorded in [VALIDATION.md](VALIDATION.md) §1–§2. No scan result is a claim that an application is secure — see [VALIDATION.md](VALIDATION.md) and [PLAN-PHASES.md](PLAN-PHASES.md).
 
@@ -328,7 +378,8 @@ Full audit tables, the per-critical deep dives, and the before/after results are
 - **No scanner isolation.** Scanners parse arbitrary repo files as the CLI user with full filesystem access; Trivy downloads its database and OSV queries the network. Do not scan untrusted repositories.
 - **No API authentication.** The server binds loopback only (`127.0.0.1:8000`, verified: reachable on loopback, not on the machine's external IP), and `POST /api/scans` is path-confined and single-scan — but anyone on this machine who can reach `127.0.0.1:8000` can trigger a scan. Loopback binding is not authentication.
 - **Redaction is pattern-based, not a guarantee.** Unlabelled short secrets and formats no pattern covers can still leak (see VALIDATION.md §4).
-- **Reachability is not proven for most dependency findings.** They are marked Unknown / unproven; no call-graph analysis in this version.
+- **Reachability is not proven for most dependency findings.** They are marked Unknown / unproven; no call-graph analysis in this version. Risk never claims a finding is exploitable or safe — see [docs/RISK-MODEL.md](docs/RISK-MODEL.md).
+- **Risk is a deterministic model, not a measurement.** It combines severity, applicability, reachability, confidence and exposure from evidence already available; it has no call-graph, runtime, deployment, hosting or network data, so dependency reachability is always unproven and dependency exposure always unknown.
 - **Dependency coverage is lockfile-bound.** Packages in `package.json` but absent from the lockfile are unscanned.
 - **Local only.** No DAST, no cloud AI, no auto-remediation, no multi-tenancy, no Postgres/Redis/Celery — all deferred, as in [PLAN.md](PLAN.md).
 
@@ -338,13 +389,15 @@ Full audit tables, the per-critical deep dives, and the before/after results are
 vulnora/
   cli/vulnora_cli/   CLI: discovery, scanner runners, Vulnora checks,
                      normalisation, privacy, report, store, history,
-                     incremental state, remediation intelligence
+                     incremental state, remediation intelligence,
+                     risk engine
+  docs/              Risk model document (docs/RISK-MODEL.md)
   server/            FastAPI backend over SQLite (loopback only)
   web/               React + TypeScript + Vite + Tailwind dashboard
   rules/             Vulnora-owned Semgrep rules only
                      (never Semgrep registry rules — see VALIDATION.md)
   fixtures/          Seeded vulnerable and clean Next.js + Supabase samples
-  tests/             pytest — 437 tests (Phase 6 complete, 2026-12-01)
+  tests/             pytest — 528 tests (Phase 7 complete, 2026-12-01)
   PLAN.md            Plan, acceptance criteria, and deferred list
   VALIDATION.md      Validation & hardening report (§1–§10)
   PLAN-PHASES.md     Phased plan (Phases 0–10) with measured results

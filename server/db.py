@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 # Migration versions, in order (audit §14g). Each step is idempotent and
 # guarded; a failed step rolls back that step only and surfaces the error.
-_MIGRATION_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+_MIGRATION_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
 
 
 def _now() -> str:
@@ -601,8 +601,37 @@ def _step10_remediation_state(conn: sqlite3.Connection) -> None:
                      "remediation_state_history TEXT DEFAULT '[]'")
 
 
+def _step11_risk_columns(conn: sqlite3.Connection) -> None:
+    """Migration step 11 (Phase 7): findings gains the queryable risk
+    columns — risk_score REAL, risk_band TEXT. Additive only, guarded
+    by PRAGMA table_info so a re-run is a no-op. The full structured
+    risk assessment already lives in findings.data_json (saved
+    verbatim by save_assessment); these columns only make risk
+    filterable without parsing JSON. Pre-Phase-7 rows read back as
+    NULL / NULL — the same "unassessed" the CLI applies to old
+    assessments. The live DB (schema v8 at Phase 7 start) gains this
+    step along with steps 9 and 10 on its next server start."""
+    cols = _table_columns(conn, "findings")
+    if "risk_score" not in cols:
+        conn.execute("ALTER TABLE findings ADD COLUMN risk_score REAL")
+    if "risk_band" not in cols:
+        conn.execute("ALTER TABLE findings ADD COLUMN risk_band TEXT")
+
+
+def _risk_columns(finding: dict) -> tuple:
+    """(risk_score, risk_band) for a finding dict, or (None, None)
+    when the finding carries no risk assessment (pre-Phase-7 rows)."""
+    risk = finding.get("risk") or {}
+    if not isinstance(risk, dict):
+        return None, None
+    score = risk.get("score")
+    band = risk.get("band")
+    return (float(score) if isinstance(score, (int, float)) else None,
+            str(band) if isinstance(band, str) else None)
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Run migration steps 1-10 in version order, each in its own
+    """Run migration steps 1-11 in version order, each in its own
     transaction, before any other statement reads the DB."""
     _run_step(conn, 1, _step1_create_schema_version)
     _run_step(conn, 2, _step2_create_projects)
@@ -614,6 +643,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _run_step(conn, 8, _step8_history_projection_columns)
     _run_step(conn, 9, _step9_finding_normalization)
     _run_step(conn, 10, _step10_remediation_state)
+    _run_step(conn, 11, _step11_risk_columns)
 
 
 def connect() -> sqlite3.Connection:
@@ -1488,22 +1518,26 @@ def save_assessment(data: dict) -> None:
             for f in data["findings"]:
                 f = _preserve_patched_status(conn, data["id"], f)
                 conn.execute(
-                    "INSERT OR REPLACE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (data["id"], f["id"], f["severity"], f["confidence"], f["source_scanner"],
                      f["rule_id"], f["title"], f["category"], f["asset"], f["status"],
                      json.dumps(f), f.get("lifecycle") or "existing",
                      # Phase 5 Stage 7 (§7): save_assessment writes the
                      # canonical_id column (stated canonical, else the
                      # finding's own id — self-canonical).
-                     f.get("canonical_id") or f["id"]))
+                     f.get("canonical_id") or f["id"],
+                     # Phase 7 step 11: queryable risk columns (NULL
+                     # for pre-Phase-7 findings without a risk).
+                     *_risk_columns(f)))
             for f in data.get("resolved") or []:
                 f = _preserve_patched_status(conn, data["id"], f)
                 conn.execute(
-                    "INSERT OR REPLACE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (data["id"], f["id"], f["severity"], f["confidence"], f["source_scanner"],
                      f["rule_id"], f["title"], f["category"], f["asset"], f["status"],
                      json.dumps(f), "resolved",
-                     f.get("canonical_id") or f["id"]))
+                     f.get("canonical_id") or f["id"],
+                     *_risk_columns(f)))
             if project_id and project_path:
                 conn.execute(
                     "INSERT INTO projects(id, assessment_type, path, name, first_seen, created_at)"

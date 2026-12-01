@@ -35,6 +35,7 @@ from vulnora_cli.identity import identity_key_id, load_or_create_identity_key
 from vulnora_cli.normalize import canonical_merge, dedupe, sort_findings
 from vulnora_cli.remediation import RemediationEngine
 from vulnora_cli.report import render_html
+from vulnora_cli.risk import RiskEngine
 from vulnora_cli.scanners import (
     CANONICAL_ORDER, INCOMPLETE_STATUSES, STATUS_OK, ScannerResult,
     choose_temp_dir, resolve_max_workers, resolve_scan_timeout,
@@ -244,6 +245,18 @@ def cmd_scan(args) -> int:
     # (51 expected on the vulnerable fixture).
     findings, finding_groups = canonical_merge(findings)
     findings = sort_findings(findings)
+    # Phase 7: deterministic risk assessment, computed AFTER the L1
+    # dedupe + L2 canonical merge (one risk record per canonical
+    # finding, from the union of member evidence) and BEFORE
+    # apply_scan, so the history record stores it. Post-merge like
+    # Phase 6 remediation; never cached (cache stores per-scanner L1
+    # findings only), so warm and --no-cache scans compute it from the
+    # same inputs and agree apart from the computed_at timestamp.
+    # Risk never changes identity, lifecycle, disposition or
+    # remediation state. Scanner results are passed so a partial scan
+    # is flagged coverage_limited instead of silently lowering risk.
+    _risk_engine = RiskEngine(root, discovery=disc, scanner_results=results)
+    _risk_engine.attach_all(findings)
     status_strings = {n: r.status_string() for n, r in results.items()}
     details = {n: r.to_dict() for n, r in results.items()}
     # Phase 4: lifecycle/history under the history lock (apply_scan
@@ -275,6 +288,12 @@ def cmd_scan(args) -> int:
     _engine.attach_all(findings)
     if scan["resolved"]:
         _engine.attach_all(scan["resolved"])
+    # Phase 7: resolved findings rebuilt from history already carry
+    # the risk stored on their record; only_missing=True computes a
+    # fresh assessment for pre-Phase-7 records that have none, and
+    # never overwrites a stored one.
+    if scan["resolved"]:
+        _risk_engine.attach_all(scan["resolved"], only_missing=True)
     semgrep_scoped = bool(semgrep_targets) and "semgrep" in results \
         and bool(results["semgrep"].scoped)
     scan_mode = "incremental" if semgrep_scoped else "full"

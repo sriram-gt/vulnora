@@ -62,6 +62,13 @@ the frozen prototype plan; this file is the forward plan.
   - Implementation: new `cli/vulnora_cli/identity.py` (project-local HMAC identity key, 0600, never in any payload); `normalize.py` gains `canonical_id`/`canonical_key`/`credential_token`/`key_name`/`contributing_rule_ids`/`severities_by_source`/`severity_disagreement`/`merged_from`/`member_coverage`/`disposition_conflict`, `FindingGroup`, `canonical_key_for`/`canonical_merge`, union `dedupe()`; `history.py` gains `id_aliases` migration + disposition transfer + re-key re-migration + partial-scan coverage; server migration step 9 + alias-aware PATCH/consistency/repair; `report.py` gains the Stage 8 rendering; `CACHE_FORMAT_VERSION` 1 → 2.
   - Known limitations: the live fixture never exceeds 5 evidence excerpts per finding and has no severity disagreement or unresolved-credential finding, so the `<details>` expand, disagreement note, and unresolved-credential note are covered by synthetic tests only; the dashboard does not yet surface canonical ids, groups, lifecycle, or disposition (Phase 8); the `/tmp` 512 MB tmpfs quirk from Phases 2–4 still applies (tests set `VULNORA_MIN_TMP_MB=10` where needed).
 - **Corrected baselines going forward:** vulnerable **51 (5/21/21/4)**, clean **0**, tests **330 passed** (was 243 before Phase 5).
+- **Phase 7 — COMPLETE.** Implemented and validated 2026-12-01 on branch `feature/risk-engine`; implementation authorized by the user after approval of the Stage 1 audit (`~/workspace/phase7-stage1-audit-report.md`). Not committed/pushed, no PR, main untouched — user approval still required for those. Actual results:
+  - Tests: **540 passed, 0 failed** (`pytest tests/ -q`, 437 pre-existing + 103 new: 80 in `tests/test_risk.py`, 19 in `tests/test_risk_integration.py`, 4 in `tests/test_server_phase7.py`).
+  - Independent review (2026-12-01, same branch, no commit/push): 5 defects found and fixed — secret-in-source reachability was `proven` (D1); any `VULNORA-NEXTJS-003` finding was treated as a browser-exposed service-role credential (D2); the CVE-2026-75604 verdict recorded `app-router-only` evidence unconditionally (D3); Trivy paired scores with the other CVSS version's vector (D4) and emitted empty per-authority entries (D5). Each fix has regression tests verified failing before / passing after. Net effect on the fixture: risk bands 9 critical / 17 high → **8 critical / 18 high** (anon-key finding 80.0 critical → 70.0 high); all other claimed results unchanged. One open item, reported not fixed: a real partial scan (trivy binary moved aside) drops corroborated findings by exactly 5 points on the confidence factor (CVE-2026-75604 50.0 high → 45.0 medium), contradicting the documented "coverage changes no score" guarantee — the engine cannot recover the lost corroboration without inventing it, so this needs a model decision, not a code patch.
+  - Vulnerable fixture: **51 findings (5/21/21/4)**, clean fixture: **0 findings** — identical warm and `--no-cache` (finding IDs, risk and remediation content, timestamp-normalised). CVE-2026-75604 live: severity critical, risk 50.0 (high), applicability `not_applicable_in_config`, reachability `unproven`.
+  - Cache format **2 → 3** (parse-time CVSS provenance fields only; risk is post-merge and never cached). Server migration step 11 (fresh + hand-built v10 DBs verified on temp DBs only; live `server/data/vulnora.db` still at schema v8).
+  - Known limitations: no call-graph (dependency reachability always unproven); no deployment/hosting/network metadata (dependency exposure always unknown); dashboard list views do not yet show risk bands (Phase 8).
+- **Corrected baselines going forward:** vulnerable **51 (5/21/21/4)**, clean **0**, tests **540 passed** (was 437 before Phase 7).
 
 ## Phase 0 baselines (measured 2026-11-30, this audit)
 
@@ -679,26 +686,99 @@ still at schema v8 (steps 9+10 apply on next server start).
 **Depends on:** Phase 5. **Blocks:** Phase 7 (risk scoring uses
 remediation availability as a factor).
 
-## Phase 7 — Risk engine
+## Phase 7 — Risk engine — COMPLETE 2026-12-01
 
 **Goal:** separate severity, applicability, reachability, and
 confidence as first-class data — stop relying on prose.
 
-**Files:** `normalize.py` (new `applicability`, `reachability`
-fields — fixes A7), `scanners.py` (CVSS provenance), new risk
-module, `report.py`, dashboard.
+**Files:** new `cli/vulnora_cli/risk.py` (engine, `risk-model-v1`),
+new `docs/RISK-MODEL.md`; `normalize.py` (Finding gains
+`cvss_vector` / `cvss_version` / `cvss_by_authority` /
+`cvss_disagreement` / `cvss_disagreement_amount` / `cve_aliases` /
+`risk`); `scanners.py` (Trivy `_cvss` now preserves vectors and
+versions; OSV `severity[]` array now read); `discovery.py`
+(`has_pages_dir` / `pages_files` / `next_config_present` /
+`app_router_only`, re-derived live); `history.py` (risk stored on
+the record, carried back to resolved findings);
+`__main__.py` (engine wired post-merge, pre-`apply_scan`);
+`store.py` (`summary.by_risk_band`); `cache.py` (format 2 → 3);
+`report.py` (Risk column + risk/CVSS blocks); `server/db.py`
+(migration step 11: `findings.risk_score` / `risk_band`);
+`web/src/api.ts` + `web/src/pages/FindingDetail.tsx` (structured
+risk + CVSS provenance from real backend data).
 
-**Work:**
-- Schema: `applicability` (applicable / not-applicable-in-config /
-  unknown), `reachability` (proven / unproven / unreachable),
-  `confidence` (already present) as structured fields with
-  evidence, not prose. Migrate the VALIDATION.md CVE-2026-75604
-  verdict into this model.
-- Scoring: risk = f(severity, applicability, reachability,
-  confidence, exposure) — documented, deterministic, no LLM.
-- Reachability v1: dependency reachability stays "unproven"
-  unless a call-graph/static check proves use; do not claim
-  otherwise.
+**What was built:**
+- Deterministic additive model, documented in `docs/RISK-MODEL.md`:
+  score = severity base (critical 100 / high 75 / medium 50 / low 25
+  / info 5) + applicability (applicable 0 / unknown −5 /
+  not-applicable-in-config −40) + reachability (proven 0 / unproven
+  −10 / unreachable −50) + confidence (verified 0 / corroborated 0 /
+  single-source −5 / hypothesis −15) + exposure (high +10 / medium +5
+  / low 0 / unknown 0), clamped 0–100; bands critical ≥75 / high ≥50
+  / medium ≥25 / low ≥10 / minimal <10. Every contribution is stored
+  on the assessment, so the score is reproducible by hand. No LLM,
+  no AI-generated scores, no exploitation, no call-graph scanner.
+- Applicability (`applicable / not_applicable_in_config / unknown`)
+  with evidence; reachability (`proven / unproven / unreachable`)
+  proven only by positive evidence — dependency reachability stays
+  `unproven` (no call-graph exists) and `unreachable` is never
+  assigned; confidence stays categorical with evidence (never a
+  percentage, never overwriting `Finding.confidence`); exposure from
+  evidence already available only (browser-exposed credential,
+  unauthenticated endpoint, RLS disabled; RLS 002/003 are inert and
+  not double-counted; unknown is unknown, never low).
+- CVE-2026-75604 migrated from VALIDATION.md §2 into the structured
+  model (VALIDATION.md §10.4): **decision — re-derive live.** The
+  verdict is applied only when live discovery confirms no `pages/`
+  directory; without discovery, or with a `pages/` dir, applicability
+  stays `unknown` and the verdict is never applied from prose alone.
+  Live result: applicability `not_applicable_in_config`, reachability
+  `unproven`, risk **50.0 (high)**, severity kept **critical**.
+  Sibling verdicts GHSA-2464/2xp9 were deliberately not migrated to
+  `unreachable` (ad-hoc grep evidence is not proof).
+- CVSS provenance preserved per authority (score, version parsed
+  from the vector, vector string); OSV numeric score still never
+  invented; structured `cvss_disagreement` (spread ≥ 1.0) — the
+  fixture's 10 findings with |GHSA − NVD| ≥ 1.0 are visible as data.
+  All CVE aliases kept (`cve_aliases`); all CWE ids kept (`cwes`).
+- Coverage: a partial scan never resolves a finding or marks anything
+  safe, and never changes severity, applicability, reachability or
+  exposure; the one factor it can move is confidence (a finding that
+  would have been corroborated by the failed scanner is scored
+  single-source instead — a drop bounded to 5 points, always disclosed
+  via `coverage_limited` + limitation + contributions; D6, decided
+  2026-12-01, narrowing the earlier "never lowers risk" guarantee,
+  which was false end-to-end: Trivy unavailable dropped CVE-2026-75604
+  from 50.0 high to 45.0 medium); unknowns never make a finding
+  artificially low-risk (a critical with every factor unknown still
+  scores 80.0, critical). Risk is computed post-merge
+  (one record per canonical finding; the merge resets member risk),
+  never cached, stored on the history record, and never changes
+  identity, lifecycle, disposition, remediation state, or aliases.
+  Cache format 2 → 3 for the parse-time CVSS fields only (a stale v2
+  entry cannot recompute a vector string); two existing pinned tests
+  were updated to 3 with the reason recorded. Server step 11 adds
+  queryable `risk_score`/`risk_band` columns; the full assessment
+  flows through `data_json` in existing API responses. Older server
+  tests asserting the migration list `[1..10]` were updated to
+  `[1..11]` (the legitimate consequence of adding a step).
+
+**Measured results (2026-12-01):** full suite **540 passed, 0
+failed** (`pytest tests/ -q`, 437 pre-existing + 103 new: 80 in
+`tests/test_risk.py`, 19 in `tests/test_risk_integration.py`, 4 in
+`tests/test_server_phase7.py`). Vulnerable fixture **51 (5/21/21/4)**,
+clean **0**; warm == `--no-cache` finding IDs, risk and remediation
+content (timestamp-normalised); dashboard builds (`tsc -b && vite
+build`, 39 modules). Live CVE-2026-75604 finding: severity critical,
+risk 50.0 (high), applicability `not_applicable_in_config`,
+reachability `unproven`, `cvss_vector` present, `cvss_version` 3.1.
+Known limitations: no call-graph or runtime evidence (dependency
+reachability always unproven); no deployment/hosting/network metadata
+(dependency exposure always unknown); OSV fixed versions can still
+arrive comma-joined in one list entry (pre-existing wart, unchanged);
+the dashboard does not surface risk bands in list views (Phase 8);
+live `server/data/vulnora.db` still at schema v8 (steps 9, 10 and 11
+apply on next server start).
 
 **Depends on:** Phases 4–6. **Blocks:** Phase 8 (dashboard
 visualises risk, not raw severity).

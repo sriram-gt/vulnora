@@ -64,6 +64,14 @@ def save_assessment(project: Path, discovery: Discovery, findings: list[Finding]
                                   if s in (f.sources or [f.source_scanner]))
                            for s in sorted({s for f in findings
                                            for s in (f.sources or [f.source_scanner])})},
+            # Phase 7 (additive): count by risk band. Findings without
+            # a risk assessment (pre-Phase-7 assessments, or a finding
+            # the engine did not see) count under "unassessed", never
+            # silently as low risk.
+            "by_risk_band": {b: sum(1 for f in findings
+                                    if (f.risk.band if f.risk else "unassessed") == b)
+                             for b in ("critical", "high", "medium", "low",
+                                       "minimal", "unassessed")},
         },
     }
     # Phase 2 (additive only — the scanner_status strings above are the

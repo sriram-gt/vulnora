@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .privacy import _is_safe_provenance_url, redact_finding_dict
 from .remediation import UNTESTED_SNIPPET_NOTE
+from .risk import RISK_MODEL_VERSION as _RISK_MODEL_LABEL
 
 # Phase 5 Stage 8 (PD-12, §4.4a): presentation-only evidence limit.
 # The stored finding / assessment JSON always carries the complete
@@ -255,6 +256,87 @@ def _remediation_html(f: dict) -> str:
     return "".join(parts)
 
 
+def _risk_html(f: dict) -> str:
+    """Structured risk (Phase 7), when the finding carries one: score
+    + band (kept separate from severity — a critical severity with a
+    lower risk is shown as both, never collapsed), applicability,
+    reachability, confidence, exposure, the explanation, and any
+    limitations. Display only — nothing here changes stored data.
+    Findings from pre-Phase-7 assessments carry no risk and show the
+    honest fallback instead of a fabricated score."""
+    risk = f.get("risk") or {}
+    if not risk:
+        return ("<p><i>Risk not assessed — this assessment predates the "
+                "Phase 7 risk engine. Severity above is the "
+                "vulnerability's severity, not a risk score.</i></p>")
+    app = risk.get("applicability") or {}
+    reach = risk.get("reachability") or {}
+    conf = risk.get("confidence") or {}
+    expo = risk.get("exposure") or {}
+    parts = ['<div class="risk">']
+    parts.append(f"<p><b>Risk: {html.escape(str(risk.get('score', '')))} "
+                 f"({html.escape(str(risk.get('band', '')))})</b> — "
+                 f"severity {html.escape(f.get('severity', ''))} is shown "
+                 f"separately and is unchanged by risk.</p>")
+    parts.append(f"<p>Applicability: <b>{html.escape(str(app.get('status', '')))}</b>"
+                 + (f" — {html.escape(app['explanation'])}" if app.get("explanation") else "")
+                 + "</p>")
+    parts.append(f"<p>Reachability: <b>{html.escape(str(reach.get('status', '')))}</b>"
+                 + (f" ({html.escape(reach['method'])})" if reach.get("method") else "")
+                 + (f" — {html.escape(reach['explanation'])}" if reach.get("explanation") else "")
+                 + "</p>")
+    parts.append(f"<p>Confidence: <b>{html.escape(str(conf.get('level', '')))}</b>"
+                 + (f" — {html.escape(conf['note'])}" if conf.get("note") else "")
+                 + "</p>")
+    parts.append(f"<p>Exposure: <b>{html.escape(str(expo.get('level', '')))}</b>"
+                 + (f" — {html.escape(expo['explanation'])}" if expo.get("explanation") else "")
+                 + "</p>")
+    if risk.get("explanation"):
+        parts.append(f"<p>{html.escape(risk['explanation'])}</p>")
+    for lim in risk.get("limitations") or []:
+        parts.append(f"<p><i>Limitation: {html.escape(lim)}</i></p>")
+    if risk.get("coverage_limited"):
+        parts.append("<p><i>Partial scan — coverage was limited; "
+                     "corroboration from the failed scanners is "
+                     "unavailable, so risk may be up to 5 points lower "
+                     "than on a full-coverage scan. Severity, "
+                     "applicability, reachability and exposure are "
+                     "unaffected.</i></p>")
+    parts.append(f"<p>Risk model: {html.escape(str(risk.get('model_version', '')))}"
+                 + (f" · assessed {html.escape(risk['computed_at'])}" if risk.get("computed_at") else "")
+                 + "</p>")
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def _cvss_html(f: dict) -> str:
+    """CVSS provenance (Phase 7): per-authority scores with versions
+    and vectors, plus the structured disagreement flag. A finding with
+    no numeric CVSS says so — a missing score is unavailable, never
+    invented."""
+    by_auth = f.get("cvss_by_authority") or {}
+    if not by_auth and f.get("cvss_score") is None and not f.get("cvss_vector"):
+        return "<p><i>No CVSS score recorded for this finding.</i></p>"
+    items = []
+    for auth in sorted(by_auth):
+        entry = by_auth[auth] or {}
+        score = entry.get("score")
+        bits = [f"{html.escape(auth)}: "
+                + (f"{score}" if score is not None else "no numeric score")]
+        if entry.get("version"):
+            bits.append(f"CVSS {html.escape(str(entry['version']))}")
+        if entry.get("vector"):
+            bits.append(f"<code>{html.escape(entry['vector'])}</code>")
+        items.append("<li>" + " · ".join(bits) + "</li>")
+    out = "<p><b>CVSS provenance:</b></p><ul>" + "".join(items) + "</ul>"
+    if f.get("cvss_disagreement"):
+        out += (f"<p><i>CVSS disagreement: sources differ by "
+                f"{html.escape(str(f.get('cvss_disagreement_amount')))} "
+                f"points — display severity follows the highest-authority "
+                f"score.</i></p>")
+    return out
+
+
 def render_html(assessment: dict) -> str:
     # Defence-in-depth: re-redact before rendering (html.escape alone
     # does not remove a secret — it only escapes it).
@@ -264,23 +346,30 @@ def render_html(assessment: dict) -> str:
     rows = ""
     for f in assessment["findings"]:
         ev = _evidence_html(f.get("evidence", []))
+        risk = f.get("risk") or {}
+        risk_cell = (f"{html.escape(str(risk.get('score', '')))} "
+                     f"({html.escape(str(risk.get('band', '')))})"
+                     if risk else "not assessed")
         rows += (f"<tr><td><span class='sev-{f['severity']}'>{f['severity']}</span></td>"
+                 f"<td>{risk_cell}</td>"
                  f"<td>{html.escape(f['title'])}</td><td>{html.escape(f['category'])}</td>"
                  f"<td>{html.escape(f['source_scanner'])} / {html.escape(f['rule_id'])}</td>"
                  f"<td>{html.escape(f.get('cwe') or f.get('cve') or '')}</td>"
                  f"<td>{html.escape(f['confidence'])} · {html.escape(f['provenance'])}</td>"
-                 f"<td>{ev}{_finding_notes(f, groups_by_id)}<p>{html.escape(f.get('remediation',''))}</p>{_remediation_html(f)}</td></tr>")
+                 f"<td>{ev}{_finding_notes(f, groups_by_id)}{_risk_html(f)}{_cvss_html(f)}<p>{html.escape(f.get('remediation',''))}</p>{_remediation_html(f)}</td></tr>")
     scanners = ", ".join(f"{k}: {v}" for k, v in assessment.get("scanner_status", {}).items())
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>Vulnora report — {html.escape(assessment['project_name'])}</title>
-<style>body{{background:#05060a;color:#e5e7eb;font-family:system-ui,sans-serif;margin:40px}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #1f2937;padding:8px;text-align:left;vertical-align:top}}th{{background:#0f172a}} .sev-critical{{color:#f87171}} .sev-high{{color:#fb923c}} .sev-medium{{color:#facc15}} .sev-low{{color:#60a5fa}} .sev-info{{color:#9ca3af}} a{{color:#38bdf8}} .remediation{{border-left:3px solid #38bdf8;padding-left:12px;margin-top:8px}} .remediation pre{{background:#0f172a;padding:8px;overflow-x:auto;white-space:pre-wrap}}</style></head>
+<style>body{{background:#05060a;color:#e5e7eb;font-family:system-ui,sans-serif;margin:40px}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #1f2937;padding:8px;text-align:left;vertical-align:top}}th{{background:#0f172a}} .sev-critical{{color:#f87171}} .sev-high{{color:#fb923c}} .sev-medium{{color:#facc15}} .sev-low{{color:#60a5fa}} .sev-info{{color:#9ca3af}} a{{color:#38bdf8}} .remediation{{border-left:3px solid #38bdf8;padding-left:12px;margin-top:8px}} .remediation pre{{background:#0f172a;padding:8px;overflow-x:auto;white-space:pre-wrap}} .risk{{border-left:3px solid #a78bfa;padding-left:12px;margin-top:8px}}</style></head>
 <body><h1>Vulnora — {html.escape(assessment['project_name'])}</h1>
 <p>Assessment <code>{assessment['id']}</code> · {assessment['created_at']} · target {html.escape(assessment['target'])}</p>
 <p>Total findings: <b>{s['total']}</b> — {html.escape(json.dumps(s['by_severity']))}</p>
+<p>By risk band: {html.escape(json.dumps(s.get('by_risk_band', {})))}</p>
 <p>Scanners: {html.escape(scanners)}</p>
 <p><b>Warning: Scanner isolation is NOT implemented in this prototype. Do not scan arbitrary untrusted repositories.</b></p>
 <p><i>Findings come from real scanner runs or labelled Vulnora checks. Absence of findings is not a security certification.</i></p>
 <p><i>How to read severity: severity is the vulnerability&rsquo;s severity (GHSA/CVSS where available), not proof it is exploitable in this application. Dependency findings mean the installed version is in the affected range; their reachability in this application is unproven unless app code is shown calling the vulnerable function. A critical dependency finding is therefore not a confirmed exploitable vulnerability. Confidence is about the evidence for the finding, not about exploitability.</i></p>
+<p><i>How to read risk: risk is a separate deterministic score (model {html.escape(_RISK_MODEL_LABEL)}) combining severity, applicability in this scanned configuration, reachability, confidence and exposure. Risk never replaces severity — both are shown — and a low or unknown risk is never a claim that a finding is safe or not exploitable.</i></p>
 <p><i>Vulnora recommends fixes; it does not apply patches, modify code, or upgrade dependencies. Every recommendation in this report must be reviewed and applied by a human.</i></p>
-<table><tr><th>Severity</th><th>Title</th><th>Category</th><th>Source</th><th>CWE/CVE</th><th>Confidence · Provenance</th><th>Evidence &amp; remediation</th></tr>{rows or '<tr><td colspan=7>No findings.</td></tr>'}</table>
+<table><tr><th>Severity</th><th>Risk</th><th>Title</th><th>Category</th><th>Source</th><th>CWE/CVE</th><th>Confidence · Provenance</th><th>Evidence &amp; remediation</th></tr>{rows or '<tr><td colspan=8>No findings.</td></tr>'}</table>
 {_groups_html(assessment)}
 </body></html>"""

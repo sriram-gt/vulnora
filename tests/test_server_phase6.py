@@ -249,7 +249,7 @@ def test_step10_fresh_db(tmp_path):
     try:
         assert [r[0] for r in conn.execute(
             "SELECT version FROM schema_version ORDER BY version")] == \
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         cols = {r[1]: r for r in conn.execute(
             "PRAGMA table_info(finding_history)")}
         assert "remediation_state" in cols
@@ -268,7 +268,7 @@ def test_step10_fresh_db(tmp_path):
     try:
         assert [r[0] for r in conn.execute(
             "SELECT version FROM schema_version ORDER BY version")] == \
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     finally:
         conn.close()
 
@@ -340,7 +340,7 @@ def test_step10_hand_built_v9_db(monkeypatch, tmp_path):
     try:
         assert [r[0] for r in conn.execute(
             "SELECT version FROM schema_version ORDER BY version")] == \
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         row = conn.execute(
             "SELECT * FROM finding_history WHERE project_id=? AND finding_id=?",
             (pid, "0123456789abcdef")).fetchone()
@@ -367,7 +367,7 @@ def test_step10_hand_built_v9_db(monkeypatch, tmp_path):
         assert tuple(row) == ("not_started", "[]")
         assert [r[0] for r in conn.execute(
             "SELECT version FROM schema_version ORDER BY version")] == \
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     finally:
         conn.close()
 

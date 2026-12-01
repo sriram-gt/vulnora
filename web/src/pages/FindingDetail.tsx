@@ -196,6 +196,53 @@ export default function FindingDetail() {
         )}
       </div>
       <p className="text-slate-300 mt-4">{f.description}</p>
+      <h2 className="font-semibold mt-6 mb-2">Risk assessment</h2>
+      {f.risk ? (
+        <div className="rounded-xl border border-violet-800 bg-violet-950/30 p-4 text-sm space-y-2">
+          <p className="text-slate-100">
+            Risk: <b>{f.risk.score} ({f.risk.band})</b>
+            <span className="text-slate-400"> — severity {f.severity} is shown separately and is unchanged by risk.</span>
+          </p>
+          <dl className="grid grid-cols-2 gap-3">
+            <div><dt className="text-slate-500">Applicability</dt><dd className="text-slate-200">{f.risk.applicability.status}{f.risk.applicability.explanation ? ` — ${f.risk.applicability.explanation}` : ""}</dd></div>
+            <div><dt className="text-slate-500">Reachability</dt><dd className="text-slate-200">{f.risk.reachability.status}{f.risk.reachability.method ? ` (${f.risk.reachability.method})` : ""}{f.risk.reachability.explanation ? ` — ${f.risk.reachability.explanation}` : ""}</dd></div>
+            <div><dt className="text-slate-500">Confidence</dt><dd className="text-slate-200">{f.risk.confidence.level}{f.risk.confidence.note ? ` — ${f.risk.confidence.note}` : ""}</dd></div>
+            <div><dt className="text-slate-500">Exposure</dt><dd className="text-slate-200">{f.risk.exposure.level}{f.risk.exposure.explanation ? ` — ${f.risk.exposure.explanation}` : ""}</dd></div>
+          </dl>
+          {f.risk.explanation && <p className="text-slate-300">{f.risk.explanation}</p>}
+          {(f.risk.limitations?.length ?? 0) > 0 && (
+            <ul className="list-disc list-inside text-slate-400 text-xs space-y-1">
+              {f.risk.limitations!.map((l, i) => <li key={i}>Limitation: {l}</li>)}
+            </ul>
+          )}
+          {f.risk.coverage_limited && <p className="text-amber-300 text-xs">Partial scan — coverage was limited; corroboration from the failed scanners is unavailable, so risk may be up to 5 points lower than on a full-coverage scan. Severity, applicability, reachability and exposure are unaffected.</p>}
+          <p className="text-slate-500 text-xs">Risk model: {f.risk.model_version}{f.risk.computed_at ? ` · assessed ${f.risk.computed_at}` : ""}. A low or unknown risk is never a claim that this finding is safe or not exploitable.</p>
+        </div>
+      ) : (
+        <p className="text-slate-400 text-sm">Risk not assessed — this assessment predates the Phase 7 risk engine. Severity above is the vulnerability&rsquo;s severity, not a risk score.</p>
+      )}
+      <h2 className="font-semibold mt-6 mb-2">CVSS provenance</h2>
+      {f.cvss_score != null || f.cvss_vector || Object.keys(f.cvss_by_authority ?? {}).length > 0 ? (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-sm space-y-1">
+          {Object.keys(f.cvss_by_authority ?? {}).length > 0 ? (
+            Object.entries(f.cvss_by_authority!).sort(([a], [b]) => a.localeCompare(b)).map(([auth, e]) => (
+              <p key={auth} className="text-slate-300">
+                {auth}: {e.score != null ? e.score : "no numeric score"}
+                {e.version ? ` · CVSS ${e.version}` : ""}
+                {e.vector ? <code className="text-sky-300 break-all"> · {e.vector}</code> : ""}
+              </p>
+            ))
+          ) : (
+            <p className="text-slate-300">Score: {f.cvss_score}{f.cvss_source ? ` (${f.cvss_source})` : ""}{f.cvss_version ? ` · CVSS ${f.cvss_version}` : ""}{f.cvss_vector ? <code className="text-sky-300 break-all"> · {f.cvss_vector}</code> : ""}</p>
+          )}
+          {f.nvd_score != null && <p className="text-slate-400 text-xs">NVD score: {f.nvd_score}</p>}
+          {f.cvss_disagreement && (
+            <p className="text-amber-300 text-xs">CVSS disagreement: sources differ by {f.cvss_disagreement_amount} points — display severity follows the highest-authority score.</p>
+          )}
+        </div>
+      ) : (
+        <p className="text-slate-400 text-sm">No CVSS score recorded for this finding.</p>
+      )}
       <dl className="grid grid-cols-2 gap-3 mt-6 text-sm">
         <div><dt className="text-slate-500">Category</dt><dd>{f.category}</dd></div>
         <div><dt className="text-slate-500">Source</dt><dd>{f.source_scanner} / {f.rule_id}</dd></div>
