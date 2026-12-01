@@ -23,7 +23,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -33,12 +33,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db as store
 from schemas import ScanRequest
 from vulnora_cli.history import (
+    REMEDIATION_STATES,
+    InvalidRemediationTransition,
     acquire_history_lock,
     compute_checksum,
     load_history,
     project_id_for,
     resolve_canonical_id,
     save_history,
+    transition_remediation_state,
 )
 from vulnora_cli.normalize import Finding
 from vulnora_cli.privacy import redact_text
@@ -284,6 +287,181 @@ def patch_finding_status(aid: str, fid: str, payload: dict):
     # resolved (PD-14, §8).
     response = {"assessment_id": aid, "finding_id": canonical_id, "status": status,
                 "disposition": status, "disposition_updated_at": disposition_updated_at,
+                "project_id": recomputed_pid}
+    if canonical_id != fid:
+        response["resolved_from"] = fid
+    return response
+
+
+@app.patch("/api/assessments/{aid}/findings/{fid}/remediation-state")
+async def patch_finding_remediation_state(aid: str, fid: str, request: Request):
+    """PATCH a finding's human remediation state (Phase 6 Stage 7).
+
+    Same step order as PATCH .../status: (0) validate the project
+    path and identity BEFORE touching history; (1) acquire the stable
+    project lock; (2) write the authoritative `.vulnora/history.json`
+    first; (3) only on success, update the SQLite projection; (4)
+    only on success of both, return 200. The lock is never held
+    across the HTTP response.
+
+    Body: {"state": "<state>", "note": "<optional string>"}. Unknown
+    state values and malformed bodies are 400; an invalid transition
+    is 409 {"error": "invalid_remediation_transition", "allowed":
+    [...]}; a same-state request is a 200 no-op (no history event
+    appended). An old member id resolves through the alias map to the
+    canonical finding — the state lands on the canonical record and
+    the response is 200 with ``finding_id`` = the canonical id and
+    ``resolved_from`` naming the old id (present only when an alias
+    was resolved). 404 only if neither the old id nor any canonical
+    id exists. Remediation state and finding resolution are distinct:
+    this endpoint never resolves (or un-resolves) a finding, and a
+    rescan never overwrites the state written here."""
+    if not _AID12_RE.match(aid or "") or not _FID16_RE.match(fid or ""):
+        raise HTTPException(400, "invalid id")
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(400, "malformed body")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "malformed body")
+    state = payload.get("state")
+    if state not in REMEDIATION_STATES:
+        raise HTTPException(400, "invalid remediation state")
+    note = payload.get("note")
+    if note is not None and not isinstance(note, str):
+        raise HTTPException(400, "invalid note")
+    data = store.get_assessment(aid)
+    if not data:
+        raise HTTPException(404, "assessment not found")
+    project_raw = data.get("project")
+    if not project_raw:
+        return JSONResponse(content={"error": "disposition_store_unavailable",
+                                          "detail": "assessment has no project path"}, status_code=503)
+    project_path = Path(str(project_raw))
+    if not project_path.is_dir():
+        return JSONResponse(content={"error": "disposition_store_unavailable",
+                                          "detail": "project directory absent"}, status_code=503)
+    # Step 0: path confinement (same validator as POST /api/scans).
+    try:
+        target = _check_target(str(project_path))
+    except HTTPException:
+        return JSONResponse(content={"error": "project_path_not_permitted"}, status_code=403)
+    expected_pid = (data.get("project_id")
+                    or store.get_assessment_project_id(aid)
+                    or project_id_for(target))
+    recomputed_pid = project_id_for(target)
+    if recomputed_pid != expected_pid:
+        return JSONResponse(content={"error": "project_identity_mismatch",
+                                          "detail": "recomputed project_id does not match "
+                                                    "the assessment record"}, status_code=409)
+    remediation_state: str | None = None
+    remediation_state_updated_at: str | None = None
+    canonical_id = fid
+    changed = False
+    try:
+        # Steps 1-3 under the stable project lock.
+        with acquire_history_lock(target):
+            history, load_status = load_history(target)
+            if history is None:
+                return JSONResponse(content={"error": "disposition_store_unavailable",
+                                  "detail": f"history.json {load_status}"},
+                                  status_code=503)
+            if history.get("project_id") and history["project_id"] != recomputed_pid:
+                return JSONResponse(content={
+                    "error": "project_identity_mismatch",
+                    "detail": "history.json belongs to a different project identity"},
+                    status_code=409)
+            # Resolve the addressed id through the alias map
+            # (history.json first, then the server alias table) to
+            # the canonical id; the state lives on the canonical record.
+            canonical_id = resolve_canonical_id(history, fid)
+            if canonical_id == fid:
+                try:
+                    alias_conn = store.connect()
+                    try:
+                        canonical_id = store.resolve_alias(
+                            alias_conn, recomputed_pid, fid)
+                    finally:
+                        alias_conn.close()
+                except Exception:
+                    canonical_id = fid
+            record = (history.get("findings") or {}).get(canonical_id)
+            if record is None and canonical_id != fid:
+                record = (history.get("findings") or {}).get(fid)
+                if record is not None:
+                    canonical_id = fid
+            if record is None:
+                return JSONResponse(content={"error": "finding not found in history"}, status_code=404)
+            current = record.get("remediation_state") or "not_started"
+            if current == state:
+                # Same-state PATCH is a 200 no-op: no write, no event.
+                remediation_state = current
+                remediation_state_updated_at = record.get(
+                    "remediation_state_updated_at")
+                changed = False
+            else:
+                try:
+                    # F-R3 (review): pass the ALREADY-RESOLVED canonical
+                    # id, not the raw addressed id. transition_*
+                    # re-resolves through history.json's id_aliases
+                    # only; when the alias lives only in the server
+                    # alias table (history.json lost it, e.g. after a
+                    # corrupt-history rebuild) the raw id would resolve
+                    # to the superseded member record — which exists in
+                    # history.json — and the state would be written
+                    # there, silently, instead of on the canonical
+                    # record. The handler resolved canonical_id above
+                    # (history aliases, then the DB alias table), and
+                    # verified the record exists, so it is authoritative
+                    # here. The status PATCH does not have this bug: it
+                    # mutates the resolved record directly.
+                    canonical_id, record, changed = \
+                        transition_remediation_state(
+                            history, canonical_id, state, note=note,
+                            assessment_id=aid)
+                except InvalidRemediationTransition as exc:
+                    return JSONResponse(content={
+                        "error": "invalid_remediation_transition",
+                        "detail": str(exc),
+                        "allowed": exc.allowed,
+                        "current": exc.current}, status_code=409)
+                # Step 2: authoritative store first (atomic temp+os.replace).
+                save_history(target, history)
+                checksum = history.get("checksum") or compute_checksum(
+                    history.get("findings") or {})
+                remediation_state = record["remediation_state"]
+                remediation_state_updated_at = record.get(
+                    "remediation_state_updated_at")
+                # Step 3: only on success, update the projection.
+                try:
+                    conn = store.connect()
+                    try:
+                        with conn:
+                            store.write_history_projection(
+                                conn, recomputed_pid, history, checksum)
+                            store._sync_aliases(
+                                conn, recomputed_pid,
+                                history.get("id_aliases") or {})
+                    finally:
+                        conn.close()
+                except Exception as exc:
+                    logger.exception("PATCH %s/%s remediation-state: SQLite projection "
+                                     "update failed after committed history.json write",
+                                     aid, fid)
+                    return JSONResponse(content={
+                        "error": "projection_update_failed",
+                        "detail": f"authoritative remediation state is {state!r}; "
+                                  f"projection update failed: {exc}"}, status_code=500)
+    except OSError as exc:
+        # Authoritative store failure (I/O, lock): SQLite untouched,
+        # remediation state unchanged, never report success.
+        return JSONResponse(content={"error": "disposition_store_unavailable",
+                                          "detail": str(exc)}, status_code=503)
+    # Step 4: only on success of both (or a same-state no-op, which
+    # wrote nothing and reports the current state).
+    response = {"assessment_id": aid, "finding_id": canonical_id,
+                "remediation_state": remediation_state,
+                "remediation_state_updated_at": remediation_state_updated_at,
                 "project_id": recomputed_pid}
     if canonical_id != fid:
         response["resolved_from"] = fid

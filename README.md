@@ -260,6 +260,56 @@ sources, and the full evidence union, and the per-scanner raw counts
 are unchanged. A finding that disappears from the total because it
 merged is still recoverable in full from `merged_from`.
 
+## Remediation intelligence
+
+Every finding now carries a structured remediation
+(`remediation_detail`), computed after the canonical merge from the
+union of member evidence — one remediation per underlying issue,
+never conflicting duplicates from several scanners.
+
+- **Dependency findings** name the exact package, ecosystem (npm),
+  lockfile-confirmed installed version, and the smallest appropriate
+  safe upgrade among the fixed versions recorded in the scan, with
+  the declared constraint and its compatibility status. Examples
+  from the vulnerable fixture: CVE-2025-29927 → upgrade `next`
+  14.0.0 to **14.2.25** (verified); CVE-2026-119348 → **15.5.29**
+  (partially verified — a major upgrade, compatibility unproven),
+  not the display maximum 16.4.5. No fixed version is ever invented;
+  findings without one say so explicitly (`no_known_fix`).
+- **Verification** is a structured state, not a claim:
+  `verified` (authoritative fix + cross-source agreement +
+  lockfile-confirmed installed version + compatible upgrade),
+  `partially_verified`, `unverified`, `no_known_fix`,
+  `not_applicable`. Configuration findings can reach at most
+  `partially_verified` — a templated suggestion is never promoted to
+  verified. Every remediation carries provenance (source, advisory
+  id, URL, verification timestamp, version info). A best-effort npm
+  registry check answers only "does this version exist" and never
+  changes the verification state.
+- **Configuration / application findings** get rule-specific
+  guidance with the affected file and line: each RLS finding gets
+  its own remediation (enable RLS vs tighten a permissive predicate
+  vs add `WITH CHECK`); service-role exposure gets rotation +
+  server-side handling; the anon key is public by design, so its
+  remediation says so and makes RLS the fix. Suggested patches come
+  only from canonical patterns or file content actually read at scan
+  time, are always labelled untested, and are never applied by
+  Vulnora.
+- **Remediation state** (`not_started / in_progress / completed /
+  dismissed / reopened`) is tracked per canonical finding across
+  scans in `history.json` and the server projection. It survives
+  rescans, is never overwritten by a recommendation refresh, and is
+  distinct from finding resolution: a finding disappearing does not
+  complete its remediation, and marking a remediation completed does
+  not resolve the finding. A completed remediation whose finding
+  reappears under complete coverage is reopened explicitly. Change
+  it with `vulnora history remediation-state --project <path>
+  --finding <id> --state <value>`, with PATCH
+  `/api/assessments/{aid}/findings/{fid}/remediation-state`, or from
+  the dashboard FindingDetail page. The HTML report and FindingDetail
+  show the remediation, its verification, versions, provenance,
+  patch, limitations, and current state.
+
 ## Verified results
 
 Scanned 2026-12-01, after Phase 5:
@@ -288,13 +338,13 @@ Full audit tables, the per-critical deep dives, and the before/after results are
 vulnora/
   cli/vulnora_cli/   CLI: discovery, scanner runners, Vulnora checks,
                      normalisation, privacy, report, store, history,
-                     incremental state
+                     incremental state, remediation intelligence
   server/            FastAPI backend over SQLite (loopback only)
   web/               React + TypeScript + Vite + Tailwind dashboard
   rules/             Vulnora-owned Semgrep rules only
                      (never Semgrep registry rules — see VALIDATION.md)
   fixtures/          Seeded vulnerable and clean Next.js + Supabase samples
-  tests/             pytest — 226 tests
+  tests/             pytest — 437 tests (Phase 6 complete, 2026-12-01)
   PLAN.md            Plan, acceptance criteria, and deferred list
   VALIDATION.md      Validation & hardening report (§1–§10)
   PLAN-PHASES.md     Phased plan (Phases 0–10) with measured results
