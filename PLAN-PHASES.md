@@ -603,23 +603,78 @@ no information lost in a merge.
 **Depends on:** Phases 1, 4 (needs stable finding identity).
 **Blocks:** Phases 6–7 (remediation and risk need clean groups).
 
-## Phase 6 — Remediation intelligence
+## Phase 6 — Remediation intelligence — COMPLETE 2026-12-01
 
 **Goal:** findings come with verified, applicable fixes — never a
 generic "upgrade and re-scan".
 
-**Files:** `normalize.py` (remediation fields), `checks_*` (check-
-specific remediation), new remediation module, `report.py`,
-dashboard FindingDetail.
+**Files:** new `cli/vulnora_cli/remediation.py` (engine), `normalize.py`
+(`remediation_detail`, `remediation_state` fields), `history.py`
+(state machine + overlay), `__main__.py` (engine wiring,
+`history remediation-state` command), `privacy.py` (allowlisted
+advisory-URL pass-through), `report.py` (structured remediation
+block), `server/db.py` (migration step 10), `server/app.py` (PATCH
+remediation-state), `web/src/api.ts` + `web/src/pages/FindingDetail.tsx`.
 
-**Work:**
-- Per-finding remediation ranked by applicability to *this*
-  project (exact package + installed/fixed version; exact file:line
-  patch context for Vulnora checks). No auto-remediation and no
-  code changes without explicit human approval (standing rule).
-- Verify fixed versions against the lockfile / registry before
-  recommending them; flag when no fixed version exists.
-- Track remediation state per finding across runs (ties to Phase 4).
+**What was built:**
+- One structured `Remediation` per canonical finding, computed
+  post-merge from the union of member evidence (never conflicting
+  duplicates): dependency upgrades (exact package, ecosystem, lockfile-
+  confirmed installed version, smallest appropriate safe upgrade
+  among advisory fixed versions, declared-constraint compatibility)
+  and rule-specific config/app guidance (distinct remediation per RLS
+  finding; service-role gets rotation + server-side handling; auth
+  findings get rule-specific guidance). Suggested patches only from
+  canonical patterns or file content actually read at scan time,
+  always labelled untested; never fabricated, never executed.
+- Verification states `verified / partially_verified / unverified /
+  no_known_fix / not_applicable` with provenance (source, advisory id,
+  URL, timestamp, version info). `verified` needs an authoritative
+  fix + cross-source agreement + lockfile-confirmed installed version
+  + compatible upgrade; config findings cap at `partially_verified`.
+  The npm registry check is best-effort only (3 s timeout, 4 workers,
+  package+version only, shape-checked response, body never stored)
+  and never changes the verification state. No fixed version is ever
+  invented; no AI dependency was introduced.
+- Remediation state (`not_started / in_progress / completed /
+  dismissed / reopened`) lives per canonical finding in `history.json`
+  (append-only event history) and the server `finding_history`
+  projection (migration step 10); aliases resolve to the canonical
+  record. State survives full + incremental rescans, is never
+  overwritten by recommendation refreshes, and is distinct from
+  finding resolution. The only scan-driven change is
+  completed→reopened on reappearance under complete coverage (F-R2:
+  a coverage gap blocks the reopen). CLI
+  `vulnora history remediation-state` + PATCH
+  `/api/assessments/{aid}/findings/{fid}/remediation-state`
+  (same ordering as the status PATCH; 409 `invalid_remediation_transition`
+  with the allowed list). The HTML report shows remediation,
+  verification, versions, provenance, patch, limitations, and state;
+  FindingDetail shows the same from the real API with a working
+  state-update control. No auto-remediation and no code changes
+  without explicit human approval (standing rule).
+
+**Measured results (2026-12-01):** full suite **437 passed**
+(330 Phase 0–5 + 107 new). Vulnerable fixture **51 (5/21/21/4)**,
+clean **0**; warm == `--no-cache` finding IDs and remediation
+content; 17 verified + 34 partially_verified remediations on the
+vulnerable fixture (e.g. CVE-2025-29927 → next 14.2.25, verified;
+CVE-2026-119348 → 15.5.29, partially_verified major-upgrade).
+Dashboard builds. `git diff --check` clean.
+**Independent review (Stage 11):** 3 HIGH defects found and fixed
+with regression tests — F-R1 NEXTJS-002 explanation falsely claimed
+a privileged service-role client (now gated on evidence); F-R2
+completed→reopened fired under incomplete coverage (now gated on
+per-member coverage); F-R3 PATCH with a DB-alias-only old id wrote
+to the superseded member record (now passes the resolved
+canonical id). Live server end-to-end verified (real scan → import →
+GET remediation_detail → PATCH state → 409 on invalid transition).
+Known limitations: history-consistency does not compare remediation
+state field-by-field (flagged via checksum mismatch; acceptable);
+no live E2E reopen test with a genuinely failing scanner; no
+frontend test harness; non-npm ecosystems not implemented (explicit
+limitation, downgraded verification); live `server/data/vulnora.db`
+still at schema v8 (steps 9+10 apply on next server start).
 
 **Depends on:** Phase 5. **Blocks:** Phase 7 (risk scoring uses
 remediation availability as a factor).

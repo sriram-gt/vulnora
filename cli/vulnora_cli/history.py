@@ -42,6 +42,99 @@ _HUMAN_DISPOSITIONS = frozenset(
     {"open", "acknowledged", "false-positive", "resolved"})
 
 
+# --- Phase 6 Stage 6: remediation state machine ---------------------------
+# One state per canonical finding, stored on the history.json record.
+# The state machine is FINAL (coordinator spec; the dashboard consumes
+# exactly this table). Resolution (lifecycle) and remediation
+# completion are DISTINCT concepts: a finding resolving under complete
+# coverage never changes its remediation state, and marking a finding
+# completed never resolves it. The ONLY scan-driven state change is
+# completed -> reopened when a completed finding reappears under
+# complete coverage (apply_scan, "reappeared" branch).
+REMEDIATION_STATES = frozenset(
+    {"not_started", "in_progress", "completed", "dismissed", "reopened"})
+REMEDIATION_STATE_DEFAULT = "not_started"
+REMEDIATION_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "not_started": ("in_progress", "completed", "dismissed"),
+    "in_progress": ("not_started", "completed", "dismissed"),
+    "completed": ("reopened", "dismissed"),
+    "dismissed": ("not_started", "in_progress", "completed"),
+    "reopened": ("not_started", "in_progress", "completed", "dismissed"),
+}
+
+
+class InvalidRemediationTransition(ValueError):
+    """A requested remediation-state transition is not in the table.
+    Carries the current state and the allowed targets so the API can
+    answer 409 {"error": "invalid_remediation_transition",
+    "allowed": [...]} and the CLI can print the same."""
+
+    def __init__(self, current: str, requested: str):
+        self.current = current
+        self.requested = requested
+        self.allowed = list(REMEDIATION_TRANSITIONS.get(current, ()))
+        super().__init__(
+            f"invalid remediation transition {current!r} -> {requested!r}; "
+            f"allowed from {current!r}: "
+            + (", ".join(self.allowed) if self.allowed else "(none)"))
+
+
+def ensure_remediation_state(record: dict) -> bool:
+    """Backfill/migration for one history record (Stage 6e): a record
+    without remediation state defaults to `not_started` with an empty
+    history list and no timestamp. Never overwrites a present, valid
+    state; an invalid stored value is reset to the default (fail
+    closed — an unknown state must never be treated as human progress).
+    Returns True when the record changed. Idempotent: a second call
+    on a normalised record is a no-op."""
+    if not isinstance(record, dict):
+        return False
+    changed = False
+    state = record.get("remediation_state")
+    if state not in REMEDIATION_STATES:
+        record["remediation_state"] = REMEDIATION_STATE_DEFAULT
+        changed = True
+    if "remediation_state_updated_at" not in record:
+        record["remediation_state_updated_at"] = None
+        changed = True
+    hist = record.get("remediation_state_history")
+    if not isinstance(hist, list):
+        record["remediation_state_history"] = []
+        changed = True
+    return changed
+
+
+def validate_remediation_transition(current: str, target: str) -> list[str]:
+    """Return the allowed targets from `current`, raising
+    InvalidRemediationTransition when `target` is not one of them.
+    A same-state request is NOT an error here — callers treat it as a
+    200 no-op before calling this (no history event is appended)."""
+    allowed = list(REMEDIATION_TRANSITIONS.get(current or "", ()))
+    if target not in allowed:
+        raise InvalidRemediationTransition(current, target)
+    return allowed
+
+
+def _append_remediation_event(record: dict, from_state: str, to_state: str,
+                              at: str, reason: str,
+                              assessment_id: str | None = None,
+                              note: str | None = None) -> None:
+    """Append one entry to the record's append-only remediation-state
+    history and move the state. The history list is never rewritten:
+    entries are only appended, so the full audit trail survives
+    rescans, re-keys and re-imports."""
+    ensure_remediation_state(record)
+    event: dict = {"from_state": from_state, "to_state": to_state,
+                   "at": at, "reason": reason}
+    if assessment_id:
+        event["assessment_id"] = assessment_id
+    if note:
+        event["note"] = note
+    record["remediation_state_history"].append(event)
+    record["remediation_state"] = to_state
+    record["remediation_state_updated_at"] = at
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -143,6 +236,14 @@ def load_history(root: Path) -> tuple[dict | None, str]:
         data["id_aliases"] = {}
     elif not isinstance(aliases, dict):
         return None, "corrupt"
+    # Phase 6 Stage 6 (e): remediation-state migration, in memory.
+    # Records written before Phase 6 carry no remediation fields;
+    # they default to not_started with empty history. The normalisation
+    # is idempotent and changes nothing on disk until a caller saves
+    # (which recomputes the checksum, so the file stays valid).
+    for rec in findings.values():
+        if isinstance(rec, dict):
+            ensure_remediation_state(rec)
     return data, "ok"
 
 
@@ -153,6 +254,16 @@ def save_history(root: Path, history: dict) -> None:
     (defence-in-depth, like save_assessment), writes a temp file in the
     same directory and os.replace()s it into place. Never writes in place.
     """
+    # Phase 6 Stage 6 (e): normalise remediation fields BEFORE the
+    # checksum is computed, so the stored checksum always covers the
+    # normalised findings — the same shape load_history returns.
+    # Without this, a caller that loads (normalised in memory), adds a
+    # record without the fields, and saves would store a checksum over
+    # un-normalised findings, and the next load would fail its own
+    # checksum comparison against the normalised dict.
+    for rec in (history.get("findings") or {}).values():
+        if isinstance(rec, dict):
+            ensure_remediation_state(rec)
     # Re-redact the FINDINGS payload only (defence-in-depth, like
     # save_assessment): titles/excerpts must never persist a secret.
     # The header is NOT redacted — project_id and checksum are 64-hex
@@ -433,6 +544,31 @@ def _member_coverage(history: dict, rec_id: str, rec: dict, records: dict,
     return coverage
 
 
+def _reappearance_coverage_complete(history: dict, rec_id: str, rec: dict,
+                                    records: dict, finding,
+                                    observed_ids: set[str],
+                                    observed_member_ids: set[str],
+                                    results: dict, wanted: set[str],
+                                    semgrep_targets: list[str] | None) -> bool:
+    """Complete-coverage gate for the completed -> reopened rule (Phase 6
+    Stage 6d + PD-13, F-R2 review): a completed finding reopens on
+    reappearance ONLY when this scan covered every corroborating source.
+    Canonical findings use per-member coverage (a member absent without
+    coverage is a gap); standalone findings use _has_coverage on the
+    record — the same rule the resolution branch uses. Fail-closed: no
+    coverage info means incomplete. A gap reappearance leaves the state
+    `completed` (the lifecycle still says reappeared and the gap is
+    flagged); the next full-coverage resolve + reappearance reopens it."""
+    if finding is not None and finding.canonical_id \
+            and finding.id == finding.canonical_id:
+        coverage = _member_coverage(
+            history, rec_id, rec, records, observed_ids,
+            observed_member_ids, results, wanted, semgrep_targets,
+            finding=finding)
+        return not any(s == "gap" for s in coverage.values())
+    return _has_coverage(rec, results, wanted, semgrep_targets)
+
+
 def _finalize_canonical_evidence(rec: dict, finding,
                                  coverage: dict) -> tuple:
     """Union stored + observed evidence for a canonical finding
@@ -554,6 +690,11 @@ def _record_from_snapshot(rec: dict, created_at: str, assessment_id: str,
         "asset": rec.get("asset") or "",
         "severity": rec.get("severity") or "medium",
         "title": rec.get("title") or "",
+        # Phase 6 Stage 6: remediation state starts not_started; a
+        # backfilled record has no human state to preserve.
+        "remediation_state": REMEDIATION_STATE_DEFAULT,
+        "remediation_state_updated_at": None,
+        "remediation_state_history": [],
     }
 
 
@@ -878,6 +1019,11 @@ def _finding_from_record(fid: str, record: dict) -> Finding:
         disposition=record.get("disposition") or "open",
         disposition_unrecoverable=bool(record.get("disposition_unrecoverable")),
         sources=list(record.get("sources") or []),
+        # Phase 6 (Stage 8): a resolved finding carries the stored
+        # human remediation state, like disposition — resolution and
+        # remediation are distinct, and the state survives resolution.
+        remediation_state=record.get("remediation_state") or "not_started",
+        remediation_state_updated_at=record.get("remediation_state_updated_at"),
         possible_previous_id=record.get("possible_previous_id"),
         # Phase 5 Stage 6: a resolved canonical finding keeps its
         # canonical identity, member coverage and recorded disposition
@@ -891,7 +1037,10 @@ def _finding_from_record(fid: str, record: dict) -> Finding:
 def _migrate_canonical(history: dict, finding, records: dict,
                        aliases: dict, observed_ids: set[str],
                        observed_member_ids: set[str], now: str,
-                       assessment_id: str, warnings: list[str]) -> dict | None:
+                       assessment_id: str, warnings: list[str],
+                       results: dict | None = None,
+                       wanted: set[str] | None = None,
+                       semgrep_targets: list[str] | None = None) -> dict | None:
     """PD-6 history migration (§4.7 steps 2–4, 7) for one observed
     canonical finding. Runs under the history lock, before the
     observed loop, and is idempotent: re-running it on an
@@ -1073,6 +1222,22 @@ def _migrate_canonical(history: dict, finding, records: dict,
             f"carried over (re-key re-migration, PD-6 step 7).")
     first_seen = min(first_seens) if first_seens else now
     if existing is None:
+        # Phase 6 Stage 6: remediation state on a re-key transfers
+        # verbatim from the superseded canonical record (same rule as
+        # disposition/first_seen above) — the human state follows the
+        # finding across the identity change. No state-change event is
+        # appended: the state did not change, only its key did, and
+        # the moved history list preserves the audit trail. A
+        # brand-new canonical starts not_started.
+        if old_rec is not None:
+            ensure_remediation_state(old_rec)
+            rem_state = old_rec.get("remediation_state")
+            rem_updated_at = old_rec.get("remediation_state_updated_at")
+            rem_history = list(old_rec.get("remediation_state_history") or [])
+        else:
+            rem_state = REMEDIATION_STATE_DEFAULT
+            rem_updated_at = None
+            rem_history = []
         records[cid] = {
             "first_seen": first_seen, "last_seen": now,
             "lifecycle": "new" if is_rekey_new else "existing",
@@ -1090,8 +1255,36 @@ def _migrate_canonical(history: dict, finding, records: dict,
             "member_ids": sorted(member_ids),
             "members": member_entries,
             "evidence": [], "evidence_members": {}, "member_coverage": {},
+            "remediation_state": rem_state,
+            "remediation_state_updated_at": rem_updated_at,
+            "remediation_state_history": rem_history,
         }
+        if is_rekey_new and old_rec is not None \
+                and old_rec.get("lifecycle") == "resolved" \
+                and rem_state == "completed" \
+                and _reappearance_coverage_complete(
+                    history, cid, records[cid], records, finding,
+                    observed_ids, observed_member_ids,
+                    results or {}, wanted or set(), semgrep_targets):
+            # Re-keyed reappearance of a resolved+completed finding is
+            # a reappearance (Stage 6d): the transferred state reopens,
+            # with the event recorded on the new record — but ONLY
+            # under complete coverage (F-R2, same gate as the observed
+            # loop). Under a coverage gap the transferred `completed`
+            # stands; the next full-coverage resolve + reappearance
+            # reopens it.
+            records[cid]["remediation_state_history"].append({
+                "from_state": "completed", "to_state": "reopened",
+                "at": now, "reason": "finding_reappeared",
+                "assessment_id": assessment_id})
+            records[cid]["remediation_state"] = "reopened"
+            records[cid]["remediation_state_updated_at"] = now
     else:
+        # A merge into an existing canonical record never touches its
+        # remediation state (a scan never overwrites human state);
+        # ensure the pre-Phase-6 fields exist so later writes persist
+        # the defaults.
+        ensure_remediation_state(existing)
         existing["first_seen"] = first_seen
         existing["disposition"] = disposition
         existing["disposition_unrecoverable"] = unrecoverable
@@ -1175,6 +1368,16 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
                 repair_backfilled_sources(root, history)
         records: dict = history.get("findings") or {}
         aliases: dict = history.setdefault("id_aliases", {})
+        # Phase 6 Stage 6 (e): every record in this history gains the
+        # remediation fields on first touch (idempotent — a normalised
+        # record is unchanged, so repeated scans are a no-op here).
+        # A rescan NEVER overwrites a human-set state: this only fills
+        # in missing fields, and the observed / not-observed loops
+        # below touch remediation state in exactly one place (the
+        # completed -> reopened rule on reappearance).
+        for _rec in records.values():
+            if isinstance(_rec, dict):
+                ensure_remediation_state(_rec)
         observed_ids = {f.id for f in findings}
         # Phase 5 Stage 6 (PD-6): alias resolution for standalone
         # observations FIRST: a superseded member observed on its own
@@ -1219,7 +1422,8 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
             if _cf.canonical_id and _cf.id == _cf.canonical_id:
                 _info = _migrate_canonical(
                     history, _cf, records, aliases, observed_ids,
-                    observed_member_ids, now, assessment_id, warnings)
+                    observed_member_ids, now, assessment_id, warnings,
+                    results, wanted, semgrep_targets)
                 if _info is not None:
                     migrated[_cf.id] = _info
         # D2: possible_previous_id — investigation-only metadata. For
@@ -1260,6 +1464,10 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
                     "scanner": f.source_scanner, "sources": sorted(sources),
                     "rule_id": f.rule_id, "asset": f.asset,
                     "severity": f.severity.value, "title": f.title,
+                    # Phase 6 Stage 6: a new finding starts not_started.
+                    "remediation_state": REMEDIATION_STATE_DEFAULT,
+                    "remediation_state_updated_at": None,
+                    "remediation_state_history": [],
                 }
                 if is_canonical:
                     # Brand-new canonical with no member history: the
@@ -1299,12 +1507,43 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
                 f.status = "open"
                 f.disposition = "open"
                 f.disposition_unrecoverable = False
+                # Phase 6 (Stage 8): a new finding has no stored state.
+                # Set explicitly (not just the model default) so a
+                # Finding arriving with a stale value cannot leak it
+                # into the assessment JSON.
+                f.remediation_state = REMEDIATION_STATE_DEFAULT
+                f.remediation_state_updated_at = None
                 f.reappeared_despite_manual_resolution = False
                 counts["new"] += 1
                 continue
             # Rules 2-3: observed again. first_seen preserved verbatim.
             was_resolved = rec.get("lifecycle") == "resolved"
             disposition = rec.get("disposition") or "open"
+            if was_resolved and rec.get("remediation_state") == "completed":
+                # Phase 6 Stage 6 (d): THE ONLY scan-driven remediation
+                # state change. A completed finding that reappears
+                # under complete coverage moves completed -> reopened
+                # automatically, with the event recorded. It is never
+                # silently kept completed, and its history is never
+                # deleted. (Reappearance is known here because the
+                # finding IS observed this scan; absence under
+                # incomplete coverage reaches neither this branch nor
+                # the resolution branch below, so nothing is inferred.)
+                # F-R2 (review): reappearance alone is not enough — the
+                # reopen fires ONLY under complete coverage
+                # (_reappearance_coverage_complete, same rule as the
+                # resolution branch). A gap reappearance leaves the
+                # state `completed`; the lifecycle still says reappeared
+                # and the coverage gap is flagged, so the deferred
+                # reopen is visible, not silent.
+                if _reappearance_coverage_complete(
+                        history, f.id, rec, records, f, observed_ids,
+                        observed_member_ids, results, wanted,
+                        semgrep_targets):
+                    _append_remediation_event(
+                        rec, "completed", "reopened", now,
+                        reason="finding_reappeared",
+                        assessment_id=assessment_id)
             if mig is not None and mig["is_rekey_new"]:
                 # PD-6 step 7: a re-keyed canonical appears as `new`
                 # in this scan's lifecycle summary (its first_seen and
@@ -1341,6 +1580,15 @@ def apply_scan(root: Path, project_id: str, assessment_id: str,
             f.status = disposition
             f.disposition = disposition
             f.disposition_unrecoverable = bool(rec.get("disposition_unrecoverable"))
+            # Phase 6 (Stage 8): READ overlay of the stored human
+            # remediation state, exactly where disposition is overlaid.
+            # This never writes state and never creates events — the
+            # only scan-driven change is the completed -> reopened
+            # rule above, which already mutated `rec` before this
+            # read, so a reappeared finding overlays "reopened".
+            f.remediation_state = (rec.get("remediation_state")
+                                   or REMEDIATION_STATE_DEFAULT)
+            f.remediation_state_updated_at = rec.get("remediation_state_updated_at")
             if disposition == "unknown":
                 unknown_seen.append(f.id)
             f.reappeared_despite_manual_resolution = bool(
@@ -1541,3 +1789,84 @@ def acknowledge_recovery(root: Path, finding_id: str, status: str,
         })
         save_history(root, history)
         return dict(record)
+
+
+# --- Phase 6 Stage 6: remediation-state writes (CLI + server) -------------
+
+def transition_remediation_state(history: dict, finding_id: str, state: str,
+                                 *, note: str | None = None,
+                                 assessment_id: str | None = None,
+                                 reason: str = "manual") -> tuple[str, dict, bool]:
+    """Apply one human remediation-state transition to an in-memory
+    history dict. The caller MUST hold the history lock and MUST save
+    afterwards (this function never writes disk).
+
+    Resolves `finding_id` through `id_aliases` to the canonical id
+    (an old member id lands on the canonical record — the same
+    machinery as disposition PATCH). Validates the transition against
+    REMEDIATION_TRANSITIONS; an unknown `state` value and an invalid
+    transition both raise ValueError (InvalidRemediationTransition
+    for the latter, carrying `.allowed`). A same-state request is a
+    no-op: the state, timestamp and history list are untouched and
+    `changed` is False. On a real transition the event is appended
+    (append-only, never rewritten) and `changed` is True.
+
+    Returns (canonical_id, record_copy, changed)."""
+    if state not in REMEDIATION_STATES:
+        raise ValueError(
+            f"invalid remediation state {state!r}: expected one of "
+            f"{', '.join(sorted(REMEDIATION_STATES))}")
+    canonical_id = resolve_canonical_id(history, finding_id)
+    record = (history.get("findings") or {}).get(canonical_id)
+    if record is None:
+        raise ValueError(f"finding {finding_id} not present in history.json")
+    ensure_remediation_state(record)
+    current = record.get("remediation_state") or REMEDIATION_STATE_DEFAULT
+    if current == state:
+        return canonical_id, dict(record), False
+    validate_remediation_transition(current, state)
+    _append_remediation_event(record, current, state, _now(), reason=reason,
+                              assessment_id=assessment_id, note=note)
+    return canonical_id, dict(record), True
+
+
+def apply_remediation_state(root: Path, finding_id: str, state: str,
+                            note: str | None = None) -> dict:
+    """`vulnora history remediation-state`: the CLI write path.
+
+    Validates the finding id (16 hex, like acknowledge-recovery) and
+    the state; acquires the history lock; loads history.json (error
+    if missing/corrupt); resolves aliases; validates the transition;
+    writes history.json atomically FIRST (save_history) and reports
+    the resolved canonical id. No write happens on any validation
+    failure. Returns {"finding_id", "remediation_state",
+    "remediation_state_updated_at", "changed", "resolved_from"?} —
+    "resolved_from" is present only when an alias was resolved."""
+    if not re.fullmatch(r"[0-9a-f]{16}", finding_id or ""):
+        raise ValueError(
+            f"invalid finding id {finding_id!r}: expected 16 hex characters")
+    if state not in REMEDIATION_STATES:
+        raise ValueError(
+            f"invalid remediation state {state!r}: expected one of "
+            f"{', '.join(sorted(REMEDIATION_STATES))}")
+    root = Path(root)
+    with acquire_history_lock(root):
+        history, load_status = load_history(root)
+        if history is None:
+            raise ValueError(
+                f"no usable history.json under {root}/.vulnora "
+                f"(status: {load_status}); nothing to update")
+        canonical_id, record, changed = transition_remediation_state(
+            history, finding_id, state, note=note)
+        if changed:
+            save_history(root, history)
+        result: dict = {
+            "finding_id": canonical_id,
+            "remediation_state": record["remediation_state"],
+            "remediation_state_updated_at":
+                record.get("remediation_state_updated_at"),
+            "changed": changed,
+        }
+        if canonical_id != finding_id:
+            result["resolved_from"] = finding_id
+        return result

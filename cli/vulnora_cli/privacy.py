@@ -108,6 +108,27 @@ def _is_safe_canonical_key(value: str) -> bool:
     return False
 
 
+_SAFE_PROVENANCE_URL = re.compile(
+    r"^https://osv\.dev/vulnerability/"
+    r"(?:CVE-\d{4}-\d+|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})$")
+
+
+def _is_safe_provenance_url(value: str) -> bool:
+    """True only for an allowlisted advisory URL: exactly
+    https://osv.dev/vulnerability/<validated CVE/GHSA id>. The
+    remediation engine builds this URL only from an id that already
+    passed the same grammar (remediation.advisory_url), so the
+    pass-through below can never smuggle an arbitrary URL past
+    redaction. Anything else -- including a longer or differently
+    shaped URL -- is NOT passed through and gets normal redaction.
+    The check fails safe: a too-strict grammar redacts a legitimate
+    URL (data loss, visible), it never leaks a secret. Needed because
+    the generic high-entropy rule would otherwise mask the GHSA form
+    (the "dev/vulnerability/GHSA-…" run is >=32 chars with mixed case
+    and digits)."""
+    return isinstance(value, str) and bool(_SAFE_PROVENANCE_URL.match(value))
+
+
 def redact_finding_dict(obj):
     """Defence-in-depth: recursively redact every string in a finding /
     assessment dict before storage or display. Idempotent.
@@ -125,14 +146,22 @@ def redact_finding_dict(obj):
     (assessment JSON, cache, server import, report). Free-text fields
     (titles, descriptions, excerpts) are still redacted as before,
     and any malformed canonical_key -- or one whose asset part looks
-    secret-like -- is redacted normally."""
+    secret-like -- is redacted normally.
+
+    Exception (Phase 6): a `url` field inside remediation provenance
+    whose value is an allowlisted advisory URL (see
+    _is_safe_provenance_url) is passed through unredacted, for the
+    same reason — the generic high-entropy rule would mask the GHSA
+    form. Any other `url` value is redacted normally."""
     if isinstance(obj, str):
         return redact_text(obj)
     if isinstance(obj, list):
         return [redact_finding_dict(v) for v in obj]
     if isinstance(obj, dict):
-        return {k: (v if k == "canonical_key"
-                    and isinstance(v, str) and _is_safe_canonical_key(v)
+        return {k: (v if (k == "canonical_key"
+                          and isinstance(v, str) and _is_safe_canonical_key(v))
+                    or (k == "url"
+                        and isinstance(v, str) and _is_safe_provenance_url(v))
                     else redact_finding_dict(v))
                 for k, v in obj.items()}
     return obj

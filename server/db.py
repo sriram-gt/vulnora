@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 # Migration versions, in order (audit §14g). Each step is idempotent and
 # guarded; a failed step rolls back that step only and surfaces the error.
-_MIGRATION_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9)
+_MIGRATION_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
 
 
 def _now() -> str:
@@ -249,7 +249,31 @@ def _history_record_from_finding_row(finding: dict, created_at: str,
         "severity_disagreement": bool(finding.get("severity_disagreement")),
         "member_ids": sorted({m["id"] for m in finding.get("merged_from") or []
                               if isinstance(m, dict) and m.get("id")}),
+        # Phase 6 Stage 7: remediation state defaults (a projection-only
+        # record has no human state to preserve; the authoritative
+        # history, when it exists, overwrites these via
+        # write_history_projection). The finding dict itself never
+        # carries remediation state — the Finding model has no such
+        # field, by design: it lives in history.json / finding_history.
+        "remediation_state": "not_started",
+        "remediation_state_updated_at": None,
+        "remediation_state_history": [],
     }
+
+
+def _remediation_columns(record: dict) -> tuple[str, str | None, str]:
+    """(remediation_state, remediation_state_updated_at,
+    remediation_state_history_json) for a history/projection record,
+    defaulted the Phase 6 way. An invalid stored state fails closed
+    to not_started; a non-list history fails closed to '[]'."""
+    history_mod = _history()
+    state = record.get("remediation_state")
+    if state not in history_mod.REMEDIATION_STATES:
+        state = history_mod.REMEDIATION_STATE_DEFAULT
+    updated_at = record.get("remediation_state_updated_at")
+    hist = record.get("remediation_state_history")
+    hist_json = json.dumps(hist) if isinstance(hist, list) else "[]"
+    return state, updated_at, hist_json
 
 
 def _step7_backfill_finding_history(conn: sqlite3.Connection) -> None:
@@ -550,8 +574,35 @@ def _step9_finding_normalization(conn: sqlite3.Connection) -> None:
                           row["project_id"])
 
 
+def _step10_remediation_state(conn: sqlite3.Connection) -> None:
+    """Migration step 10 (Phase 6 Stage 7): finding_history gains the
+    remediation-state projection columns — remediation_state TEXT
+    DEFAULT 'not_started', remediation_state_updated_at TEXT,
+    remediation_state_history TEXT DEFAULT '[]' (JSON). Additive only:
+    no renames, no drops, no data deletion. Guarded by PRAGMA
+    table_info so a re-run is a no-op, and rerun-safe by construction
+    (each ALTER is guarded individually). SQLite fills existing rows
+    with the column defaults on ALTER TABLE ADD COLUMN, so pre-Phase-6
+    rows read back as not_started / NULL / '[]' — the same defaults
+    the CLI applies to old history.json records. The per-record
+    data_json is deliberately NOT rewritten here: the overlay defaults
+    (see _overlay_dispositions) and the next write_history_projection
+    upsert — which writes data_json from the authoritative history —
+    bring it up to date without a destructive bulk rewrite."""
+    cols = _table_columns(conn, "finding_history")
+    if "remediation_state" not in cols:
+        conn.execute("ALTER TABLE finding_history ADD COLUMN "
+                     "remediation_state TEXT DEFAULT 'not_started'")
+    if "remediation_state_updated_at" not in cols:
+        conn.execute("ALTER TABLE finding_history ADD COLUMN "
+                     "remediation_state_updated_at TEXT")
+    if "remediation_state_history" not in cols:
+        conn.execute("ALTER TABLE finding_history ADD COLUMN "
+                     "remediation_state_history TEXT DEFAULT '[]'")
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Run migration steps 1-9 in version order, each in its own
+    """Run migration steps 1-10 in version order, each in its own
     transaction, before any other statement reads the DB."""
     _run_step(conn, 1, _step1_create_schema_version)
     _run_step(conn, 2, _step2_create_projects)
@@ -562,6 +613,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _run_step(conn, 7, _step7_backfill_finding_history)
     _run_step(conn, 8, _step8_history_projection_columns)
     _run_step(conn, 9, _step9_finding_normalization)
+    _run_step(conn, 10, _step10_remediation_state)
 
 
 def connect() -> sqlite3.Connection:
@@ -597,12 +649,20 @@ def write_history_projection(conn: sqlite3.Connection, project_id: str,
         canonical_id = history_mod.resolve_canonical_id(history, fid)
         if canonical_id == fid and rec.get("canonical_id"):
             canonical_id = rec["canonical_id"]
+        # Phase 6 Stage 7: the projection carries the live remediation
+        # state alongside the disposition (same upsert, same checksum).
+        # ensure_remediation_state fills pre-Phase-6 defaults in
+        # memory only; the authoritative history.json is written by
+        # the caller, never from here.
+        history_mod.ensure_remediation_state(rec)
+        rem_state, rem_updated_at, rem_history_json = _remediation_columns(rec)
         conn.execute(
             "INSERT INTO finding_history"
             "(project_id, finding_id, canonical_id, first_seen, last_seen, lifecycle, disposition,"
             " disposition_updated_at, disposition_unrecoverable, last_assessment_id,"
-            " resolved_at, reappeared_count, updated_at, history_checksum, data_json)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " resolved_at, reappeared_count, updated_at, history_checksum, data_json,"
+            " remediation_state, remediation_state_updated_at, remediation_state_history)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(project_id, finding_id) DO UPDATE SET"
             " canonical_id=excluded.canonical_id,"
             " first_seen=excluded.first_seen, last_seen=excluded.last_seen,"
@@ -614,14 +674,17 @@ def write_history_projection(conn: sqlite3.Connection, project_id: str,
             " reappeared_count=excluded.reappeared_count,"
             " updated_at=excluded.updated_at,"
             " history_checksum=excluded.history_checksum,"
-            " data_json=excluded.data_json",
+            " data_json=excluded.data_json,"
+            " remediation_state=excluded.remediation_state,"
+            " remediation_state_updated_at=excluded.remediation_state_updated_at,"
+            " remediation_state_history=excluded.remediation_state_history",
             (project_id, fid, canonical_id, rec.get("first_seen"), rec.get("last_seen"),
              rec.get("lifecycle"), rec.get("disposition"),
              rec.get("disposition_updated_at"),
              1 if rec.get("disposition_unrecoverable") else 0,
              rec.get("last_assessment_id"), rec.get("resolved_at"),
              int(rec.get("reappeared_count") or 0), updated_at, checksum,
-             json.dumps(rec)))
+             json.dumps(rec), rem_state, rem_updated_at, rem_history_json))
 
 
 def _merge_assessment_into_history(history: dict, data: dict,
@@ -706,12 +769,32 @@ def _merge_assessment_into_history(history: dict, data: dict,
             "disposition_conflict": conflict,
             "first_seen": min(first_seens) if first_seens else None,
         }
+        # Phase 6 Stage 7: remediation state transfers with the
+        # disposition on a re-key (same rule — the human state follows
+        # the finding across the identity change). No state-change
+        # event is appended: the state did not change, only its key
+        # did. The old canonical record's state is the source; when
+        # the old record has none (pre-Phase-6), the default applies.
+        if old_rec is not None:
+            history_mod.ensure_remediation_state(old_rec)
+            transfer["remediation_state"] = old_rec.get("remediation_state")
+            transfer["remediation_state_updated_at"] = \
+                old_rec.get("remediation_state_updated_at")
+            transfer["remediation_state_history"] = list(
+                old_rec.get("remediation_state_history") or [])
         existing_new = records.get(new_cid)
         if existing_new is not None:
             existing_new["disposition"] = disposition
             existing_new["disposition_updated_at"] = disp_ts
             existing_new["disposition_unrecoverable"] = unrecoverable
             existing_new["disposition_conflict"] = conflict
+            if "remediation_state" in transfer:
+                existing_new["remediation_state"] = \
+                    transfer["remediation_state"]
+                existing_new["remediation_state_updated_at"] = \
+                    transfer["remediation_state_updated_at"]
+                existing_new["remediation_state_history"] = list(
+                    transfer["remediation_state_history"])
             if transfer["first_seen"] and (
                     not existing_new.get("first_seen")
                     or transfer["first_seen"] < existing_new["first_seen"]):
@@ -809,6 +892,26 @@ def _merge_assessment_into_history(history: dict, data: dict,
                         f.get("severities_by_source") or {}),
                     "severity_disagreement": bool(
                         f.get("severity_disagreement")),
+                    # Phase 6 Stage 7: a new record starts not_started
+                    # — UNLESS a re-key transfer staged a human state
+                    # for this canonical id, in which case the
+                    # transferred state (never an embedded snapshot
+                    # value) is the record's state. The incoming
+                    # snapshot is never a source for remediation state:
+                    # an older snapshot must never overwrite a newer
+                    # human-set state (F3-class rule, same as
+                    # disposition).
+                    "remediation_state": (
+                        transfer["remediation_state"]
+                        if transfer is not None
+                        and "remediation_state" in transfer
+                        else "not_started"),
+                    "remediation_state_updated_at": (
+                        transfer.get("remediation_state_updated_at")
+                        if transfer is not None else None),
+                    "remediation_state_history": list(
+                        transfer.get("remediation_state_history") or [])
+                    if transfer is not None else [],
                 }
                 if transfer is not None:
                     new_rec["disposition_conflict"] = transfer["disposition_conflict"]
@@ -853,6 +956,14 @@ def _merge_assessment_into_history(history: dict, data: dict,
                     set(rec.get("member_ids") or []) | set(member_ids))
                 if _new_members != sorted(rec.get("member_ids") or []):
                     _fill["member_ids"] = _new_members
+            # Phase 6 Stage 7: backfill remediation defaults onto a
+            # pre-Phase-6 record (never overwrites a present state —
+            # an older snapshot must never overwrite a newer human-set
+            # state, F3-class rule, same as disposition above).
+            if "remediation_state" not in rec:
+                _fill["remediation_state"] = "not_started"
+                _fill["remediation_state_updated_at"] = None
+                _fill["remediation_state_history"] = []
             if _fill:
                 rec.update(_fill)
                 changed = True
@@ -955,6 +1066,25 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
             (project_id, old_cid)).fetchone()
         candidates: list[tuple] = []
         first_seens: list[str] = []
+        # Phase 6 Stage 7: the old canonical row's remediation state
+        # transfers with its disposition (same rule as the
+        # authoritative-history path). Column values are the source —
+        # they are what the overlay reads.
+        rem_transfer: dict | None = None
+        if old_row is not None:
+            try:
+                rem_hist = json.loads(
+                    old_row["remediation_state_history"] or "[]")
+            except Exception:
+                rem_hist = []
+            rem_transfer = {
+                "remediation_state":
+                    old_row["remediation_state"] or "not_started",
+                "remediation_state_updated_at":
+                    old_row["remediation_state_updated_at"],
+                "remediation_state_history":
+                    rem_hist if isinstance(rem_hist, list) else [],
+            }
         if old_row is not None:
             old_rec = json.loads(old_row["data_json"]) if old_row["data_json"] else {}
             candidates.append((old_cid, old_row["disposition"] or "open",
@@ -990,6 +1120,8 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
             "disposition_conflict": conflict,
             "first_seen": min(first_seens) if first_seens else None,
         }
+        if rem_transfer is not None:
+            transfer.update(rem_transfer)
         existing = conn.execute(
             "SELECT * FROM finding_history WHERE project_id=? AND finding_id=?",
             (project_id, new_cid)).fetchone()
@@ -999,16 +1131,27 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
             rec["disposition_updated_at"] = disp_ts
             rec["disposition_unrecoverable"] = unrecoverable
             rec["disposition_conflict"] = conflict
+            if rem_transfer is not None:
+                rec["remediation_state"] = rem_transfer["remediation_state"]
+                rec["remediation_state_updated_at"] = \
+                    rem_transfer["remediation_state_updated_at"]
+                rec["remediation_state_history"] = list(
+                    rem_transfer["remediation_state_history"])
             if transfer["first_seen"] and (
                     not existing["first_seen"]
                     or transfer["first_seen"] < existing["first_seen"]):
                 rec["first_seen"] = transfer["first_seen"]
+            rem_state, rem_updated_at, rem_history_json = \
+                _remediation_columns(rec)
             conn.execute(
                 "UPDATE finding_history SET disposition=?, disposition_updated_at=?,"
-                " disposition_unrecoverable=?, first_seen=?, data_json=?"
+                " disposition_unrecoverable=?, first_seen=?, data_json=?,"
+                " remediation_state=?, remediation_state_updated_at=?,"
+                " remediation_state_history=?"
                 " WHERE project_id=? AND finding_id=?",
                 (disposition, disp_ts, 1 if unrecoverable else 0,
-                 rec["first_seen"], json.dumps(rec), project_id, new_cid))
+                 rec["first_seen"], json.dumps(rec), rem_state, rem_updated_at,
+                 rem_history_json, project_id, new_cid))
         else:
             pending_rekey[new_cid] = transfer
 
@@ -1057,22 +1200,35 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
                     if transfer["first_seen"]:
                         record["first_seen"] = min(
                             record["first_seen"], transfer["first_seen"])
+                    # Phase 6 Stage 7: a re-key transfer carries the
+                    # human remediation state with the disposition.
+                    if "remediation_state" in transfer:
+                        record["remediation_state"] = \
+                            transfer["remediation_state"]
+                        record["remediation_state_updated_at"] = \
+                            transfer.get("remediation_state_updated_at")
+                        record["remediation_state_history"] = list(
+                            transfer.get("remediation_state_history") or [])
                 if fid != f["id"]:
                     # §6 item 8: the token-computed canonical id is
                     # the record's identity, not the stated (stale) id.
                     record["canonical_id"] = fid
+                rem_state, rem_updated_at, rem_history_json = \
+                    _remediation_columns(record)
                 conn.execute(
                     "INSERT INTO finding_history"
                     "(project_id, finding_id, canonical_id, first_seen, last_seen, lifecycle, disposition,"
                     " disposition_updated_at, disposition_unrecoverable, last_assessment_id,"
-                    " resolved_at, reappeared_count, updated_at, history_checksum, data_json)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " resolved_at, reappeared_count, updated_at, history_checksum, data_json,"
+                    " remediation_state, remediation_state_updated_at, remediation_state_history)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (project_id, fid, record["canonical_id"], record["first_seen"], record["last_seen"],
                      record["lifecycle"], record["disposition"],
                      record["disposition_updated_at"],
                      1 if record["disposition_unrecoverable"] else 0,
                      record["last_assessment_id"], record["resolved_at"],
-                     record["reappeared_count"], created_at, None, json.dumps(record)))
+                     record["reappeared_count"], created_at, None, json.dumps(record),
+                     rem_state, rem_updated_at, rem_history_json))
                 continue
             stored_last = row["last_seen"] or ""
             # Phase 5 whitelist backfill (same rule as _merge): a
@@ -1103,12 +1259,24 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
                     set(_record.get("member_ids") or []) | set(member_ids))
                 if _new_members != sorted(_record.get("member_ids") or []):
                     _fill["member_ids"] = _new_members
+            # Phase 6 Stage 7: backfill remediation defaults onto a
+            # pre-Phase-6 projection row (columns + data_json stay in
+            # step; a present state is never overwritten here).
+            if "remediation_state" not in _record:
+                _fill["remediation_state"] = "not_started"
+                _fill["remediation_state_updated_at"] = None
+                _fill["remediation_state_history"] = []
             if _fill:
                 _record.update(_fill)
+                _rem_state, _rem_updated_at, _rem_history_json = \
+                    _remediation_columns(_record)
                 conn.execute(
-                    "UPDATE finding_history SET canonical_id=?, data_json=?"
+                    "UPDATE finding_history SET canonical_id=?, data_json=?,"
+                    " remediation_state=?, remediation_state_updated_at=?,"
+                    " remediation_state_history=?"
                     " WHERE project_id=? AND finding_id=?",
                     (_record.get("canonical_id") or fid, json.dumps(_record),
+                     _rem_state, _rem_updated_at, _rem_history_json,
                      project_id, fid))
             if incoming_last and incoming_last > stored_last:
                 # Strictly newer snapshot wins (disposition included:
@@ -1146,17 +1314,41 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
                 record["sources"] = sorted(
                     set(record.get("sources") or [])
                     | set(_reconstructed_sources(f, scanners_ran)))
+                # Phase 6 Stage 7: remediation state is NEVER sourced
+                # from the incoming snapshot — the stored row's values
+                # (columns, which the overlay reads) are preserved
+                # verbatim into the rewritten data_json, so a newer
+                # snapshot can never clobber a human-set state. The
+                # projection-only path has no authoritative history,
+                # so the row's own state is the best available value.
+                try:
+                    _row_hist = json.loads(
+                        row["remediation_state_history"] or "[]")
+                except Exception:
+                    _row_hist = []
+                record["remediation_state"] = \
+                    row["remediation_state"] or "not_started"
+                record["remediation_state_updated_at"] = \
+                    row["remediation_state_updated_at"]
+                record["remediation_state_history"] = \
+                    _row_hist if isinstance(_row_hist, list) else []
+                rem_state, rem_updated_at, rem_history_json = \
+                    _remediation_columns(record)
                 conn.execute(
                     "UPDATE finding_history SET canonical_id=?, first_seen=?, last_seen=?, lifecycle=?,"
                     " disposition=?, disposition_updated_at=?,"
                     " disposition_unrecoverable=?, last_assessment_id=?, resolved_at=?,"
-                    " updated_at=?, history_checksum=?, data_json=?"
+                    " updated_at=?, history_checksum=?, data_json=?,"
+                    " remediation_state=?, remediation_state_updated_at=?,"
+                    " remediation_state_history=?"
                     " WHERE project_id=? AND finding_id=?",
                     (record["canonical_id"], record["first_seen"], record["last_seen"], record["lifecycle"],
                      record["disposition"], record["disposition_updated_at"],
                      1 if record["disposition_unrecoverable"] else 0,
                      record["last_assessment_id"], record["resolved_at"],
-                     created_at, None, json.dumps(record), project_id, fid))
+                     created_at, None, json.dumps(record),
+                     rem_state, rem_updated_at, rem_history_json,
+                     project_id, fid))
             # Older-or-equal: no-op (idempotent, out-of-order safe).
     # Mirror the assessment's embedded alias map into the alias table.
     _sync_aliases(conn, project_id, _aliases_from_assessment(data))
@@ -1449,6 +1641,7 @@ def _overlay_dispositions(conn: sqlite3.Connection,
     if pairs:
         pids = sorted({p for p, _ in pairs})
         q = ("SELECT project_id, finding_id, canonical_id, disposition, disposition_unrecoverable,"
+             " remediation_state, remediation_state_updated_at, remediation_state_history,"
              " history_checksum FROM finding_history WHERE project_id IN (%s)" %
              ",".join("?" * len(pids)))
         for r in conn.execute(q, pids).fetchall():
@@ -1495,6 +1688,19 @@ def _overlay_dispositions(conn: sqlite3.Connection,
         f["disposition"] = f.get("status") or "open"
         if rec is not None and rec["disposition_unrecoverable"]:
             f["disposition_unrecoverable"] = True
+        # Phase 6 Stage 7: overlay the live remediation state from
+        # the projection (same place, same join). Old snapshots are
+        # never rewritten; only the overlay carries live state. A
+        # finding with no projection row, or a pre-Phase-6 row, reads
+        # back as not_started / None — the same default the CLI
+        # applies to old history.json records.
+        if rec is not None and rec["remediation_state"]:
+            f["remediation_state"] = rec["remediation_state"]
+            f["remediation_state_updated_at"] = \
+                rec["remediation_state_updated_at"]
+        else:
+            f["remediation_state"] = "not_started"
+            f["remediation_state_updated_at"] = None
         f["projection_stale"] = bool(pid and stale_by_pid.get(pid, False))
         out.append(f)
     return out

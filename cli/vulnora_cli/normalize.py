@@ -16,6 +16,8 @@ from typing import Optional
 
 from pydantic import BaseModel, Field, model_validator
 
+from .remediation import Remediation
+
 logger = logging.getLogger(__name__)
 
 
@@ -125,6 +127,29 @@ class Finding(BaseModel):
     member_coverage: dict[str, str] = Field(default_factory=dict)
     group_id: Optional[str] = None
     related_finding_ids: list[str] = Field(default_factory=list)
+    # Phase 6 (Stage 2): structured remediation, computed post-merge by
+    # remediation.RemediationEngine and attached in __main__.cmd_scan.
+    # Optional with default None so old assessments and v2 cache entries
+    # validate (no cache format bump — cache entries never carry it, see
+    # remediation.py). Never inherited from a member on merge.
+    remediation_detail: Optional[Remediation] = None
+    # Phase 6 (Stage 8): human remediation state, overlaid from the
+    # history.json record at scan time by history.apply_scan (a READ
+    # overlay only — a scan never writes state; the only scan-driven
+    # change is the completed -> reopened rule in apply_scan, which
+    # mutates the record before the overlay reads it). Plain string
+    # default "not_started" — the disposition pattern — so old
+    # assessments and v2 cache entries validate with no format bump.
+    # The value is one of history.REMEDIATION_STATES; it is NOT
+    # validated here (normalize must not import history — history
+    # imports normalize), because apply_scan only ever copies values
+    # that ensure_remediation_state already validated. The report
+    # renders the stored value literally (report.py), so an unset
+    # finding shows "not_started" and a set one its stored state;
+    # the "not started" fallback in report.py now fires only for
+    # finding dicts that lack the key entirely (old assessment JSONs).
+    remediation_state: str = "not_started"
+    remediation_state_updated_at: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -741,6 +766,17 @@ def _merge_group(members: list[Finding]) -> Finding:
     # PD-8: disposition is canonical; status is the synced alias.
     survivor.disposition = winner.disposition
     survivor.status = winner.disposition
+    # Phase 6 (Stage 8): remediation state follows the winner, exactly
+    # like disposition — a merged canonical carries one state, the
+    # winner's, never a member's stale value. (apply_scan overlays the
+    # stored canonical state afterwards anyway; this keeps the merge
+    # itself consistent in isolation.)
+    survivor.remediation_state = winner.remediation_state
+    survivor.remediation_state_updated_at = winner.remediation_state_updated_at
+    # Phase 6: remediation is computed post-merge on the canonical
+    # finding, never inherited from one member — a member's remediation
+    # would describe the member's evidence, not the merged union.
+    survivor.remediation_detail = None
     # Union invariant (§4.4): no information lost — every member's
     # rule_id is in the union, and every member is represented in
     # merged_from. Members of one L1 merge share a single fingerprint

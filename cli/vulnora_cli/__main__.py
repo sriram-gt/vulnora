@@ -33,6 +33,7 @@ from vulnora_cli.checks_nextjs_supabase import run_checks
 from vulnora_cli.discovery import discover
 from vulnora_cli.identity import identity_key_id, load_or_create_identity_key
 from vulnora_cli.normalize import canonical_merge, dedupe, sort_findings
+from vulnora_cli.remediation import RemediationEngine
 from vulnora_cli.report import render_html
 from vulnora_cli.scanners import (
     CANONICAL_ORDER, INCOMPLETE_STATUSES, STATUS_OK, ScannerResult,
@@ -259,6 +260,21 @@ def cmd_scan(args) -> int:
                                   coverage_wanted, semgrep_targets)
     for warning in scan["warnings"]:
         print(f"WARNING: {warning}")
+    # Phase 6 (Stages 2-5): structured remediation, computed AFTER the
+    # L1 dedupe + L2 canonical merge and AFTER apply_scan, on the final
+    # findings (and on resolved findings carried in the assessment).
+    # Post-merge so each canonical finding gets exactly ONE remediation
+    # from the union of member evidence; post-apply_scan so PD-13
+    # member_coverage is available for the verification downgrade.
+    # Cache entries store per-scanner L1 findings and never carry
+    # remediation_detail, so warm and --no-cache scans compute it from
+    # the same inputs and agree (see remediation.py). The registry
+    # existence check is best-effort and never changes the verification
+    # state; disable it with VULNORA_REGISTRY_CHECK=0.
+    _engine = RemediationEngine(root)
+    _engine.attach_all(findings)
+    if scan["resolved"]:
+        _engine.attach_all(scan["resolved"])
     semgrep_scoped = bool(semgrep_targets) and "semgrep" in results \
         and bool(results["semgrep"].scoped)
     scan_mode = "incremental" if semgrep_scoped else "full"
@@ -338,6 +354,40 @@ def cmd_history_acknowledge_recovery(args) -> int:
     return 0
 
 
+def cmd_history_remediation_state(args) -> int:
+    """vulnora history remediation-state — set one canonical finding's
+    human remediation state (Phase 6 Stage 6).
+
+    Acquires the history lock, resolves old member ids through
+    id_aliases to the canonical record, validates the transition
+    against the final transition table, writes history.json atomically
+    first, and reports the resolved canonical id. Same-state is a
+    no-op (exit 0, no write, no history event). Any other invalid
+    transition, unknown state, or missing finding is a clear error
+    with a non-zero exit and no write. A scan never overwrites this
+    state (see history.apply_scan); the only scan-driven change is
+    completed -> reopened on reappearance."""
+    root = Path(args.project).resolve()
+    try:
+        result = history_mod.apply_remediation_state(
+            root, args.finding, args.state, note=args.note)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:
+        print(f"error: could not set remediation state: {e}", file=sys.stderr)
+        return 2
+    if not result["changed"]:
+        print(f"Remediation state for finding {result['finding_id']} is "
+              f"already {result['remediation_state']} (no change).")
+    else:
+        print(f"Remediation state for finding {result['finding_id']} set "
+              f"to {result['remediation_state']}.")
+    if "resolved_from" in result:
+        print(f"(resolved from old member id {result['resolved_from']})")
+    return 0
+
+
 def cmd_report(args) -> int:
     root = Path(args.project).resolve()
     data = load_assessment(root, args.assessment)
@@ -397,6 +447,17 @@ def main(argv=None) -> int:
                     choices=["acknowledged", "false-positive", "resolved", "open"],
                     help="disposition to set (never 'unknown')")
     ha.set_defaults(fn=cmd_history_acknowledge_recovery)
+    # Phase 6 Stage 6: human remediation-state write path (CLI twin of
+    # PATCH /api/assessments/{aid}/findings/{fid}/remediation-state).
+    # Same transition table, same alias resolution, same no-op rule.
+    hr = hsub.add_parser("remediation-state", description="Set a finding's human remediation state (not_started | in_progress | completed | dismissed | reopened). Old member ids resolve to the canonical finding. A rescan never overwrites this state; the only scan-driven change is completed -> reopened when a completed finding reappears.")
+    hr.add_argument("--project", required=True, help="project root path")
+    hr.add_argument("--finding", required=True, help="finding id (16 hex characters; an old member id resolves to its canonical finding)")
+    hr.add_argument("--state", required=True,
+                    choices=["not_started", "in_progress", "completed", "dismissed", "reopened"],
+                    help="remediation state to set")
+    hr.add_argument("--note", default=None, help="optional note recorded with the state-change event")
+    hr.set_defaults(fn=cmd_history_remediation_state)
     args = p.parse_args(argv)
     return args.fn(args)
 
