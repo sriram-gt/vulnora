@@ -1385,20 +1385,33 @@ def _upsert_projection_from_assessment(conn: sqlite3.Connection,
 
 
 def _sync_projection_for_import(conn: sqlite3.Connection, data: dict,
-                                project_id: str | None) -> None:
+                                project_id: str | None) -> dict:
     """D4 mirror-on-import (§14g): upsert the finding_history projection
     from the AUTHORITATIVE history state, never by copying an embedded
-    assessment `status` directly. Corrupt history.json -> log and skip
-    the projection upsert for this import, leaving existing projection
-    rows untouched. A failure here must not fail the import itself --
-    the projection is repairable via the consistency endpoint."""
+    assessment `status` directly. Corrupt history.json -> skip the
+    projection upsert for this import, leaving existing projection rows
+    untouched. A failure here must not fail the import itself -- the
+    projection is repairable via the consistency endpoint -- but it
+    must not be silent either (Phase 8 Milestone 1): every outcome is
+    returned as a structured report, and the import/scan endpoints
+    surface it as `projection_sync` instead of reporting bare success.
+    Returns {"status": "ok"|"failed"|"skipped", "mode": ..., ...}."""
     if not project_id:
-        return
+        return {"status": "skipped", "mode": "none",
+                "reason": "no_project_id",
+                "detail": "assessment carries no project identity; "
+                          "no projection was written"}
     project_path = data.get("project")
     if not project_path:
-        _upsert_projection_from_assessment(conn, data, project_id)
-        conn.commit()
-        return
+        try:
+            _upsert_projection_from_assessment(conn, data, project_id)
+            conn.commit()
+        except Exception as exc:
+            logger.exception("import %s: projection-only upsert failed",
+                             data.get("id"))
+            return {"status": "failed", "mode": "projection-only",
+                    "error": "projection_upsert_failed", "detail": str(exc)}
+        return {"status": "ok", "mode": "projection-only"}
     history_mod = _history()
     root = Path(str(project_path)).resolve()
     hist_file = history_mod.history_path(root)
@@ -1411,7 +1424,11 @@ def _sync_projection_for_import(conn: sqlite3.Connection, data: dict,
                         "import %s: history.json corrupt, skipping finding_history"
                         " projection upsert (existing rows untouched)",
                         data.get("id"))
-                    return
+                    return {"status": "failed", "mode": "history",
+                            "error": "history_corrupt",
+                            "detail": "history.json is corrupt; the "
+                                      "projection was not updated and "
+                                      "existing rows were left untouched"}
                 if status == "ok":
                     # The DB alias table is a second source for re-key
                     # detection: an alias written by step 9 / a prior
@@ -1429,19 +1446,25 @@ def _sync_projection_for_import(conn: sqlite3.Connection, data: dict,
                     # via import, §6 item 4) into the alias table.
                     _sync_aliases(conn, project_id, history.get("id_aliases") or {})
                     conn.commit()
-                    return
+                    return {"status": "ok", "mode": "history",
+                            "history_changed": changed,
+                            "findings": len(history.get("findings") or {})}
                 # "missing" (raced deletion between the is_file check
                 # and the load): fall through to the projection-only path.
-        except Exception:
+        except Exception as exc:
             logger.exception("import %s: history merge failed; projection not updated",
                              data.get("id"))
-            return
+            return {"status": "failed", "mode": "history",
+                    "error": "history_merge_failed", "detail": str(exc)}
     try:
         _upsert_projection_from_assessment(conn, data, project_id)
         conn.commit()
-    except Exception:
+    except Exception as exc:
         logger.exception("import %s: projection-only upsert failed",
                          data.get("id"))
+        return {"status": "failed", "mode": "projection-only",
+                "error": "projection_upsert_failed", "detail": str(exc)}
+    return {"status": "ok", "mode": "projection-only"}
 
 
 def redact_assessment_payload(data: dict) -> dict:
@@ -1485,7 +1508,17 @@ def _preserve_patched_status(conn: sqlite3.Connection, assessment_id: str,
     return f
 
 
-def save_assessment(data: dict) -> None:
+def save_assessment(data: dict) -> dict:
+    """Store one assessment (INSERT OR REPLACE, so a duplicate import
+    is a single stored record) and mirror its findings into the
+    finding_history projection. Returns the projection-sync report
+    from _sync_projection_for_import (see its docstring): the
+    assessment rows are committed in their own transaction first, so
+    a sync failure never loses the assessment -- but it is reported
+    here, never swallowed, and the caller surfaces it. An unexpected
+    raise from the sync step itself is converted to a failed report
+    for the same reason (previously it escaped as an unstructured
+    500 even though the assessment was durably stored)."""
     # Defence-in-depth: re-redact the finding payloads before storage,
     # so an imported JSON that bypassed the CLI cannot persist a raw
     # secret in SQLite. Structural fields are preserved verbatim (see
@@ -1548,21 +1581,329 @@ def save_assessment(data: dict) -> None:
                     (project_id, assessment_type, str(project_path),
                      data["project_name"], data["created_at"], data["created_at"]))
         # D4 mirror-on-import (own transaction; see _sync_projection_for_import).
-        _sync_projection_for_import(conn, data, project_id)
+        try:
+            sync_report = _sync_projection_for_import(conn, data, project_id)
+        except Exception as exc:
+            # The assessment rows are already committed; the import
+            # itself succeeded, but the projection did not follow.
+            # Report it structurally instead of raising an unstructured
+            # 500 for an assessment that is durably stored.
+            logger.exception("import %s: projection sync raised unexpectedly",
+                             data.get("id"))
+            sync_report = {"status": "failed", "mode": "unknown",
+                           "error": "projection_sync_failed",
+                           "detail": str(exc)}
+    finally:
+        conn.close()
+    return sync_report
+
+
+def list_assessments() -> list[dict]:
+    """Phase 8 Milestone 6: each row now also carries the per-assessment
+    history data the Assessments page renders — project_id,
+    by_risk_band (from the stored summary), lifecycle_summary,
+    incomplete_scanners, scan_mode, previous_assessment_id — plus
+    remediation_changes, the count of remediation-state events whose
+    assessment_id is this assessment (read from the
+    finding_history projection, never invented). All of it comes from
+    stored data; nothing here is recomputed or guessed."""
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, project_name, target, created_at, total, by_severity_json, scanner_status_json, "
+            "data_json, project_id FROM assessments ORDER BY created_at DESC").fetchall()
+        # Remediation-change counts, by assessment id, from the
+        # projection's append-only event histories (one parse per row).
+        rem_changes: dict[str, int] = {}
+        for r in conn.execute(
+                "SELECT remediation_state_history FROM finding_history"
+                " WHERE remediation_state_history IS NOT NULL").fetchall():
+            try:
+                events = json.loads(r["remediation_state_history"])
+            except Exception:
+                continue
+            if not isinstance(events, list):
+                continue
+            for ev in events:
+                aid = ev.get("assessment_id") if isinstance(ev, dict) else None
+                if aid:
+                    rem_changes[aid] = rem_changes.get(aid, 0) + 1
+        out = []
+        for r in rows:
+            try:
+                data = json.loads(r["data_json"])
+            except Exception:
+                data = {}
+            summary = data.get("summary") or {}
+            out.append({"id": r["id"], "project_name": r["project_name"],
+                        "target": r["target"], "created_at": r["created_at"],
+                        "total": r["total"],
+                        "by_severity": json.loads(r["by_severity_json"]),
+                        "scanner_status": json.loads(r["scanner_status_json"]),
+                        "project_id": r["project_id"],
+                        "by_risk_band": summary.get("by_risk_band") or {},
+                        "lifecycle_summary": data.get("lifecycle_summary") or {},
+                        "incomplete_scanners": data.get("incomplete_scanners") or [],
+                        "scan_mode": data.get("scan_mode"),
+                        "previous_assessment_id": data.get("previous_assessment_id"),
+                        "remediation_changes": rem_changes.get(r["id"], 0)})
+        return out
     finally:
         conn.close()
 
 
-def list_assessments() -> list[dict]:
+# --- Phase 8 Milestone 7: assessment comparison ---------------------------
+# Two assessments of the SAME project, ordered by created_at (the
+# earlier is the baseline). A finding present in the baseline but
+# absent from the later assessment is "resolved" ONLY when the later
+# scan had coverage of its source — EVERY contributing scanner
+# completed ok AND the later scan was full (not incremental/scoped)
+# — or the later assessment's own `resolved` array names it (the
+# CLI's coverage rules already decided that one). Otherwise it is
+# "not_observed": absence under incomplete coverage is never
+# evidence of resolution. (F2, Phase 8 review: coverage is per
+# contributing scanner, the CLI's PD-13 rule — a canonical merged
+# from several scanners is resolved only when no member is a
+# coverage gap. Checking only the canonical's single
+# source_scanner would call a finding resolved while another
+# contributing scanner never got to check it.)
+# Risk scores are compared only when both assessments carry the same
+# risk-model version set; different versions make the comparison
+# explicitly incomparable, never silently equivalent.
+
+def _finding_key(f: dict) -> str:
+    return f.get("canonical_id") or f["id"]
+
+
+def _compare_sources(f: dict) -> list[str]:
+    """Scanners whose coverage decides whether an absent finding is
+    resolved (F2, Phase 8 review — PD-13 per-member coverage): the
+    finding's ``sources`` union when present, else its merged_from
+    scanners, else its single source_scanner. A canonical merged
+    from several scanners is resolved only when EVERY contributing
+    scanner ran ok in the later scan — one ok scanner must not
+    resolve evidence another scanner never got to check (the CLI's
+    own lifecycle rule marks that a coverage gap, never a
+    resolution)."""
+    srcs = [s for s in (f.get("sources") or [])
+            if isinstance(s, str) and s]
+    if not srcs:
+        srcs = sorted({m.get("source_scanner")
+                       for m in (f.get("merged_from") or [])
+                       if isinstance(m, dict) and m.get("source_scanner")})
+    if not srcs and f.get("source_scanner"):
+        srcs = [f["source_scanner"]]
+    return sorted(set(srcs))
+
+
+def _risk_versions(findings: list[dict]) -> list[str]:
+    return sorted({(f.get("risk") or {}).get("model_version")
+                   for f in findings if (f.get("risk") or {}).get("model_version")})
+
+
+def _compare_finding_brief(f: dict) -> dict:
+    risk = f.get("risk") or {}
+    return {"id": f["id"], "canonical_id": f.get("canonical_id") or f["id"],
+            "title": f.get("title"), "severity": f.get("severity"),
+            "category": f.get("category"), "source_scanner": f.get("source_scanner"),
+            "rule_id": f.get("rule_id"),
+            "risk_score": risk.get("score"), "risk_band": risk.get("band"),
+            "risk_model_version": risk.get("model_version")}
+
+
+def compare_assessments(aid_a: str, aid_b: str) -> dict:
+    """Compare two stored assessments of the same project.
+
+    Returns {"baseline", "comparison", "swapped", "same_project",
+    "risk_models", "risk_scores_comparable", "risk_model_warning",
+    "introduced", "resolved", "not_observed", "severity_changed",
+    "risk_changed", "applicability_changed", "reachability_changed",
+    "remediation_changed", "scanner_coverage"}. Raises KeyError for
+    an unknown id, ValueError for same-id or different-project pairs.
+    Remediation changes come from the finding_history projection's
+    append-only event histories in the (baseline, comparison] time
+    window — the live overlay would erase the difference, since it
+    applies the current state to both snapshots."""
+    if aid_a == aid_b:
+        raise ValueError("cannot compare an assessment with itself")
     conn = connect()
     try:
-        rows = conn.execute(
-            "SELECT id, project_name, target, created_at, total, by_severity_json, scanner_status_json "
-            "FROM assessments ORDER BY created_at DESC").fetchall()
-        return [{"id": r["id"], "project_name": r["project_name"], "target": r["target"],
-                 "created_at": r["created_at"], "total": r["total"],
-                 "by_severity": json.loads(r["by_severity_json"]),
-                 "scanner_status": json.loads(r["scanner_status_json"])} for r in rows]
+        rows = {}
+        for aid in (aid_a, aid_b):
+            row = conn.execute(
+                "SELECT data_json, project_id FROM assessments WHERE id=?",
+                (aid,)).fetchone()
+            if not row:
+                raise KeyError(aid)
+            rows[aid] = (json.loads(row["data_json"]), row["project_id"])
+        data_a, pid_a = rows[aid_a]
+        data_b, pid_b = rows[aid_b]
+        if pid_a != pid_b or not pid_a:
+            raise ValueError("assessments belong to different projects")
+        # Order by created_at: the earlier is the baseline. A reversed
+        # request is swapped, not rejected, and the response says so.
+        swapped = data_b["created_at"] < data_a["created_at"]
+        if swapped:
+            data_a, data_b = data_b, data_a
+
+        def summary(d: dict) -> dict:
+            s = d.get("summary") or {}
+            return {"id": d["id"], "project_name": d.get("project_name"),
+                    "target": d.get("target"), "created_at": d.get("created_at"),
+                    "total": s.get("total", len(d.get("findings") or [])),
+                    "by_severity": s.get("by_severity") or {},
+                    "by_risk_band": s.get("by_risk_band") or {},
+                    "scanner_status": d.get("scanner_status") or {},
+                    "incomplete_scanners": d.get("incomplete_scanners") or [],
+                    "scan_mode": d.get("scan_mode"),
+                    "previous_assessment_id": d.get("previous_assessment_id"),
+                    "lifecycle_summary": d.get("lifecycle_summary") or {}}
+
+        findings_a = { _finding_key(f): f for f in data_a.get("findings") or []}
+        findings_b = { _finding_key(f): f for f in data_b.get("findings") or []}
+        resolved_ids_b = {_finding_key(f) for f in data_b.get("resolved") or []}
+        status_b = data_b.get("scanner_status") or {}
+        scan_mode_b = data_b.get("scan_mode") or "full"
+
+        introduced = [_compare_finding_brief(findings_b[k])
+                      for k in findings_b if k not in findings_a]
+        resolved, not_observed = [], []
+        for k, f in findings_a.items():
+            if k in findings_b:
+                continue
+            # F2 (Phase 8 review): coverage is over EVERY contributing
+            # scanner (_compare_sources), not just the canonical's
+            # single source_scanner — the CLI resolves a canonical
+            # only when no member is a coverage gap (PD-13).
+            srcs = _compare_sources(f)
+            uncovered = [s for s in srcs if status_b.get(s) != "ok"]
+            covered = (k in resolved_ids_b
+                       or (srcs and scan_mode_b == "full" and not uncovered))
+            brief = _compare_finding_brief(f)
+            if covered:
+                resolved.append({**brief,
+                                 "resolved_by_history": k in resolved_ids_b})
+            else:
+                if scan_mode_b != "full":
+                    reason = ("later scan was incremental/scoped "
+                              f"({scan_mode_b}), so absence is not "
+                              "evidence of resolution")
+                elif len(uncovered) == 1:
+                    reason = (f"scanner {uncovered[0]!r} did not complete in "
+                              f"the later scan (status: "
+                              f"{status_b.get(uncovered[0]) or 'not run'})")
+                elif uncovered:
+                    parts = ", ".join(
+                        f"{s} ({status_b.get(s) or 'not run'})"
+                        for s in uncovered)
+                    reason = ("contributing scanners did not complete "
+                              f"in the later scan: {parts}")
+                else:
+                    reason = "later scan had no coverage of this finding's source"
+                not_observed.append({**brief, "reason": reason})
+        severity_changed, risk_changed = [], []
+        applicability_changed, reachability_changed = [], []
+        for k in findings_a:
+            if k not in findings_b:
+                continue
+            fa, fb = findings_a[k], findings_b[k]
+            if fa.get("severity") != fb.get("severity"):
+                severity_changed.append({
+                    **_compare_finding_brief(fb),
+                    "severity_before": fa.get("severity"),
+                    "severity_after": fb.get("severity")})
+            ra, rb = fa.get("risk") or {}, fb.get("risk") or {}
+            if ra and rb and ra.get("model_version") == rb.get("model_version"):
+                if ra.get("score") != rb.get("score") or ra.get("band") != rb.get("band"):
+                    risk_changed.append({
+                        **_compare_finding_brief(fb),
+                        "risk_before": {"score": ra.get("score"), "band": ra.get("band")},
+                        "risk_after": {"score": rb.get("score"), "band": rb.get("band")},
+                        "risk_model_version": ra.get("model_version")})
+            app_a = (ra.get("applicability") or {}).get("status")
+            app_b = (rb.get("applicability") or {}).get("status")
+            if app_a != app_b:
+                applicability_changed.append({
+                    **_compare_finding_brief(fb),
+                    "applicability_before": app_a, "applicability_after": app_b})
+            reach_a = (ra.get("reachability") or {}).get("status")
+            reach_b = (rb.get("reachability") or {}).get("status")
+            if reach_a != reach_b:
+                reachability_changed.append({
+                    **_compare_finding_brief(fb),
+                    "reachability_before": reach_a, "reachability_after": reach_b})
+        versions_a = _risk_versions(data_a.get("findings") or [])
+        versions_b = _risk_versions(data_b.get("findings") or [])
+        comparable = bool(versions_a) and versions_a == versions_b
+        warning = None
+        if not versions_a or not versions_b:
+            warning = ("Risk comparison unavailable: one assessment "
+                       "predates the risk engine and carries no risk "
+                       "model version.")
+        elif versions_a != versions_b:
+            warning = ("Risk scores are NOT comparable: the baseline "
+                       f"assessment used {versions_a} and the later "
+                       f"assessment used {versions_b}. Scores from "
+                       "different risk-model versions must never be "
+                       "compared as if equivalent.")
+        if not comparable:
+            risk_changed = []
+        # Remediation changes in (baseline.created_at, later.created_at].
+        remediation_changed = []
+        titles = {**{k: f.get("title") for k, f in findings_a.items()},
+                  **{k: f.get("title") for k, f in findings_b.items()}}
+        for r in conn.execute(
+                "SELECT finding_id, remediation_state_history FROM finding_history"
+                " WHERE project_id=? AND remediation_state_history IS NOT NULL",
+                (pid_a,)).fetchall():
+            try:
+                events = json.loads(r["remediation_state_history"])
+            except Exception:
+                continue
+            if not isinstance(events, list):
+                continue
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                at = ev.get("at") or ""
+                if data_a.get("created_at", "") < at <= data_b.get("created_at", ""):
+                    remediation_changed.append({
+                        "finding_id": r["finding_id"],
+                        "title": titles.get(r["finding_id"]),
+                        "from_state": ev.get("from_state"),
+                        "to_state": ev.get("to_state"), "at": at,
+                        "reason": ev.get("reason"),
+                        "note": ev.get("note"),
+                        "assessment_id": ev.get("assessment_id")})
+        remediation_changed.sort(key=lambda e: (e["at"], e["finding_id"]))
+        # Scanner coverage differences.
+        coverage_diffs = []
+        for name in sorted(set(status_b) | set(data_a.get("scanner_status") or {})):
+            sa = (data_a.get("scanner_status") or {}).get(name)
+            sb = status_b.get(name)
+            if sa != sb:
+                coverage_diffs.append({"scanner": name, "baseline": sa,
+                                       "comparison": sb})
+        return {
+            "baseline": summary(data_a), "comparison": summary(data_b),
+            "swapped": swapped, "same_project": True,
+            "risk_models": {"baseline": versions_a, "comparison": versions_b},
+            "risk_scores_comparable": comparable,
+            "risk_model_warning": warning,
+            "introduced": introduced, "resolved": resolved,
+            "not_observed": not_observed,
+            "severity_changed": severity_changed,
+            "risk_changed": risk_changed,
+            "applicability_changed": applicability_changed,
+            "reachability_changed": reachability_changed,
+            "remediation_changed": remediation_changed,
+            "scanner_coverage": {
+                "baseline": data_a.get("scanner_status") or {},
+                "comparison": status_b,
+                "incomplete_scanners_baseline": data_a.get("incomplete_scanners") or [],
+                "incomplete_scanners_comparison": data_b.get("incomplete_scanners") or [],
+                "differences": coverage_diffs},
+        }
     finally:
         conn.close()
 
@@ -1695,11 +2036,35 @@ def _overlay_dispositions(conn: sqlite3.Connection,
         elif current is False:
             stale_by_pid[pid] = True
         else:
-            stale_by_pid[pid] = any(c != current for c in recorded)
+            # Phase 8 Milestone 1: a NULL recorded checksum is a
+            # projection-only row ("unknown"), not a stale one -- only
+            # a recorded, differing checksum proves staleness.
+            stale_by_pid[pid] = any(
+                c is not None and c != current for c in recorded)
     out = []
     for f in findings:
         f = dict(f)
         pid = f.pop("_project_id", None)
+        # F3 (Phase 8 review): two scanners can produce identical L1
+        # fingerprints, so one canonical's merged_from can list the
+        # same member id twice (once per scanner). The member is one
+        # finding, not two: display it once, first occurrence wins.
+        # member_count, the Findings evidence expansion, FindingDetail
+        # and the HTML "Merged from N" all count this list, so the
+        # dedupe belongs here, on every read path. The stored
+        # data_json is untouched; the finding's `sources` still
+        # carries every contributing scanner.
+        merged = f.get("merged_from")
+        if isinstance(merged, list) and len(merged) > 1:
+            seen_ids: set[str] = set()
+            deduped: list = []
+            for m in merged:
+                mid = m.get("id") if isinstance(m, dict) else None
+                if mid is None or mid not in seen_ids:
+                    if mid is not None:
+                        seen_ids.add(mid)
+                    deduped.append(m)
+            f["merged_from"] = deduped
         # Phase 5 Stage 7 (§7): join on the canonical id when present
         # (an old member id resolves through the alias table to its
         # canonical record, whose disposition is the live one);
@@ -1735,6 +2100,16 @@ def _overlay_dispositions(conn: sqlite3.Connection,
         else:
             f["remediation_state"] = "not_started"
             f["remediation_state_updated_at"] = None
+        # Phase 8 Milestone 4: the append-only remediation-state
+        # history (events) travels with the overlay so FindingDetail
+        # can show it without a second endpoint. A missing / corrupt
+        # stored value reads back as [] — never a fabricated event.
+        _hist_raw = rec["remediation_state_history"] if rec is not None else None
+        try:
+            _hist = json.loads(_hist_raw) if _hist_raw else []
+        except Exception:
+            _hist = []
+        f["remediation_state_history"] = _hist if isinstance(_hist, list) else []
         f["projection_stale"] = bool(pid and stale_by_pid.get(pid, False))
         out.append(f)
     return out
@@ -1745,20 +2120,259 @@ def list_findings(assessment_id: str | None = None, severity: str | None = None)
     try:
         # §14g: order by created_at (chronological), assessment_id as a
         # deterministic tiebreak -- NOT by random-hex assessment_id.
+        # F1 (Phase 8 review): rows stored from an assessment's
+        # `resolved` array (lifecycle 'resolved') are not live
+        # findings — excluding them here keeps this list in agreement
+        # with the assessment's own findings array (and with the
+        # paged query, which drops a canonical whose latest row is
+        # resolved). NULL lifecycle (pre-Phase-5 rows) counts as live.
         q = ("SELECT f.data_json, f.assessment_id, a.project_id AS _project_id"
              " FROM findings f JOIN assessments a ON a.id = f.assessment_id")
-        cond, params = [], []
+        cond, params = ["(f.lifecycle IS NULL OR f.lifecycle != 'resolved')"], []
         if assessment_id:
             cond.append("f.assessment_id=?"); params.append(assessment_id)
         if severity:
             cond.append("f.severity=?"); params.append(severity)
-        if cond:
-            q += " WHERE " + " AND ".join(cond)
+        q += " WHERE " + " AND ".join(cond)
         q += " ORDER BY a.created_at ASC, f.assessment_id ASC, f.finding_id ASC"
         raw = [{"assessment_id": r["assessment_id"], "_project_id": r["_project_id"],
                 **json.loads(r["data_json"])}
                for r in conn.execute(q, params).fetchall()]
         return _overlay_dispositions(conn, raw)
+    finally:
+        conn.close()
+
+
+# --- Phase 8 Milestone 4: server-side findings query ------------------------
+# All filtering / sorting / pagination happens in SQL. The browser
+# never receives more than one page, and the total is the count of
+# canonical groups (not rows) so the UI's "N findings" is honest.
+
+_QUERY_SEVERITIES = ("critical", "high", "medium", "low", "info")
+_QUERY_RISK_BANDS = ("critical", "high", "medium", "low", "minimal", "unassessed")
+_QUERY_APPLICABILITY = ("applicable", "not_applicable_in_config", "unknown")
+_QUERY_REACHABILITY = ("proven", "unproven", "unreachable")
+_QUERY_SORTS = ("severity", "risk_score", "risk_band", "title", "created_at")
+_SEVERITY_RANK = ("CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+                  "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END")
+
+
+def _like_escaped(term: str) -> str:
+    """Escape LIKE wildcards so a search term is literal text."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def query_findings(*, assessment_id: str | None = None,
+                   severity: str | None = None,
+                   risk_band: str | None = None,
+                   scanner: str | None = None,
+                   category: str | None = None,
+                   applicability: str | None = None,
+                   reachability: str | None = None,
+                   remediation_state: str | None = None,
+                   q: str | None = None,
+                   sort_by: str = "severity", sort_dir: str = "asc",
+                   page: int = 1, page_size: int = 20) -> dict:
+    """Server-side findings query (Phase 8 Milestone 4).
+
+    Returns {"items", "total", "page", "page_size", "total_pages",
+    "by_severity", "by_risk_band"}. ``items`` is one row per
+    CANONICAL finding per project: rows sharing a canonical id are
+    grouped (``PARTITION BY project_id, canonical_id``) and only the
+    latest assessment's row is kept, with ``assessments_seen`` (how
+    many stored assessments contain this canonical) and
+    ``member_count`` (merged_from members, 1 when unmerged) attached.
+    A canonical whose latest row is a ``resolved`` row (stored from
+    an assessment's ``resolved`` array) is NOT a live finding and the
+    group is dropped — resolved findings are visible through the
+    assessment's lifecycle section and through comparison, never as
+    live rows on the Findings page (F1, Phase 8 review).
+    When ``assessment_id`` is given the grouping is by finding id
+    instead, so one assessment's rows are shown exactly as stored
+    (a pre-merge assessment's member rows are historical snapshot
+    rows, not duplicates to collapse — the representative of a
+    collapsed group would be an arbitrary member row without
+    merged_from), except that the assessment's own ``resolved`` rows
+    are likewise excluded, so the listing agrees with the
+    assessment's findings array. The representative row's ``data_json`` already carries
+    ``merged_from`` / ``severities_by_source`` / ``risk`` verbatim,
+    so no member evidence is lost by grouping. Filters apply to the
+    representative row (its stored columns / its risk JSON /
+    its live remediation state from finding_history); the total and
+    the facet counts are computed over the same filtered, deduped
+    set as the page. ``risk_band="unassessed"`` matches findings
+    with no risk assessment (NULL risk_band); applicability /
+    reachability "unknown" likewise matches a missing risk field.
+    Raises ValueError on an invalid enum / sort / page value (the
+    endpoint turns it into a 400)."""
+    if severity is not None and severity not in _QUERY_SEVERITIES:
+        raise ValueError(f"invalid severity: {severity!r}")
+    if risk_band is not None and risk_band not in _QUERY_RISK_BANDS:
+        raise ValueError(f"invalid risk_band: {risk_band!r}")
+    if applicability is not None and applicability not in _QUERY_APPLICABILITY:
+        raise ValueError(f"invalid applicability: {applicability!r}")
+    if reachability is not None and reachability not in _QUERY_REACHABILITY:
+        raise ValueError(f"invalid reachability: {reachability!r}")
+    if remediation_state is not None:
+        if remediation_state not in _history().REMEDIATION_STATES:
+            raise ValueError(f"invalid remediation_state: {remediation_state!r}")
+    if sort_by not in _QUERY_SORTS:
+        raise ValueError(f"invalid sort_by: {sort_by!r}")
+    if sort_dir not in ("asc", "desc"):
+        raise ValueError(f"invalid sort_dir: {sort_dir!r}")
+    if page < 1:
+        raise ValueError("page must be >= 1")
+    if page_size < 1 or page_size > 100:
+        raise ValueError("page_size must be between 1 and 100")
+
+    conn = connect()
+    try:
+        cond, params = [], []
+        if assessment_id:
+            cond.append("f.assessment_id=?"); params.append(assessment_id)
+        if severity:
+            cond.append("f.severity=?"); params.append(severity)
+        if risk_band:
+            if risk_band == "unassessed":
+                cond.append("f.risk_band IS NULL")
+            else:
+                cond.append("f.risk_band=?"); params.append(risk_band)
+        if scanner:
+            cond.append("f.source_scanner=?"); params.append(scanner)
+        if category:
+            cond.append("f.category=?"); params.append(category)
+        if applicability:
+            expr = "json_extract(f.data_json, '$.risk.applicability.status')"
+            if applicability == "unknown":
+                cond.append(f"({expr} IS NULL OR {expr}=?)")
+            else:
+                cond.append(f"{expr}=?")
+            params.append(applicability)
+        if reachability:
+            expr = "json_extract(f.data_json, '$.risk.reachability.status')"
+            if reachability == "unknown":
+                cond.append(f"({expr} IS NULL OR {expr}=?)")
+            else:
+                cond.append(f"{expr}=?")
+            params.append(reachability)
+        if q:
+            pat = f"%{_like_escaped(q)}%"
+            cond.append("(f.title LIKE ? ESCAPE '\\' OR f.rule_id LIKE ? ESCAPE '\\'"
+                        " OR f.asset LIKE ? ESCAPE '\\' OR f.category LIKE ? ESCAPE '\\'"
+                        " OR f.finding_id LIKE ? ESCAPE '\\' OR f.canonical_id LIKE ? ESCAPE '\\'"
+                        " OR json_extract(f.data_json, '$.description') LIKE ? ESCAPE '\\')")
+            params.extend([pat] * 7)
+        where = (" WHERE " + " AND ".join(cond)) if cond else ""
+        # The live remediation state lives in finding_history, keyed
+        # by canonical id (falling back to the member id for rows
+        # whose history predates canonicalisation). It is a scalar
+        # subquery so the join can never duplicate a findings row.
+        # Two CTEs: `raw` computes the canonical key once; `base`
+        # adds the state via two scalar subqueries (canonical row
+        # first, member row as fallback) — a scalar subquery over the
+        # findings table itself cannot reference f.finding_id when
+        # the outer SELECT list also projects it (SQLite: "no such
+        # column: f.finding_id"), and an ORDER BY inside a scalar
+        # subquery cannot correlate on an outer column either, so the
+        # preference is expressed with COALESCE, not ORDER BY.
+        rem_expr = (
+            "COALESCE("
+            "(SELECT fh.remediation_state FROM finding_history fh"
+            " WHERE fh.project_id=_project_id AND fh.finding_id=_canon LIMIT 1),"
+            "(SELECT fh.remediation_state FROM finding_history fh"
+            " WHERE fh.project_id=_project_id AND fh.finding_id=_fid LIMIT 1))")
+        # Assessment-scoped: partition by finding id (rows shown
+        # exactly as stored); otherwise partition by canonical id.
+        # The ROW_NUMBER tiebreak ends on _fid so the representative
+        # is deterministic even when two rows share a created_at.
+        # assessments_seen is a plain grouped aggregate (SQLite does
+        # not support DISTINCT inside a window function): when
+        # assessment-scoped every row is seen in exactly 1 assessment.
+        partition = ("PARTITION BY base._project_id, base._fid" if assessment_id
+                     else "PARTITION BY base._project_id, base._canon")
+        seen_cte = (
+            " seen AS (SELECT _project_id, _canon, 1 AS _seen FROM base"
+            " GROUP BY _project_id, _canon)," if assessment_id else
+            " seen AS (SELECT _project_id, _canon,"
+            " COUNT(DISTINCT assessment_id) AS _seen FROM base"
+            " GROUP BY _project_id, _canon),")
+        base = (
+            "WITH raw AS ("
+            " SELECT f.data_json, f.assessment_id, a.created_at AS _created_at,"
+            " a.project_id AS _project_id, f.finding_id AS _fid, f.severity,"
+            " f.risk_score, f.risk_band, f.title, f.lifecycle,"
+            " COALESCE(NULLIF(f.canonical_id,''), f.finding_id) AS _canon"
+            " FROM findings f JOIN assessments a ON a.id = f.assessment_id"
+            f"{where}),"
+            " base AS (SELECT *,"
+            f" {rem_expr} AS _rem_state FROM raw),"
+            + seen_cte +
+            " ranked AS ("
+            f" SELECT base.*, seen._seen, ROW_NUMBER() OVER ({partition}"
+            " ORDER BY _created_at DESC, assessment_id DESC, _fid ASC) AS _rn"
+            " FROM base JOIN seen ON seen._project_id = base._project_id"
+            " AND seen._canon = base._canon),"
+            # F1 (Phase 8 review): a canonical whose LATEST row is a
+            # `resolved` row (stored from an assessment's `resolved`
+            # array) is a resolved finding, not a live one — the group
+            # is dropped, not shown via an older live row. The filter
+            # is on the representative row only, after ranking: a
+            # finding live in the latest assessment stays even if an
+            # older assessment resolved it and it later reappeared.
+            # NULL lifecycle (pre-Phase-5 rows) counts as live.
+            " deduped AS (SELECT * FROM ranked WHERE _rn = 1"
+            " AND (lifecycle IS NULL OR lifecycle <> 'resolved')"
+            + (" AND _rem_state = ?" if remediation_state else "")
+            + ")"
+        )
+        qparams = list(params)
+        if remediation_state:
+            qparams.append(remediation_state)
+        total = conn.execute(
+            base + " SELECT COUNT(*) FROM deduped", qparams).fetchone()[0]
+        by_severity = {s: 0 for s in _QUERY_SEVERITIES}
+        for r in conn.execute(
+                base + " SELECT severity, COUNT(*) FROM deduped"
+                " GROUP BY severity", qparams).fetchall():
+            if r[0] in by_severity:
+                by_severity[r[0]] = r[1]
+        by_risk_band = {b: 0 for b in _QUERY_RISK_BANDS}
+        for r in conn.execute(
+                base + " SELECT COALESCE(risk_band, 'unassessed'), COUNT(*)"
+                " FROM deduped GROUP BY risk_band", qparams).fetchall():
+            if r[0] in by_risk_band:
+                by_risk_band[r[0]] = r[1]
+        # Stable sort: the requested key, then canonical id, then
+        # assessment id — two rows never swap order between pages.
+        direction = "ASC" if sort_dir == "asc" else "DESC"
+        if sort_by == "severity":
+            order = f"ORDER BY {_SEVERITY_RANK.replace('f.severity', 'severity')} {direction}"
+        elif sort_by == "risk_score":
+            order = f"ORDER BY (risk_score IS NULL) ASC, risk_score {direction}"
+        elif sort_by == "risk_band":
+            order = (f"ORDER BY (risk_band IS NULL) ASC, CASE risk_band WHEN 'critical' THEN 0"
+                     f" WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END {direction}")
+        elif sort_by == "title":
+            order = f"ORDER BY title COLLATE NOCASE {direction}"
+        else:  # created_at
+            order = f"ORDER BY _created_at {direction}"
+        order += ", _canon ASC, assessment_id ASC"
+        offset = (page - 1) * page_size
+        rows = conn.execute(
+            base + f" SELECT * FROM deduped {order} LIMIT ? OFFSET ?",
+            qparams + [page_size, offset]).fetchall()
+        raw = [{"assessment_id": r["assessment_id"], "_project_id": r["_project_id"],
+                "_assessments_seen": r["_seen"],
+                **json.loads(r["data_json"])} for r in rows]
+        items = _overlay_dispositions(conn, raw)
+        for item in items:
+            item["assessments_seen"] = item.pop("_assessments_seen", 1)
+            merged = item.get("merged_from") or []
+            item["member_count"] = len(merged) if merged else 1
+        total_pages = (total + page_size - 1) // page_size if total else 0
+        return {"items": items, "total": total, "page": page,
+                "page_size": page_size, "total_pages": total_pages,
+                "by_severity": by_severity, "by_risk_band": by_risk_band}
     finally:
         conn.close()
 
@@ -1843,6 +2457,73 @@ def update_finding_status(conn: sqlite3.Connection, assessment_id: str,
         (status, json.dumps(finding), assessment_id, finding_id))
 
 
+def _stored_assessments_for_project(conn: sqlite3.Connection,
+                                     project_id: str) -> list[dict]:
+    """Stored assessment rows for a project in created_at order, each
+    with its parsed data_json. A row whose data_json does not parse is
+    skipped (logged): one corrupt stored row must not wedge the
+    consistency check or a repair."""
+    out: list[dict] = []
+    for row in conn.execute(
+            "SELECT id, created_at, data_json FROM assessments"
+            " WHERE project_id=? ORDER BY created_at ASC, id ASC",
+            (project_id,)).fetchall():
+        try:
+            data = json.loads(row["data_json"])
+        except Exception:
+            logger.warning(
+                "consistency check: stored assessment %s has unparseable"
+                " data_json; skipped", row["id"])
+            continue
+        if isinstance(data, dict):
+            out.append({"id": row["id"], "created_at": row["created_at"],
+                        "data": data})
+    return out
+
+
+def _unmerged_assessments(conn: sqlite3.Connection, project_id: str,
+                          history: dict) -> list[dict]:
+    """Phase 8 Milestone 1: stored assessments with >= 1 finding
+    (findings + resolved arrays) that history.json does not know
+    about -- the signature of an import interrupted after the
+    assessment rows committed but before the history merge ran, or of
+    a merge skipped because history.json was corrupt at import time.
+    A finding counts as known when its id, or the id it resolves to
+    through either alias map, is a history key. Returns the assessment
+    dicts in created_at order (the merge order), each annotated with
+    its `missing_finding_ids`."""
+    history_mod = _history()
+    hist_findings = history.get("findings") or {}
+    db_aliases = _alias_map_for_project(conn, project_id)
+
+    def _known(fid: str) -> bool:
+        if fid in hist_findings:
+            return True
+        canonical = history_mod.resolve_canonical_id(history, fid)
+        if canonical != fid and canonical in hist_findings:
+            return True
+        current = fid
+        seen: set[str] = set()
+        while current in db_aliases and current not in seen:
+            seen.add(current)
+            current = db_aliases[current]
+            if current in hist_findings:
+                return True
+        return False
+
+    unmerged: list[dict] = []
+    for assessment in _stored_assessments_for_project(conn, project_id):
+        data = assessment["data"]
+        missing = sorted({f["id"] for key in ("findings", "resolved")
+                          for f in data.get(key) or []
+                          if isinstance(f, dict) and f.get("id")
+                          and not _known(f["id"])})
+        if missing:
+            assessment["missing_finding_ids"] = missing
+            unmerged.append(assessment)
+    return unmerged
+
+
 def check_history_consistency(conn: sqlite3.Connection, project_id: str,
                               history: dict) -> dict:
     """Compare history.json against the SQLite finding_history projection
@@ -1912,9 +2593,29 @@ def check_history_consistency(conn: sqlite3.Connection, project_id: str,
             mismatches.append({"finding_id": fid, "field": "missing_in_history",
                                "history_value": None,
                                "sqlite_value": row["disposition"]})
+    # Phase 8 Milestone 1: assessment coverage. A stored assessment
+    # whose findings history.json does not know about proves an import
+    # interrupted after the assessment rows committed but before the
+    # history merge ran -- a state the history-vs-projection comparison
+    # above cannot see, because both sides agree with each other while
+    # the assessment's findings are missing from both.
+    for assessment in _unmerged_assessments(conn, project_id, history):
+        for fid in assessment["missing_finding_ids"]:
+            mismatches.append({"finding_id": fid,
+                               "field": "assessment_not_merged",
+                               "history_value": None,
+                               "sqlite_value": assessment["id"]})
     if hist_findings:
+        # A NULL recorded checksum is a projection-only row (no
+        # authoritative checksum was ever recorded for it); it means
+        # "unknown", not "stale", and must not by itself report a
+        # checksum mismatch -- the orphan is already reported above
+        # as missing_in_history. Only a recorded, differing checksum
+        # proves a crash between the authoritative write and the
+        # projection update.
         bad = sorted({r["history_checksum"] for r in rows
-                      if r["history_checksum"] != current_checksum})
+                      if r["history_checksum"] is not None
+                      and r["history_checksum"] != current_checksum})
         if not rows or bad:
             mismatches.append({"finding_id": None, "field": "history_checksum",
                                "history_value": current_checksum,
@@ -1923,13 +2624,44 @@ def check_history_consistency(conn: sqlite3.Connection, project_id: str,
 
 
 def repair_history_projection(conn: sqlite3.Connection, project_id: str,
-                              history: dict) -> None:
+                              history: dict, root) -> dict:
     """Repair by re-deriving the SQLite finding_history rows from
     history.json (history.json always wins; never the reverse). Removes
     projection rows for the project that have no history record, then
     upserts every history finding with the current checksum. Does NOT
-    commit -- the caller owns the transaction."""
+    commit -- the caller owns the transaction.
+
+    Phase 8 Milestone 1: before re-deriving, any stored assessment
+    whose findings history.json does not know about is re-merged into
+    history.json with the import-time merge (_merge_assessment_into_history)
+    -- the same merge a successful import would have run, under the same
+    rules (a snapshot never sources a disposition, a remediation state,
+    or a risk assessment). Without this step a repair could never
+    converge: the projection would be re-derived from a history that is
+    itself missing the assessment's findings. The re-merge only ever
+    adds lifecycle / last_seen knowledge; human state is never
+    overwritten by snapshot data, and no assessment history is
+    fabricated -- the merged rows come from stored assessment records.
+    `root` is the project directory; the caller MUST hold the history
+    lock (the endpoint does) because save_history rewrites history.json.
+    Returns a report of what the repair did."""
     history_mod = _history()
+    # Step 1 (Phase 8): re-merge unmerged stored assessments into the
+    # authoritative history, in created_at order. Only when root is
+    # given (the endpoint always passes it); without a root there is
+    # nowhere to save the merged history, so this step is skipped and
+    # the report says so.
+    assessments_remerged: list[str] = []
+    history_changed = False
+    if root is not None:
+        db_aliases = _alias_map_for_project(conn, project_id)
+        for assessment in _unmerged_assessments(conn, project_id, history):
+            if _merge_assessment_into_history(
+                    history, assessment["data"], db_aliases=db_aliases):
+                history_changed = True
+            assessments_remerged.append(assessment["id"])
+        if history_changed:
+            history_mod.save_history(Path(root), history)
     checksum = history.get("checksum") or history_mod.compute_checksum(
         history.get("findings") or {})
     keep = set((history.get("findings") or {}).keys())
@@ -1958,10 +2690,17 @@ def repair_history_projection(conn: sqlite3.Connection, project_id: str,
     existing = [r["finding_id"] for r in conn.execute(
         "SELECT finding_id FROM finding_history WHERE project_id=?",
         (project_id,)).fetchall()]
+    orphan_rows_removed = 0
     for fid in existing:
         if fid not in keep and _resolve(fid) not in keep:
             conn.execute(
                 "DELETE FROM finding_history WHERE project_id=? AND finding_id=?",
                 (project_id, fid))
+            orphan_rows_removed += 1
     write_history_projection(conn, project_id, history, checksum)
     _sync_aliases(conn, project_id, history.get("id_aliases") or {})
+    return {"assessments_remerged": assessments_remerged,
+            "history_changed": history_changed,
+            "history_remerge_skipped": root is None,
+            "orphan_rows_removed": orphan_rows_removed,
+            "projection_rows_rederived": len(keep)}

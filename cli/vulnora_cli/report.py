@@ -337,6 +337,50 @@ def _cvss_html(f: dict) -> str:
     return out
 
 
+def _lifecycle_html(assessment: dict) -> str:
+    """Phase 8 Milestone 6: the lifecycle summary for this scan
+    (new / existing / resolved / reappeared / coverage_gap, from
+    history.apply_scan) and the findings this scan resolved. Display
+    only — the data comes from the stored assessment."""
+    ls = assessment.get("lifecycle_summary") or {}
+    if not ls:
+        return ""
+    parts = ["<h2>Finding lifecycle — this scan</h2>"
+             f"<p>New: <b>{ls.get('new', 0)}</b> · Existing: "
+             f"<b>{ls.get('existing', 0)}</b> · Resolved: "
+             f"<b>{ls.get('resolved', 0)}</b> · Reappeared: "
+             f"<b>{ls.get('reappeared', 0)}</b> · Coverage gap: "
+             f"<b>{ls.get('coverage_gap', 0)}</b></p>"
+             "<p><i>“Resolved” here means the finding was seen before "
+             "and this scan had coverage of its source and did not "
+             "observe it. A finding absent under incomplete coverage "
+             "is a coverage gap, not a resolution.</i></p>"]
+    resolved = assessment.get("resolved") or []
+    if resolved:
+        items = "".join(
+            f"<li>{html.escape(f.get('severity', ''))} — "
+            f"{html.escape(f.get('title', ''))}"
+            f" ({html.escape(f.get('rule_id', ''))})</li>"
+            for f in resolved)
+        parts.append(f"<p>Resolved this scan ({len(resolved)}):</p>"
+                     f"<ul>{items}</ul>")
+    return "".join(parts)
+
+
+def _partial_html(assessment: dict) -> str:
+    """Phase 8 Milestone 6: an explicit PARTIAL banner naming the
+    failed scanners, so a printed/exported report can never be read
+    as a complete scan when coverage was incomplete."""
+    failed = assessment.get("incomplete_scanners") or []
+    if not failed:
+        return ""
+    return ("<p><b>PARTIAL SCAN — incomplete coverage: "
+            + html.escape(", ".join(failed))
+            + " did not complete. Findings from those scanners are "
+              "missing from this report; absence of a finding is not "
+              "evidence it does not exist.</b></p>")
+
+
 def render_html(assessment: dict) -> str:
     # Defence-in-depth: re-redact before rendering (html.escape alone
     # does not remove a secret — it only escapes it).
@@ -359,17 +403,20 @@ def render_html(assessment: dict) -> str:
                  f"<td>{ev}{_finding_notes(f, groups_by_id)}{_risk_html(f)}{_cvss_html(f)}<p>{html.escape(f.get('remediation',''))}</p>{_remediation_html(f)}</td></tr>")
     scanners = ", ".join(f"{k}: {v}" for k, v in assessment.get("scanner_status", {}).items())
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>Vulnora report — {html.escape(assessment['project_name'])}</title>
-<style>body{{background:#05060a;color:#e5e7eb;font-family:system-ui,sans-serif;margin:40px}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #1f2937;padding:8px;text-align:left;vertical-align:top}}th{{background:#0f172a}} .sev-critical{{color:#f87171}} .sev-high{{color:#fb923c}} .sev-medium{{color:#facc15}} .sev-low{{color:#60a5fa}} .sev-info{{color:#9ca3af}} a{{color:#38bdf8}} .remediation{{border-left:3px solid #38bdf8;padding-left:12px;margin-top:8px}} .remediation pre{{background:#0f172a;padding:8px;overflow-x:auto;white-space:pre-wrap}} .risk{{border-left:3px solid #a78bfa;padding-left:12px;margin-top:8px}}</style></head>
+<style>body{{background:#05060a;color:#e5e7eb;font-family:system-ui,sans-serif;margin:40px}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #1f2937;padding:8px;text-align:left;vertical-align:top}}th{{background:#0f172a}} .sev-critical{{color:#f87171}} .sev-high{{color:#fb923c}} .sev-medium{{color:#facc15}} .sev-low{{color:#60a5fa}} .sev-info{{color:#9ca3af}} a{{color:#38bdf8}} .remediation{{border-left:3px solid #38bdf8;padding-left:12px;margin-top:8px}} .remediation pre{{background:#0f172a;padding:8px;overflow-x:auto;white-space:pre-wrap}} .risk{{border-left:3px solid #a78bfa;padding-left:12px;margin-top:8px}}@media print{{body{{background:#fff;color:#000;margin:20px}}th{{background:#eee}}td,th{{border-color:#999}}a{{color:#0366d6}} .remediation,.risk{{border-left-color:#666}} .remediation pre{{background:#f6f8fa}}}}</style></head>
 <body><h1>Vulnora — {html.escape(assessment['project_name'])}</h1>
 <p>Assessment <code>{assessment['id']}</code> · {assessment['created_at']} · target {html.escape(assessment['target'])}</p>
 <p>Total findings: <b>{s['total']}</b> — {html.escape(json.dumps(s['by_severity']))}</p>
 <p>By risk band: {html.escape(json.dumps(s.get('by_risk_band', {})))}</p>
 <p>Scanners: {html.escape(scanners)}</p>
+{_partial_html(assessment)}
+<p><i>To save this report as PDF, use your browser's Print → Save as PDF. There is no separate PDF file — the printed page is the report, with the same findings, risk scores and honesty labels.</i></p>
 <p><b>Warning: Scanner isolation is NOT implemented in this prototype. Do not scan arbitrary untrusted repositories.</b></p>
 <p><i>Findings come from real scanner runs or labelled Vulnora checks. Absence of findings is not a security certification.</i></p>
 <p><i>How to read severity: severity is the vulnerability&rsquo;s severity (GHSA/CVSS where available), not proof it is exploitable in this application. Dependency findings mean the installed version is in the affected range; their reachability in this application is unproven unless app code is shown calling the vulnerable function. A critical dependency finding is therefore not a confirmed exploitable vulnerability. Confidence is about the evidence for the finding, not about exploitability.</i></p>
 <p><i>How to read risk: risk is a separate deterministic score (model {html.escape(_RISK_MODEL_LABEL)}) combining severity, applicability in this scanned configuration, reachability, confidence and exposure. Risk never replaces severity — both are shown — and a low or unknown risk is never a claim that a finding is safe or not exploitable.</i></p>
 <p><i>Vulnora recommends fixes; it does not apply patches, modify code, or upgrade dependencies. Every recommendation in this report must be reviewed and applied by a human.</i></p>
 <table><tr><th>Severity</th><th>Risk</th><th>Title</th><th>Category</th><th>Source</th><th>CWE/CVE</th><th>Confidence · Provenance</th><th>Evidence &amp; remediation</th></tr>{rows or '<tr><td colspan=8>No findings.</td></tr>'}</table>
+{_lifecycle_html(assessment)}
 {_groups_html(assessment)}
 </body></html>"""

@@ -232,7 +232,8 @@ def test_cli_partial_scan_flags_coverage_limited(tmp_path, monkeypatch):
 
     def fake_run_all(root_, rules, wanted=None, max_workers=None,
                      extra_tasks=None, tmpdir=None, total_timeout=None,
-                     cache=None, cache_keys=None, identity_key=None):
+                     cache=None, cache_keys=None, identity_key=None,
+                     progress_cb=None):
         out = {}
         for name in sorted((wanted or set())):
             if name == "osv-scanner":
@@ -285,7 +286,8 @@ def test_partial_scan_d6_corroboration_loss(tmp_path, monkeypatch):
     def fake_run_all(trivy_failed):
         def run(root_, rules, wanted=None, max_workers=None,
                 extra_tasks=None, tmpdir=None, total_timeout=None,
-                cache=None, cache_keys=None, identity_key=None):
+                cache=None, cache_keys=None, identity_key=None,
+                progress_cb=None):
             out = {}
             for name in sorted((wanted or set())):
                 if name == "trivy":

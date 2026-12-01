@@ -33,6 +33,7 @@ from vulnora_cli.checks_nextjs_supabase import run_checks
 from vulnora_cli.discovery import discover
 from vulnora_cli.identity import identity_key_id, load_or_create_identity_key
 from vulnora_cli.normalize import canonical_merge, dedupe, sort_findings
+from vulnora_cli.privacy import redact_text
 from vulnora_cli.remediation import RemediationEngine
 from vulnora_cli.report import render_html
 from vulnora_cli.risk import RiskEngine
@@ -48,6 +49,26 @@ FILE_LOCALITY_AUDIT = RULES_DIR / "FILE-LOCALITY-AUDIT.md"
 
 ISOLATION_WARNING = ("WARNING: Scanner isolation is NOT implemented in this prototype. "
                      "Do not scan arbitrary untrusted repositories.")
+
+# Phase 8 Milestone 3: machine-readable progress lines. The server runs
+# the CLI as a subprocess and parses lines with this prefix to drive
+# live per-scanner progress; everything else on stdout is human text.
+# The detail field is redacted before printing, exactly like the
+# server's stdout tail. A consumer must ignore lines without the
+# prefix — the prefix is the whole contract.
+PROGRESS_PREFIX = "VULNORA-PROGRESS "
+
+
+def _cli_progress(event: dict) -> None:
+    """Print one progress event as a single machine-readable line.
+
+    The event dict comes from scanners.run_all_scanners; only the
+    detail string can carry project content, and it is redacted here
+    before it reaches stdout."""
+    event = dict(event)
+    if event.get("detail"):
+        event["detail"] = redact_text(str(event["detail"]))
+    print(PROGRESS_PREFIX + json.dumps(event), flush=True)
 
 
 def _semgrep_audit_ok(rules_dir: Path) -> bool:
@@ -204,6 +225,7 @@ def cmd_scan(args) -> int:
         total_timeout=total_timeout,
         cache=_cache, cache_keys=cache_keys,
         identity_key=identity_key,
+        progress_cb=_cli_progress,
         **scan_kwargs)
     findings = []
     failed = []

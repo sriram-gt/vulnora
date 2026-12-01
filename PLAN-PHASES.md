@@ -809,6 +809,256 @@ missing `FindingTable.tsx` from `PLAN.md`), `web/src/api.ts`,
   assessments (CLI JSON vs server SQLite) before adding features
   on top of either.
 
+**Milestone 1 — Assessment Store Reconciliation (done 2026-12-01,
+backend only, no web/ changes):** the Phase 4 authoritative-store
+decision is confirmed (`history.json` authoritative for disposition /
+remediation state; assessment JSONs are the scan records; SQLite is a
+projection) and recorded in `docs/STORE-RECONCILIATION.md`. Duplicate
+imports are idempotent (one stored record, no disposition /
+remediation / risk loss). Both interruption windows are detectable
+and repairable: a crash between the `history.json` write and the
+projection write (checksum mismatch), and a crash between the
+assessment commit and the history merge (new `assessment_not_merged`
+coverage check — previously invisible). Repair re-merges unmerged
+stored assessments into `history.json` with the import-time merge,
+then re-derives the projection from `history.json` (never the
+reverse), and returns a `repair` report. Import/scan responses carry
+a structured `projection_sync` status instead of silent success; a
+NULL recorded checksum no longer flags a project stale. No new
+migration (schema stays v11 — the existing checksum/alias columns
+sufficed). Tests: `tests/test_store_reconciliation.py` (10 tests).
+
+**Milestone 2 — Dashboard foundation (done 2026-12-01):** the
+dashboard is now a real app shell over live backend data only.
+Vitest 3.2.7 + Testing Library 16 + jest-dom 6 + jsdom (`npm run
+test`, `vitest.config.ts`, `src/test/setup.ts`) is the frontend
+harness for all later Phase 8 milestones. `web/src/api.ts` is the
+single typed client: every endpoint used has a typed contract,
+every fetch failure surfaces as an `ApiError` (status + the
+server's own detail, `data` carrying the parsed error body), and
+every page renders a loading / empty / error state instead of a
+blank screen or a guessed number. Persistent navigation — Overview,
+Findings, Assessments, Scans, Settings — with the old `/projects`
+route redirecting to `/assessments`. Overview rebuilds
+`Dashboard.tsx` from live data: latest assessment summary,
+severity distribution, risk-band distribution (counted from each
+finding's `risk.band`; pre-Phase-7 assessments say so honestly),
+scanner coverage from `scanner_details`, recent assessments.
+Findings is the cross-assessment list (severity + scanner filters).
+Assessments is the history list grouped by project. Settings was
+audited first: the only real server functionality is `GET
+/api/health` plus assessment counts, so the page shows exactly
+that, the stored-data counts, and the real CLI cache commands as
+commands — no decorative controls, no fake buttons. Reports and the
+history comparison/diff view are later milestones and are
+deliberately NOT in the nav: a link to a page with no real function
+behind it would be a placeholder.
+
+**Milestone 3 — Scan progress & scanner status (done 2026-12-01):**
+`POST /api/scans` is async now: it creates a scan job, starts the
+scan in a background thread, and returns 202 with the job id
+immediately; a second scan while one runs is 409
+`scan_already_running` naming the running job (the single-scan
+semaphore is preserved; only the status code changed, 429 → 409).
+`GET /api/scan-jobs/{job_id}` (and the list `GET /api/scan-jobs`)
+reports the job status (`queued` / `running` / `completed` /
+`partial` / `failed`), an honest stage label (`queued` /
+`starting` / `scanning` / `importing` / `done` / `failed` — no
+percentage anywhere), and one entry per scanner. Per-scanner live
+state is real, not inferred: `run_all_scanners` gained an optional
+`progress_cb` (plan event naming exactly the tasks that will run,
+then one event per scanner as its result lands), and the CLI prints
+`VULNORA-PROGRESS <json>` lines (detail redacted, `flush=True`,
+child run with `-u`) that the server parses from the subprocess
+stdout as it streams. A scanner stays `pending` (planned, no result
+yet) until the CLI reports it; a failed / unavailable / timed-out
+scanner is shown as such, never as successful; exit 3 is `partial`
+with `incomplete_scanners` named, in the job and on the Scans page
+(`PARTIAL` banner) and the Overview. The job registry
+(`server/scan_jobs.py`) is in-memory only, capped at 50 jobs: a
+server restart loses every job record (GET is then 404) and orphans
+the running CLI child, which may still write its assessment file —
+but the dead server never imports it, so it only appears after an
+explicit `POST /api/assessments/{aid}/import` or a re-scan; the
+semaphore is in-memory too, so a restart can never wedge it. The
+two Phase 4 tests that read the assessment out of the synchronous
+scan response were updated to poll the job endpoint. Tests:
+`tests/test_scan_jobs.py` (10 tests: lifecycle, live progress
+mix, 409, partial labelling, failed/no-assessment, unknown/bad id,
+plus real-CLI end-to-end on both fixtures) and 16 frontend tests
+(Vitest + Testing Library: app shell/nav, Overview rendering with
+mocked API, scan-progress running/partial/failed, 409, API error
+states). Baselines unchanged: vulnerable 51 (5/21/21/4), clean 0,
+risk bands 8/18/21/4.
+
+**Milestones 4–5 — Findings management + risk experience (done
+2026-12-01):** `GET /api/findings` gained a server-side query
+(`server/db.py: query_findings`): every filter (severity, risk
+band incl. `unassessed`, scanner, category, applicability,
+reachability, remediation state, assessment), full-text search
+(title / rule / asset / category / id / description, LIKE
+wildcards escaped), stable sorting (severity, risk score, risk
+band, title, created_at + canonical-id tiebreak) and pagination
+(page 1-based, page_size 1–100) run in SQL — the browser only
+ever receives one page. The response is a paged envelope
+`{items, total, page, page_size, total_pages, by_severity,
+by_risk_band}`; totals and facet counts are computed over the
+same filtered, deduped set as the page. One row per canonical
+finding per project (window-function grouping, latest
+assessment's row wins, `assessments_seen` + `member_count`
+attached; the representative row's `data_json` already carries
+`merged_from` / `severities_by_source` / `risk`, so no member
+evidence is lost). Assessment-scoped queries partition by
+finding id instead, so one assessment's rows are shown exactly
+as stored. The legacy plain-list shape is kept when only
+`assessment_id` / `severity` (or neither) is passed; invalid
+values are 400. Remediation state filters through a scalar
+subquery on `finding_history` (canonical row first, member row
+fallback — SQLite cannot correlate an ORDER BY inside a scalar
+subquery, so the preference is a COALESCE of two subqueries).
+The Findings page (`web/src/pages/Findings.tsx`) was rebuilt on
+this endpoint: all eight filters + search + sort + pagination,
+expandable contributing-scanner evidence (per-scanner severity
+and rule, member ids, severity-by-source), severity + risk band
++ risk score columns, remediation-state indicator, and a risk
+distribution rendered from the server's facet counts. Finding
+detail (`FindingDetail.tsx`) now shows canonical id, member
+ids, lifecycle/disposition, first/last seen, affected asset +
+location, scanner provenance, CVSS per-authority, risk score +
+band + applicability + reachability + confidence + exposure +
+contributions + explanation + model version (all read off the
+backend record — the frontend never recalculates risk),
+remediation recommendation + verification + versions, the
+remediation state + its append-only history (new overlay field
+`remediation_state_history` from `finding_history`), and
+limitations; missing fields read "not available", never an
+invented value. Severity stays visibly distinct from risk on
+both pages, with the severity-≠-exploitability explainer kept.
+Tests: `tests/test_findings_query.py` (15 tests: pagination
+totals/boundaries, stable sort, every filter, search, canonical
+grouping, alias resolution, 400s, legacy-shape preservation)
+and 9 new frontend tests (Findings table rendering/filtering/
+pagination/expansion, FindingDetail sections/missing-fields/
+risk display/remediation PATCH). Baselines unchanged:
+vulnerable 51 (5/21/21/4), clean 0, risk bands 8/18/21/4; full
+backend suite 577 passed, frontend 25 passed, dashboard builds
+in ~1.6s. Deliberately NOT built: Reports/exports, history
+comparison, premium UI redesign (later milestones).
+
+**Milestones 6–7 — Reporting & exports + assessment history &
+comparison (done 2026-12-01):** Reports arrives as a real page
+(`web/src/pages/Reports.tsx`, nav item added — it was deliberately
+omitted in Milestone 2 to avoid a placeholder link) listing every
+stored assessment with HTML, JSON and Print / PDF exports. All three
+come from the same stored assessment the dashboard shows: the HTML
+export is the existing CLI report renderer (`render_html`) run
+server-side (`GET /api/assessments/{aid}/export/html`), the JSON
+export is the assessment JSON itself (`GET /api/assessments/{aid}/export/json`,
+identical to `GET /api/assessments/{aid}`), so export and dashboard
+agree on counts, risk bands and scanner coverage by construction —
+tested explicitly. `render_html` gained, additively, an explicit
+PARTIAL banner naming failed scanners and a lifecycle section
+(counts + the scan's resolved findings). PDF is print-to-PDF,
+honestly: the HTML report carries a `@media print` stylesheet and
+the page and the report state the route (browser Print → Save as
+PDF); there is no separate PDF file and none is faked — a second
+PDF renderer would drift from the HTML report. `GET /api/assessments`
+now also returns `project_id`, `by_risk_band`, `lifecycle_summary`,
+`incomplete_scanners`, `scan_mode`, `previous_assessment_id` and
+`remediation_changes` (events carrying that assessment's id in the
+projection's append-only histories); the Assessments page shows
+status (completed/PARTIAL), scanner coverage, risk distribution,
+lifecycle counts and remediation changes per row, plus a comparison
+picker for projects with 2+ scans, and the assessment detail page
+shows the lifecycle summary, that assessment's remediation-state
+changes, and the three export links. Comparison is
+`GET /api/assessments/compare?a=…&b=…` (`server/db.py:
+compare_assessments`) + `/compare`: same-project only (400
+otherwise), earlier scan is the baseline (reversed requests are
+swapped, `swapped: true`), keyed by canonical id, reporting
+introduced / resolved / not-observed / severity-changed /
+risk-changed / applicability- / reachability-changed / remediation
+changes (event histories in the window between the two scans) /
+scanner-coverage differences. Two honesty rules are enforced in the
+endpoint: a finding absent from the later scan is "resolved" only
+under full coverage of its sources (every contributing scanner ok
+**and** later scan full — or the later assessment's own `resolved`
+array names it), otherwise "not_observed" with the reason named; and risk scores
+are compared only when both assessments share one risk-model
+version set, otherwise `risk_scores_comparable: false` with both
+versions named in `risk_model_warning` and no score comparison.
+Tests: `tests/test_reporting.py` (16 tests: export content +
+dashboard consistency, PARTIAL labelling, history fields,
+introduced/resolved/changed, incomplete-coverage non-resolution,
+incremental non-resolution, resolved-array corroboration,
+model-version mismatch + pre-risk-engine incomparability,
+remediation window, reversed-order swap, bad pairs, plus 2 Phase 8
+review tests: multi-scanner canonical resolution needs every
+contributing scanner ok, and its all-ok positive control) and 8 new
+frontend tests in `web/src/test/Reports.test.tsx` (Reports page +
+export links + error/empty states, Assessments history columns +
+compare picker, comparison rendering incl. model-version warning
+and error state) plus the updated shell test (six nav items, Reports
+page real). Full backend suite 597 passed (591 + 6 review fixes:
+3 in `tests/test_findings_query.py`, 2 in `tests/test_reporting.py`,
+1 in `tests/test_scan_jobs.py`), frontend 43 passed (40 + 3 review
+tests in `web/src/test/Assessments.test.tsx`), dashboard builds in 1.58s. Full detail:
+`docs/REPORTING.md`. Baselines unchanged: vulnerable 51 (5/21/21/4),
+clean 0, risk bands 8/18/21/4. Deliberately NOT built: premium UI
+redesign, final polish/accessibility pass (later milestones).
+
+**Milestones 8–9 — Premium UI design system & final polish /
+accessibility (done 2026-12-01, frontend only, no backend or API
+changes):** `web/src/index.css` is now the design system: Tailwind
+v4 `@theme` tokens (AMOLED black `#04050a` page, deep navy surfaces
+`#0b1220` / `#101a2e` / `#16223a`, electric-blue primary `#38bdf8`,
+violet secondary `#a78bfa`, severity colours critical `#f87171` /
+high `#fb923c` / medium `#fde047` / low `#60a5fa` / info `#94a3b8`,
+three AA-passing ink steps, system sans + monospace stacks, 12px
+card / 8px control radii) plus component classes (`.vn-page`,
+`.vn-card`, `.vn-card-inset`, `.vn-btn` / `.vn-btn-primary` /
+`.vn-btn-ghost`, `.vn-field`, `.vn-link`, `.vn-code`,
+`.vn-table` + `.vn-table-wrap`, `.vn-banner-warn` /
+`.vn-banner-danger`, `.vn-panel-risk`, `.vn-bar-track` /
+`.vn-bar-fill`, `.vn-skip-link`). The app shell (`App.tsx`) is a
+sticky, subtly glassed nav (backdrop blur only) with a filled-pill
+active item, a skip link to the `<main id="main-content">`
+landmark, and responsive page padding (16px gutters at 360px,
+24px tablet, 32px desktop). Every page uses the same cards,
+buttons, fields, links, tables and banners; distribution bars
+(Overview severity + risk, Findings risk) are coloured by the same
+severity/band hues as their badges instead of one flat colour;
+finding-detail definition lists stack to one column below 640px;
+all 8 tables scroll horizontally inside `.vn-table-wrap` instead
+of overflowing at narrow widths. Accessibility: a visible 2px
+electric-blue `:focus-visible` ring on every focusable element;
+`prefers-reduced-motion` restrains all animation/transition
+durations; every text colour in the system meets WCAG AA (≥ 4.5:1)
+on the dark surfaces — the old slate-500 (`#64748b`, 3.6:1–4.3:1)
+is no longer used for text anywhere, and severity badge colours
+were already passing (6.3:1–14.2:1) and are unchanged. New
+`web/src/test/Accessibility.test.tsx` (6 tests: skip link +
+landmark, no `aria-hidden` on interactive elements, focus rule
+present, reduced-motion rule present, computed contrast ratios for
+every text colour on all three surfaces, token definitions).
+Visual only by construction: no data, control, label or honesty
+wording changed — PARTIAL banners, coverage warnings, the D6
+limitation text and "not available" states keep their exact
+wording; the only code change besides styling is the shared
+loading pulse dot (decorative, `aria-hidden`). Tests: frontend 40
+passed (34 existing, untouched, + 6 new), dashboard builds in
+1.58s (JS 245.15 kB, CSS 23.33 kB); backend sanity run of the four
+newest backend test files 49 passed. Baselines unchanged:
+vulnerable 51 (5/21/21/4), clean 0, risk bands 8/18/21/4.
+Deliberately NOT done: a live-browser responsive check — no
+headless browser is installed on this machine and the Playwright
+browser download required an interactive approval that timed out,
+so narrow-width verification is static (all tables wrapped,
+responsive classes, no fixed widths above 224px); a live check at
+360px / 768px / desktop is still open for the coordinator.
+Deliberately NOT changed: any backend Python code, any API
+behaviour, fixtures, rules, or Phase 9 work.
+
 **Work (premium UI/UX transformation, later milestone within/after
 Phase 8 — not started now):**
 - Visual direction per the standing product brief: AMOLED black +

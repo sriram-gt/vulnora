@@ -61,7 +61,15 @@ export interface Finding {
   // and the live remediation lifecycle overlay (Phase 6 Stage 7).
   remediation_detail?: RemediationDetail | null;
   remediation_state?: string; remediation_state_updated_at?: string | null;
+  /** Append-only remediation-state history (Phase 8 Milestone 4):
+   * events {from_state, to_state, at, reason, assessment_id?, note?}
+   * from the finding_history projection; [] when never changed. */
+  remediation_state_history?: RemediationStateEvent[];
   disposition?: string; projection_stale?: boolean;
+  /** Phase 8 Milestone 4 (paged query only): how many stored
+   * assessments contain this canonical finding, and how many member
+   * findings were merged into it (1 when unmerged). */
+  assessments_seen?: number; member_count?: number;
   // Phase 7 CVSS provenance + structured risk (absent on pre-Phase-7
   // assessments). cvss_score/cvss_source/nvd_score arrive in JSON for
   // older assessments too, but were untyped before Phase 7.
@@ -111,9 +119,27 @@ export function remediationVerificationLabel(v: string | null | undefined): stri
   return (v && REMEDIATION_VERIFICATION_LABELS[v as RemediationVerification]) || v || "Unknown";
 }
 
-/** Only OSV advisory URLs are rendered as links. Any other URL from
- * API data is shown as plain text — a stored URL is untrusted data
- * and must never become a clickable link to an arbitrary host. */
+/** One append-only remediation-state event (Phase 8 Milestone 4) —
+ * mirrors cli/vulnora_cli/history.py _append_remediation_event. */
+export interface RemediationStateEvent {
+  from_state: string; to_state: string; at: string; reason: string;
+  assessment_id?: string | null; note?: string | null;
+}
+
+/** Server-side findings query (Phase 8 Milestone 4) — every field
+ * maps to a SQL filter/sort in server/db.py query_findings. */
+export interface FindingsQuery {
+  assessment_id?: string; severity?: string; risk_band?: string;
+  scanner?: string; category?: string; applicability?: string;
+  reachability?: string; remediation_state?: string; q?: string;
+  sort_by?: string; sort_dir?: "asc" | "desc";
+  page?: number; page_size?: number;
+}
+export interface PagedFindings {
+  items: Finding[]; total: number; page: number; page_size: number;
+  total_pages: number;
+  by_severity: Record<string, number>; by_risk_band: Record<string, number>;
+}
 const OSV_URL_RE = /^https:\/\/osv\.dev\/vulnerability\/(?:CVE-\d{4}-\d+|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})$/;
 export function isSafeOsvUrl(url: string | null | undefined): boolean {
   return typeof url === "string" && OSV_URL_RE.test(url);
@@ -177,25 +203,194 @@ export function reachabilityFor(f: Finding): { applicability: string; reachabili
     reachabilityShort: inAppCode ? "Code evidenced" : "Unproven",
   };
 }
+export interface LifecycleSummary {
+  new: number; existing: number; resolved: number; reappeared: number; coverage_gap: number;
+}
 export interface AssessmentSummary {
   id: string; project_name: string; target: string; created_at: string;
   total: number; by_severity: Record<string, number>; scanner_status: Record<string, string>;
   by_risk_band?: Record<string, number>;
+  /** Phase 8 Milestone 6: per-assessment history data from
+   * GET /api/assessments — lifecycle counts, incomplete scanners,
+   * scan mode, and how many remediation-state changes this
+   * assessment's id carries in the projection's event histories. */
+  project_id?: string | null;
+  lifecycle_summary?: LifecycleSummary;
+  incomplete_scanners?: string[];
+  scan_mode?: string | null;
+  previous_assessment_id?: string | null;
+  remediation_changes?: number;
 }
+/** One scanner's structured result inside an assessment (Phase 2) —
+ * mirrors cli/vulnora_cli/scanners.py ScannerResult.to_dict. */
+export interface ScannerDetail {
+  status: string; detail: string; duration_s: number; report_bytes: number;
+  retries: number; findings: number; cached: boolean; cache_status: string;
+  cache_key: string; scoped: boolean;
+}
+/** The detail shape. NOTE — API/detail mismatch (known, frontend
+ * works around it; see the total-fallback tests in
+ * AssessmentDetail.test.tsx and Overview.test.tsx): the
+ * AssessmentSummary type declares a top-level `total`, and
+ * GET /api/assessments (list) does send one — but
+ * GET /api/assessments/{id} returns the stored assessment JSON
+ * verbatim, which carries the total only inside `summary.total`.
+ * Pages must therefore read `summary?.total ?? total ??
+ * findings.length` and never trust `total` alone on a detail
+ * response. The clean fix is backend-side (add top-level `total`
+ * to the detail response, or relax the type); until then this
+ * fallback is the contract. */
 export interface Assessment extends AssessmentSummary {
   discovery: Record<string, unknown>; findings: Finding[];
+  scanner_details?: Record<string, ScannerDetail>;
+  incomplete_scanners?: string[];
+  summary?: { total: number; by_severity: Record<string, number>; by_scanner?: Record<string, number>; by_risk_band?: Record<string, number> };
+  project_id?: string; scan_mode?: string; previous_assessment_id?: string | null;
+}
+
+/** A scan job (Phase 8 Milestone 3) — mirrors server/scan_jobs.py.
+ * Status: queued | running | completed | partial | failed. Stage is a
+ * human stage label only (queued / starting / scanning / importing /
+ * done / failed); there is no percentage anywhere in this model.
+ * Per-scanner status starts "pending" (planned, no result yet) and
+ * moves to the real Phase 2 status as the CLI reports it. */
+export type ScanJobStatus = "queued" | "running" | "completed" | "partial" | "failed";
+export type ScanJobScannerStatus = "pending" | "ok" | "unavailable" | "timeout" | "failed" | "invalid_output" | "not_applicable";
+export interface ScanJobScanner {
+  name: string; status: ScanJobScannerStatus; detail?: string | null;
+  duration_s?: number | null; findings?: number | null;
+  cached: boolean; cache_status?: string | null; scoped: boolean;
+  retries?: number | null; report_bytes?: number | null;
+}
+export interface ProjectionSync {
+  status: string; mode?: string; error?: string | null; detail?: string | null;
+}
+export interface ScanJob {
+  id: string; status: ScanJobStatus; stage: string;
+  project_name: string; path: string;
+  assessment_id: string | null;
+  summary: { total: number; by_severity: Record<string, number> } | null;
+  scanner_status: Record<string, string>;
+  partial: boolean; incomplete_scanners: string[];
+  scanners: ScanJobScanner[];
+  error: string | null;
+  created_at: string; started_at: string | null; finished_at: string | null;
+  duration_s: number | null; log: string;
+  projection_sync: ProjectionSync | null;
+}
+export interface StartScanResponse { job_id: string; status: string; stage: string; path: string }
+
+/** Assessment comparison (Phase 8 Milestone 7) — mirrors
+ * server/db.py compare_assessments. A finding absent from the later
+ * scan is "resolved" only under full coverage of its source, else
+ * "not_observed" with a reason; risk scores are compared only when
+ * both assessments share one risk-model version. */
+export interface ComparisonFinding {
+  id: string; canonical_id: string; title?: string | null;
+  severity?: string | null; category?: string | null;
+  source_scanner?: string | null; rule_id?: string | null;
+  risk_score?: number | null; risk_band?: string | null;
+  risk_model_version?: string | null;
+}
+export interface ComparisonChange extends ComparisonFinding {
+  severity_before?: string | null; severity_after?: string | null;
+  risk_before?: { score?: number | null; band?: string | null } | null;
+  risk_after?: { score?: number | null; band?: string | null } | null;
+  applicability_before?: string | null; applicability_after?: string | null;
+  reachability_before?: string | null; reachability_after?: string | null;
+}
+export interface RemediationChange {
+  finding_id: string; title?: string | null;
+  from_state: string; to_state: string; at: string;
+  reason?: string | null; note?: string | null; assessment_id?: string | null;
+}
+export interface ComparisonResult {
+  baseline: AssessmentSummary; comparison: AssessmentSummary;
+  swapped: boolean; same_project: boolean;
+  risk_models: { baseline: string[]; comparison: string[] };
+  risk_scores_comparable: boolean; risk_model_warning: string | null;
+  introduced: ComparisonFinding[];
+  resolved: (ComparisonFinding & { resolved_by_history?: boolean })[];
+  not_observed: (ComparisonFinding & { reason?: string })[];
+  severity_changed: ComparisonChange[];
+  risk_changed: ComparisonChange[];
+  applicability_changed: ComparisonChange[];
+  reachability_changed: ComparisonChange[];
+  remediation_changed: RemediationChange[];
+  scanner_coverage: {
+    baseline: Record<string, string>; comparison: Record<string, string>;
+    incomplete_scanners_baseline: string[];
+    incomplete_scanners_comparison: string[];
+    differences: { scanner: string; baseline: string | null; comparison: string | null }[];
+  };
+}
+
+/** Every API failure surfaces as an ApiError carrying the HTTP
+ * status (0 = the backend was unreachable at all) and the server's
+ * own detail string when it sent one. No fetch failure is ever
+ * swallowed: callers turn ApiError into an error state in the UI. */
+export class ApiError extends Error {
+  status: number;
+  /** The parsed JSON error body when the server sent one (e.g. the
+   * 409 scan_already_running body carries the running job's id). */
+  data?: Record<string, unknown>;
+  constructor(status: number, message: string, data?: Record<string, unknown>) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.data = data;
+  }
+}
+async function errorMessage(r: Response): Promise<{ message: string; data?: Record<string, unknown> }> {
+  try {
+    const d = await r.json() as { detail?: string; error?: string } & Record<string, unknown>;
+    return { message: d.detail || d.error || `${r.status} ${r.statusText}`, data: d };
+  } catch {
+    return { message: `${r.status} ${r.statusText}` };
+  }
 }
 async function get<T>(url: string): Promise<T> {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`${r.status} ${r.statusText} — ${url}`);
+  let r: Response;
+  try {
+    r = await fetch(url);
+  } catch (e) {
+    throw new ApiError(0, `Could not reach the backend (${url}): ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (!r.ok) {
+    const err = await errorMessage(r);
+    throw new ApiError(r.status, err.message, err.data);
+  }
+  return r.json() as Promise<T>;
+}
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+  let r: Response;
+  try {
+    r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  } catch (e) {
+    throw new ApiError(0, `Could not reach the backend (${url}): ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (!r.ok) {
+    const err = await errorMessage(r);
+    throw new ApiError(r.status, err.message, err.data);
+  }
   return r.json() as Promise<T>;
 }
 export const api = {
-  health: () => get<{ status: string }>("/api/health"),
+  health: () => get<{ status: string; version: string; mode: string }>("/api/health"),
   assessments: () => get<AssessmentSummary[]>("/api/assessments"),
   assessment: (id: string) => get<Assessment>(`/api/assessments/${id}`),
   findings: (assessment_id?: string) =>
     get<Finding[]>(`/api/findings${assessment_id ? `?assessment_id=${assessment_id}` : ""}`),
+  /** Paged, server-side findings query (Phase 8 Milestone 4). The
+   * server returns one row per canonical finding plus totals and
+   * facet counts; the browser never filters or sorts the full set. */
+  findingsPage: (params: FindingsQuery) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    }
+    return get<PagedFindings>(`/api/findings?${qs.toString()}`);
+  },
   finding: (aid: string, fid: string) => get<Finding>(`/api/assessments/${aid}/findings/${fid}`),
   updateRemediationState: async (aid: string, fid: string, state: string, note?: string) => {
     const body: { state: string; note?: string } = { state };
@@ -215,9 +410,24 @@ export const api = {
     }>;
   },
   scan: async (path: string) => {
-    const r = await fetch("/api/scans", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) });
-    if (!r.ok) { const t = await r.text(); throw new Error(t || `Scan failed (${r.status})`); }
-    return r.json() as Promise<{ id: string; summary: { total: number } }>;
+    // Phase 8 Milestone 3: POST /api/scans is async now — it returns
+    // 202 + a job id, not the assessment. Use startScan + scanJob.
+    return postJson<StartScanResponse>("/api/scans", { path });
   },
+  startScan: (path: string) => postJson<StartScanResponse>("/api/scans", { path }),
+  scanJob: (id: string) => get<ScanJob>(`/api/scan-jobs/${id}`),
+  scanJobs: () => get<ScanJob[]>("/api/scan-jobs"),
+  /** Exports (Phase 8 Milestone 6) — plain GET URLs, so the page
+   * links to them directly: the HTML export opens in a new tab (it
+   * carries the print stylesheet for Print → Save as PDF), the JSON
+   * export downloads via the server's Content-Disposition header.
+   * Both serve the same stored assessment the dashboard shows. */
+  exportHtmlUrl: (id: string) => `/api/assessments/${id}/export/html`,
+  exportJsonUrl: (id: string) => `/api/assessments/${id}/export/json`,
+  /** Compare two assessments of the same project (Phase 8
+   * Milestone 7). The server orders them by created_at; `swapped`
+   * in the response says when the request had them reversed. */
+  compare: (a: string, b: string) =>
+    get<ComparisonResult>(`/api/assessments/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`),
 };
 

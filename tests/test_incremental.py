@@ -288,7 +288,7 @@ def test_osv_ttl_expiry_invalidates(tmp_path):
 def _fake_run_all_scanners(captured):
     def fake(root, rules_dir, wanted=None, max_workers=None, extra_tasks=None,
              tmpdir=None, total_timeout=None, cache=None, cache_keys=None,
-             semgrep_targets=None, identity_key=None):
+             semgrep_targets=None, identity_key=None, progress_cb=None):
         captured["semgrep_targets"] = semgrep_targets
         captured["wanted"] = wanted
         # Mimic the real contract: a semgrep result exists when semgrep
