@@ -55,9 +55,25 @@ def test_all_three_criticals_say_reachability_unproven_and_not_confirmed():
 # --- 2/3. Reachability labelling in UI and reports ------------------------
 def test_finding_detail_labels_reachability():
     src = (REPO / "web" / "src" / "pages" / "FindingDetail.tsx").read_text()
-    assert "Reachability:" in src
+    # Phase 10 UI correction moved the risk-factor rendering out of
+    # FindingDetail.tsx into RiskAssessmentPanel.tsx: the label is now
+    # the panel's <dt>Reachability</dt> and the "Reachability: <status>"
+    # prefix returned by reachabilityFor() in api.ts (rendered by the
+    # page in the pre-Phase-7 fallback and by the panel). The label was
+    # NOT removed from the rendered page — only relocated by the
+    # refactor — so this test now asserts it where the page renders it,
+    # instead of grepping a file that no longer contains the literal.
+    # The explainer sentences are still asserted in FindingDetail.tsx.
+    # ("Dependency vulnerability" was the capital-D label of the removed
+    # "How to read" list; the page still states it in sentence form —
+    # "This is a dependency vulnerability with unproven reachability" —
+    # so the assertion follows the surviving wording, same substance.)
+    panel = (REPO / "web" / "src" / "components" / "RiskAssessmentPanel.tsx").read_text()
+    assert "Reachability" in panel
+    api = (REPO / "web" / "src" / "api.ts").read_text()
+    assert "Reachability:" in api
     assert "not a confirmed exploitable vulnerability" in src
-    assert "Dependency vulnerability" in src
+    assert "dependency vulnerability" in src
 
 
 def test_assessment_detail_has_reachability_column_and_explainer():

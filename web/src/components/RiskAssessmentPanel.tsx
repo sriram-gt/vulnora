@@ -1,19 +1,22 @@
 import type { Finding } from "../api";
-import { RiskBadge } from "./ScannerBadge";
 
-/** Risk assessment panel (redesign §6): the sticky secondary-column
- * card on the finding detail page. Displays the backend risk
- * assessment only — the page never recalculates a score. The risk
- * band uses the violet/blue risk scale (RiskBadge), visually
- * distinct from the severity badge, and severity is shown
- * separately and unchanged. */
+/** Risk assessment (Phase 10 quality correction): a flat section
+ * in the supporting column — no violet card, no giant score, no
+ * band badge duplicating the text. The score and band are one
+ * line of data ("Risk: 65 (high)"), severity is stated separately
+ * and unchanged, and the four factors, contributions and
+ * limitations follow as plain text. Displays the backend risk
+ * assessment only — the page never recalculates a score. Colour
+ * appears only where it means something (the partial-scan
+ * warning). On mobile this panel reads right after the title
+ * (order 1 in the FindingDetail flex layout). */
 export default function RiskAssessmentPanel({ f }: { f: Finding }) {
   const r = f.risk;
   if (!r) {
     return (
-      <section className="vn-panel-risk" aria-label="Risk assessment">
-        <h2 className="vn-card-title">Risk assessment</h2>
-        <p className="text-ink-muted text-sm mt-2">
+      <section className="order-1 lg:order-none border-t border-line pt-6 lg:border-t-0 lg:pt-0" aria-label="Risk assessment">
+        <h2 className="vn-section-title !text-lg">Risk assessment</h2>
+        <p className="text-ink-muted text-sm mt-3">
           Risk not assessed — this assessment predates the Phase 7 risk engine. Severity above is the
           vulnerability&rsquo;s severity, not a risk score.
         </p>
@@ -21,37 +24,29 @@ export default function RiskAssessmentPanel({ f }: { f: Finding }) {
     );
   }
   return (
-    <section className="vn-panel-risk" aria-label="Risk assessment">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <p className="vn-eyebrow">Risk assessment</p>
-          <p className="mt-2 text-ink">
-            <span className="vn-stat-value text-risk-high">{r.score}</span>{" "}
-            <RiskBadge band={r.band} />
-          </p>
-          <p className="text-ink-body text-sm mt-1">
-            Risk: <b>{r.score} ({r.band})</b>
-          </p>
-        </div>
-      </div>
-      <p className="text-ink-muted text-xs mt-2">
+    <section className="order-1 lg:order-none border-t border-line pt-6 lg:border-t-0 lg:pt-0" aria-label="Risk assessment">
+      <h2 className="vn-section-title !text-lg">Risk assessment</h2>
+      <p className="text-ink-body text-sm mt-3">
+        Risk: <b className="text-ink">{r.score} ({r.band})</b>
+      </p>
+      <p className="text-ink-muted text-xs mt-1">
         Severity {f.severity} is shown separately and is unchanged by risk.
       </p>
 
-      <dl className="vn-dl mt-4 space-y-3 text-sm">
-        <div>
+      <dl className="vn-dl mt-4 divide-y divide-line border-y border-line text-sm">
+        <div className="py-2.5">
           <dt>Applicability</dt>
           <dd>{r.applicability.status}{r.applicability.explanation ? ` — ${r.applicability.explanation}` : ""}</dd>
         </div>
-        <div>
+        <div className="py-2.5">
           <dt>Reachability</dt>
           <dd>{r.reachability.status}{r.reachability.method ? ` (${r.reachability.method})` : ""}{r.reachability.explanation ? ` — ${r.reachability.explanation}` : ""}</dd>
         </div>
-        <div>
+        <div className="py-2.5">
           <dt>Confidence</dt>
           <dd>{r.confidence.level}{r.confidence.note ? ` — ${r.confidence.note}` : ""}</dd>
         </div>
-        <div>
+        <div className="py-2.5">
           <dt>Exposure</dt>
           <dd>{r.exposure.level}{r.exposure.explanation ? ` — ${r.exposure.explanation}` : ""}</dd>
         </div>

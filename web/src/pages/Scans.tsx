@@ -101,13 +101,12 @@ export default function Scans() {
   return (
     <div className="vn-page">
       <PageHeader
-        eyebrow="Scans"
         title="Scan a project"
         description="Start a scan of a local project and watch it live. Only one scan runs at a time; a second start is rejected with the running job named."
       />
 
-      <section className="vn-card vn-anim-in" aria-label="Run a scan">
-        <h2 className="vn-card-title mb-1">Run a scan</h2>
+      <section className="vn-section vn-anim-in" aria-label="Run a scan">
+        <h2 className="vn-section-title !text-lg mb-1">Run a scan</h2>
         <p className="vn-meta mb-4">Scanning runs the real CLI on this machine and can take a few minutes. Scanners run sandboxed and offline — Trivy and OSV use only their pre-cached databases, never the network.</p>
         <div className="flex flex-col gap-2 sm:flex-row">
           <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="/path/to/project — e.g. fixtures/vulnerable-nextjs-supabase"
@@ -158,9 +157,9 @@ export default function Scans() {
             <p>Start one above. Jobs are kept in memory only — they do not survive a server restart.</p>
           </EmptyState>
         ) : (
-          <ul className="space-y-3">
+          <ul className="divide-y divide-line border-y border-line">
             {jobs.map((j) => (
-              <li key={j.id} className="vn-card flex flex-wrap items-center gap-x-6 gap-y-2">
+              <li key={j.id} className="flex flex-wrap items-center gap-x-6 gap-y-2 py-4">
                 <div className="min-w-0">
                   <p className="font-mono text-xs text-ink-muted break-all">{j.id}</p>
                   <p className="font-semibold text-ink break-words">{j.project_name}</p>

@@ -106,6 +106,17 @@ def discover(root: str | Path) -> Discovery:
             if "supabase" in text.lower() and ("createClient" in text or "from(" in text or "auth" in text):
                 d.supabase_client_files.append(rel)
     d.routes.sort(); d.server_actions.sort(); d.middleware.sort(); d.env_files.sort()
+    # supabase_client_files MUST be sorted too: the list is built in
+    # os.walk order, which differs between a project directory and a
+    # copy of it (and can differ across filesystems), and the list feeds
+    # the vulnora-check cache-key fingerprint. Without the sort the key
+    # is walk-order-dependent, so a copied project invalidates its
+    # shipped vulnora-check cache entry on first scan and the cache
+    # never hits (Phase 10: this broke test_cold_warm_no_cache_equivalence,
+    # test_osv_cache_ttl and test_three_consecutive_real_scans_deterministic
+    # on /tmp copies while passing on overlayfs scratch). Every other
+    # discovered list is already sorted; this one was missed.
+    d.supabase_client_files.sort()
     # Phase 7: Pages Router / next.config presence, re-derived live
     # from the tree (used by the risk engine for config verdicts).
     # A pages/ dir under either root/ or root/src/ counts; next.config

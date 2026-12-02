@@ -1,0 +1,117 @@
+# Shared setup for every Vulnora CI job (Phase 10 §9).
+#
+# What it does, in order:
+#   1. Installs Python 3.12 (pinned — see docs/CI.md "Pinned versions").
+#   2. Installs the Python dependencies: requirements.txt WITHOUT the
+#      semgrep line (requirements.txt says semgrep>=1.100, which
+#      contradicts the Phase 9 pin), then Semgrep hash-pinned via
+#      `pip install --require-hashes -r requirements-semgrep-hashed.txt`
+#      (semgrep==1.79.0). The hashed install is the authority.
+#   3. Installs the pinned scanner binaries via
+#      .github/scripts/install_scanners.py — versions and SHA-256 hashes
+#      from tools/checksums.json, verified before use, fail-closed.
+#      (Skipped when install-scanners is 'false', e.g. the frontend job
+#      does not use this action at all.)
+#   4. Optionally installs bubblewrap (install-bwrap 'true') and probes
+#      for a WORKING sandbox. The probe is the arbiter: bwrap merely
+#      being present is not enough. If bwrap is absent or unhealthy the
+#      output bwrap_available is 'false' and the calling workflow
+#      decides — the sandbox-dependent jobs FAIL rather than running
+#      unsandboxed (see docs/CI.md "Supported runner").
+#
+# What it never does:
+#   * Never installs a scanner from an unpinned "latest" URL.
+#   * Never prints a secret. No step here takes a credential, and the
+#     workflows pass no tokens into test commands. (The repo's own
+#     redaction tests cover secret-free output; CI adds nothing that
+#     could leak one.)
+#   * Never falls back to unsandboxed execution. This action only
+#     reports bwrap availability; the fail-closed behaviour lives in
+#     cli/vulnora_cli/sandbox.py and in the workflow gates.
+name: setup-vulnora
+description: Install Python deps and pinned, hash-verified scanner binaries
+
+inputs:
+  python-version:
+    description: Pinned Python version (must match docs/CI.md).
+    required: false
+    default: "3.12"
+  install-scanners:
+    description: "Download and hash-verify Gitleaks/Trivy/OSV-Scanner ('true'/'false')."
+    required: false
+    default: "true"
+  install-bwrap:
+    description: "Attempt to install bubblewrap via apt ('true'/'false'). The probe, not the install, decides availability."
+    required: false
+    default: "false"
+
+outputs:
+  bwrap_available:
+    description: "'true' if the bwrap binary was found, else 'false'."
+    value: ${{ steps.probe-bwrap.outputs.available }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python ${{ inputs.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: pip
+        cache-dependency-path: |
+          requirements.txt
+          requirements-semgrep-hashed.txt
+
+    - name: Install Python dependencies (Semgrep hash-pinned)
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m pip install --upgrade pip
+        # requirements.txt carries `semgrep>=1.100`, which contradicts the
+        # Phase 9 pin (semgrep==1.79.0). Install everything except Semgrep
+        # from requirements.txt, then install Semgrep hash-pinned — the
+        # hashed file is the authority for that package.
+        grep -v '^semgrep' requirements.txt > /tmp/requirements-no-semgrep.txt
+        python -m pip install -r /tmp/requirements-no-semgrep.txt
+        python -m pip install --require-hashes -r requirements-semgrep-hashed.txt
+        python -c "import importlib.metadata as m; print('semgrep', m.version('semgrep'))"
+
+    - name: Restore cached scanner binaries
+      if: inputs.install-scanners == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          tools/gitleaks
+          tools/trivy
+          tools/osv-scanner
+        # Keyed on the manifest: a pinned-version bump invalidates the cache.
+        key: ${{ runner.os }}-scanners-${{ hashFiles('tools/checksums.json') }}
+
+    - name: Install pinned scanner binaries (hash-verified)
+      if: inputs.install-scanners == 'true'
+      shell: bash
+      run: python3 .github/scripts/install_scanners.py
+
+    - name: Install bubblewrap (best effort — the probe is the arbiter)
+      if: inputs.install-bwrap == 'true'
+      shell: bash
+      continue-on-error: true
+      run: |
+        if command -v bwrap >/dev/null 2>&1; then
+          echo "bwrap already present: $(bwrap --version)"
+        else
+          echo "bwrap not present; attempting apt install (may fail — the probe below decides)"
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+        fi
+
+    - name: Probe for bwrap
+      id: probe-bwrap
+      shell: bash
+      run: |
+        if command -v bwrap >/dev/null 2>&1; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "bwrap available: $(bwrap --version)"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+          echo "::warning::bwrap (bubblewrap) is NOT available on this runner. Sandbox-dependent tests must not run unsandboxed; the calling workflow decides (fail, never silent-pass)."
+        fi

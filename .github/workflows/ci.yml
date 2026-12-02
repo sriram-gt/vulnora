@@ -1,0 +1,242 @@
+# Vulnora CI — fast feedback on every push and pull request (Phase 10 §9).
+#
+# Jobs:
+#   test-group-coverage  Guard: every backend test file is run by exactly
+#                        one CI job (see .github/scripts/check_test_groups.py).
+#   backend-unit         Backend unit tests (22 files; no server boot).
+#   backend-integration  Backend integration tests (15 files; boot the
+#                        FastAPI server / exercise scan jobs and endpoints).
+#   frontend             React + TypeScript tests (vitest).
+#   build                Production build: `npm run build` (tsc + vite),
+#                        Python byte-compile, `pip install .` + CLI smoke.
+#   verification-summary Aggregates the JUnit reports and fails the run if
+#                        any verification group never ran or produced no
+#                        report. Skipped tests are listed by name in the
+#                        run summary — never counted as passed.
+#
+# What this workflow does NOT run (by design — see real-scanners.yml and
+# benchmarks.yml): the real-scanner E2E tests, the security-boundary
+# tests, and the benchmarks. Those are slower and environment-sensitive
+# and live in their own workflows so they never block fast feedback and
+# never get silently skipped inside a fast job.
+#
+# Sandbox policy: the unit/integration jobs install bubblewrap only if
+# it is already present; they never install a fake sandbox and never
+# disable sandboxing. The product itself is fail-closed
+# (cli/vulnora_cli/sandbox.py): without a working bwrap, scanners
+# report "unavailable" and scans are partial — nothing ever runs
+# unsandboxed to make a test pass. Tests that need a live sandbox skip
+# with a reason, and the summary job reports those skips by name.
+#
+# Secrets: no step in this workflow uses a secret or a token, and no
+# test output is expected to contain one (the repo's redaction tests
+# cover secret-free output). If a future job needs a credential it must
+# come from a GitHub secret and must never be echoed.
+#
+# Temp space: the test suite's pre-flight check needs adequate temp
+# space (locally /tmp is a 512 MB tmpfs against a 500 MB floor — see
+# docs/CI.md). CI sets VULNORA_MIN_TMP_MB=10, the same override the
+# tests themselves use, so the floor never fails a healthy runner for
+# the wrong reason. Do NOT raise the floor or delete the check to make
+# a red run green.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Tests resolve the CLI package via this path (same as README.md).
+  PYTHONPATH: cli
+  # Test-suite pre-flight temp-space floor override (see header).
+  VULNORA_MIN_TMP_MB: "10"
+
+jobs:
+  test-group-coverage:
+    name: Test-group coverage guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every backend test file must be run by exactly one CI job
+        run: python3 .github/scripts/check_test_groups.py
+
+  backend-unit:
+    name: Backend unit tests
+    needs: test-group-coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-vulnora
+      - name: Run backend unit tests
+        run: |
+          mkdir -p test-results
+          python -m pytest \
+            tests/test_cache.py \
+            tests/test_canonical_history.py \
+            tests/test_checks.py \
+            tests/test_discovery.py \
+            tests/test_freeze.py \
+            tests/test_history.py \
+            tests/test_identity.py \
+            tests/test_incremental.py \
+            tests/test_integrity.py \
+            tests/test_normalization.py \
+            tests/test_normalize.py \
+            tests/test_parallel.py \
+            tests/test_privacy.py \
+            tests/test_recovery.py \
+            tests/test_redaction.py \
+            tests/test_redaction_adversarial.py \
+            tests/test_remediation.py \
+            tests/test_remediation_state.py \
+            tests/test_remediation_state_overlay.py \
+            tests/test_report_phase6.py \
+            tests/test_risk.py \
+            tests/test_vulnora_dir.py \
+            -q -rs --junitxml=test-results/junit-unit.xml 2>&1 | tee test-results/unit.log
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-unit
+          path: test-results/
+          retention-days: 30
+
+  backend-integration:
+    name: Backend integration tests
+    needs: test-group-coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-vulnora
+      - name: Run backend integration tests
+        run: |
+          mkdir -p test-results
+          python -m pytest \
+            tests/test_auth.py \
+            tests/test_endpoint_hardening.py \
+            tests/test_findings_query.py \
+            tests/test_reliability.py \
+            tests/test_reporting.py \
+            tests/test_risk_integration.py \
+            tests/test_scan_jobs.py \
+            tests/test_scan_roots.py \
+            tests/test_security_status.py \
+            tests/test_server_phase4.py \
+            tests/test_server_phase5.py \
+            tests/test_server_phase6.py \
+            tests/test_server_phase7.py \
+            tests/test_store_reconciliation.py \
+            tests/test_validation.py \
+            -q -rs --junitxml=test-results/junit-integration.xml 2>&1 | tee test-results/integration.log
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-integration
+          path: test-results/
+          retention-days: 30
+
+  frontend:
+    name: Frontend tests
+    needs: test-group-coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Run frontend tests
+        run: npm test 2>&1 | tee ../test-results-frontend.log
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-frontend
+          path: test-results-frontend.log
+          retention-days: 30
+
+  build:
+    name: Production build
+    needs: test-group-coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the web app (tsc + vite)
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          test -f dist/index.html
+      - name: Byte-compile the Python code
+        run: python -m compileall -q cli server
+      - name: Install the CLI package and smoke-test it
+        run: |
+          python -m pip install .
+          vulnora --help
+
+  verification-summary:
+    name: Verification summary
+    needs: [test-group-coverage, backend-unit, backend-integration, frontend, build]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download test reports
+        # continue-on-error: a missing artifact must not hide the summary —
+        # the summarize step reports "no JUnit results" and fails loudly.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-results-*
+          path: test-results
+          merge-multiple: true
+      - name: Summarize results (skips listed by name, never as passes)
+        id: summarize
+        run: python3 .github/scripts/summarize_junit.py test-results
+      - name: Fail if any verification group never ran
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          skipped = [name for name, job in needs.items() if job["result"] in ("skipped", "cancelled")]
+          if skipped:
+              print(f"::error::Verification group(s) never ran: {', '.join(skipped)}. "
+                    "A group that never runs is NOT a pass.")
+              sys.exit(1)
+          print("All verification groups ran (or failed loudly, which the workflow already shows).")
+          EOF
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}

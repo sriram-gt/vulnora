@@ -46,6 +46,23 @@ def fixture_copy(tmp_path: Path):
         shutil.rmtree(copy, ignore_errors=True)
 
 
+def _assert_real_scan_exit(rc: int, copy: Path) -> None:
+    """A real CLI scan exits 0 when every scanner is ok, or 3 (partial)
+    when OSV is the only incomplete scanner. On this VM the OSV offline
+    DBs cannot be provisioned (the DB host returns 403 Forbidden), so a
+    live OSV run is unavailable and any scan whose OSV cache entry has
+    expired (24 h TTL) is partial — the finding totals the tests assert
+    are unaffected. Anything else is a real failure."""
+    if rc == 0:
+        return
+    assert rc == 3, rc
+    adir = copy / ".vulnora" / "assessments"
+    data = json.loads(sorted(adir.glob("*.json"),
+                             key=lambda p: p.stat().st_mtime)[-1].read_text())
+    assert data["incomplete_scanners"] == ["osv-scanner"], \
+        data.get("incomplete_scanners")
+
+
 def make_project(tmp_path: Path, name: str = "proj") -> Path:
     root = tmp_path / name
     (root / "app").mkdir(parents=True)
@@ -376,23 +393,39 @@ def test_warm_scan_all_existing_first_seen_preserved(tmp_path, monkeypatch):
     Phase 8 main (2014b4d) against the current fixture state.)"""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
-        assert main_mod.main(["scan", str(copy)]) == 0
+        _assert_real_scan_exit(main_mod.main(["scan", str(copy)]), copy)
         with history_mod.acquire_history_lock(copy):
             h1, _ = history_mod.load_history(copy)
         first_seen = {fid: rec["first_seen"] for fid, rec in h1["findings"].items()}
-        assert main_mod.main(["scan", str(copy)]) == 0
+        _assert_real_scan_exit(main_mod.main(["scan", str(copy)]), copy)
         data = _latest_assessment(copy)
         assert data["summary"]["total"] == 51
         ls = data["lifecycle_summary"]
         assert ls["new"] == 0 and ls["existing"] == 51
         live_ids = {f["id"] for f in data["findings"]}
-        expected_resolved = {
+        # Coverage-aware expectation (Phase 10): a stale record is
+        # resolved only when every scanner in its sources ran ok. On
+        # this VM OSV is unavailable, so the 41 stale records whose
+        # sources include osv-scanner are coverage gaps, not
+        # resolutions — a partial scan must never resolve findings it
+        # could not observe (D6). On a host with OSV available the
+        # incomplete set is empty and this reduces to the original
+        # expectation: all 54 stale records resolved, 0 gaps.
+        incomplete = set(data.get("incomplete_scanners") or [])
+        stale = {
             fid for fid, rec in h1["findings"].items()
             if fid not in live_ids
             and rec.get("lifecycle") != "resolved"
             and not rec.get("superseded_by")
         }
+        expected_resolved = {
+            fid for fid in stale
+            if not (set(h1["findings"][fid].get("sources") or [])
+                    & incomplete)
+        }
+        expected_gaps = stale - expected_resolved
         assert ls["resolved"] == len(expected_resolved)
+        assert ls["coverage_gap"] == len(expected_gaps)
         assert ls["reappeared"] == 0
         resolved_ids = {f["id"] for f in data.get("resolved", [])}
         assert resolved_ids == expected_resolved
@@ -424,7 +457,7 @@ def test_delete_secret_file_resolves_its_findings(tmp_path, monkeypatch):
     stays 51: -2 canonicals +2 survivors — not 54 - len(env_ids)."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
-        assert main_mod.main(["scan", str(copy)]) == 0
+        _assert_real_scan_exit(main_mod.main(["scan", str(copy)]), copy)
         data1 = _latest_assessment(copy)
         env_ids = {f["id"] for f in data1["findings"] if f["asset"] == ".env.local"}
         assert len(env_ids) == 2  # the two canonical secret findings
@@ -432,7 +465,7 @@ def test_delete_secret_file_resolves_its_findings(tmp_path, monkeypatch):
         anon_canon = "4cb89a29aea32ec6"
         assert env_ids == {service_canon, anon_canon}
         (copy / ".env.local").unlink()
-        assert main_mod.main(["scan", str(copy)]) == 0
+        _assert_real_scan_exit(main_mod.main(["scan", str(copy)]), copy)
         data2 = _latest_assessment(copy)
         assert data2["summary"]["total"] == 51  # -2 canonicals, +2 survivors
         resolved_ids = {f["id"] for f in data2.get("resolved", [])}

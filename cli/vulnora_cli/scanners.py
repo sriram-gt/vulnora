@@ -1295,6 +1295,32 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
             if err is not None:
                 return _Attempt(error=err, stderr=se, returncode=rc)
             data, verr, size = _validate_report(out, "semgrep")
+            if verr is None:
+                # FAIL-CLOSED (Phase 10 §5/§7): Semgrep writes a
+                # structurally valid report even when the run itself
+                # failed — e.g. exit 7 with a missing/invalid --config
+                # yields "results": [] and "errors" naming the missing
+                # config, with nothing scanned. _classify_returncode
+                # treats positive exit codes as the scanner's own
+                # business, so without this check that run reads as a
+                # clean ok run with 0 findings. A non-empty errors
+                # array means the run did not complete: record it as
+                # invalid_output (never ok), preserving the report's
+                # own error messages in the detail. A genuine clean
+                # run has an empty errors array and is unaffected.
+                errors = data.get("errors") if isinstance(data, dict) else None
+                if isinstance(errors, list) and errors:
+                    messages = []
+                    for entry in errors[:3]:
+                        msg = (entry.get("message") if isinstance(entry, dict)
+                               else str(entry))
+                        if msg:
+                            messages.append(redact_text(str(msg))[:200])
+                    detail = ("semgrep reported errors: " +
+                              ("; ".join(messages) if messages
+                               else "see semgrep report errors array"))
+                    return _Attempt(data=data, error=detail, stderr=se,
+                                    report_bytes=size, returncode=rc)
             return _Attempt(data=data, error=verr, stderr=se,
                             report_bytes=size, returncode=rc)
 

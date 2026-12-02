@@ -1,0 +1,173 @@
+# Vulnora real-scanner verification — E2E tests and security boundaries (Phase 10 §9).
+#
+# This workflow runs the tests that execute the REAL scanners against the
+# fixtures and the tests that prove the Phase 9 sandbox actually enforces
+# isolation. It is separate from CI (ci.yml) because it is slower
+# (real scanner runs, Trivy DB handling) and environment-sensitive
+# (needs a working bubblewrap sandbox), and because its failures mean
+# something different from a unit-test failure: the product's security
+# claims are unverified.
+#
+# Jobs:
+#   e2e-real-scanners    Real-scanner E2E + determinism + cache-regression
+#                        tests (3 files). Asserts fixture counts and
+#                        per-scanner breakdowns; fails if a scanner
+#                        upgrade changes counts.
+#   security-boundaries  Sandbox enforcement + security-boundary tests
+#                        (2 files). Runs ONLY where bwrap is available.
+#   verification-summary Aggregates JUnit; fails if a group never ran.
+#
+# Triggers: pull requests, pushes to main, nightly (03:00 UTC — catches
+# scanner/DB drift even when no code changed), and manual dispatch.
+# It does NOT run on every push to a feature branch: open a PR and it
+# runs there. Benchmarks are NOT here either — see benchmarks.yml.
+#
+# OSV limitation (known, environment-caused, NOT a test gap): OSV
+# offline databases cannot be provisioned on this VM, and the same
+# constraint applies to a fresh GitHub runner — there is no checked-in
+# OSV DB to download. Every cold scan is therefore partial (exit 3)
+# with OSV as the SOLE incomplete scanner, and the real-scanner tests
+# accept partial ONLY on that condition. If any other scanner is
+# incomplete, or OSV is incomplete for a different reason, the tests
+# fail. See docs/CI.md.
+#
+# Trivy DB: Trivy needs its vulnerability DB. The workflow caches
+# ~/.cache/trivy across runs (keyed on the pinned Trivy version); on a
+# cold cache Trivy downloads the DB from its upstream (network is
+# available on the runner), which makes the first run slower. The
+# sandboxed Trivy run itself uses --skip-db-update and reads the cached
+# DB read-only — the sandbox never reaches the network.
+#
+# Sandbox policy (hard rule, no exceptions): these jobs REQUIRE a
+# working bubblewrap sandbox. The setup action attempts an apt install
+# of bubblewrap and then probes; if the probe reports the sandbox
+# unavailable the job FAILS with a clear message. It never falls back
+# to unsandboxed execution, and it never reports a skipped run as a
+# pass. A runner that cannot provide bwrap is an unsupported runner
+# for this workflow — see docs/CI.md "Supported runner".
+#
+# Secrets: no step here uses a secret or a token.
+name: Real-scanner verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-scanners-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHONPATH: cli
+  VULNORA_MIN_TMP_MB: "10"
+
+jobs:
+  e2e-real-scanners:
+    name: Real-scanner E2E tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore cached Trivy DB
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          # Keyed on the pinned Trivy version (0.76.2); a version bump
+          # invalidates the cache so a stale DB never masks a change.
+          key: ${{ runner.os }}-trivy-db-0.76.2
+      - id: setup
+        uses: ./.github/actions/setup-vulnora
+        with:
+          install-bwrap: "true"
+      - name: Require a working sandbox
+        if: steps.setup.outputs.bwrap_available != 'true'
+        run: |
+          echo "::error::No working bubblewrap sandbox on this runner. Real-scanner E2E tests cannot run unsandboxed, and a skipped run would not be a verification. This runner is unsupported for this workflow — see docs/CI.md 'Supported runner'."
+          exit 1
+      - name: Run real-scanner E2E tests
+        run: |
+          mkdir -p test-results
+          python -m pytest \
+            tests/test_e2e_real_scanners.py \
+            tests/test_determinism_real.py \
+            tests/test_cache_regression.py \
+            -q -rs --junitxml=test-results/junit-e2e.xml 2>&1 | tee test-results/e2e.log
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-e2e
+          path: test-results/
+          retention-days: 30
+
+  security-boundaries:
+    name: Security boundary tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup-vulnora
+        with:
+          install-bwrap: "true"
+      - name: Require a working sandbox
+        if: steps.setup.outputs.bwrap_available != 'true'
+        run: |
+          echo "::error::No working bubblewrap sandbox on this runner. Security-boundary tests prove the sandbox enforces isolation; without a sandbox there is nothing to prove, and running them unsandboxed would be worse than useless. This runner is unsupported for this workflow — see docs/CI.md 'Supported runner'."
+          exit 1
+      - name: Run security boundary tests
+        run: |
+          mkdir -p test-results
+          python -m pytest \
+            tests/test_security_boundaries.py \
+            tests/test_isolation.py \
+            -q -rs --junitxml=test-results/junit-security.xml 2>&1 | tee test-results/security.log
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-security
+          path: test-results/
+          retention-days: 30
+
+  verification-summary:
+    name: Verification summary
+    needs: [e2e-real-scanners, security-boundaries]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download test reports
+        # continue-on-error: a missing artifact must not hide the summary —
+        # the summarize step reports "no JUnit results" and fails loudly.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-results-*
+          path: test-results
+          merge-multiple: true
+      - name: Summarize results (skips listed by name, never as passes)
+        run: python3 .github/scripts/summarize_junit.py test-results
+      - name: Fail if any verification group never ran
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          skipped = [name for name, job in needs.items() if job["result"] in ("skipped", "cancelled")]
+          if skipped:
+              print(f"::error::Verification group(s) never ran: {', '.join(skipped)}. "
+                    "A group that never runs is NOT a pass.")
+              sys.exit(1)
+          print("All verification groups ran (or failed loudly, which the workflow already shows).")
+          EOF
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
