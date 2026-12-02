@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, Assessment, AssessmentSummary } from "../api";
 import { PartialBanner } from "../components/ScannerBadge";
+import { SecurityStatusBanner, osvUnavailable } from "../components/SecurityStatus";
 import { RiskDistribution, SeverityDistribution } from "../components/Distribution";
 import { ScannerCoverage } from "../components/ScannerCoverage";
 import { EmptyState, ErrorState, LoadingState } from "../components/States";
@@ -65,10 +66,10 @@ export default function Dashboard() {
         </div>
       </header>
 
-      <div className="vn-banner-warn text-sm">
-        <p className="font-semibold text-warn">Warning: Scanner isolation is NOT implemented in this prototype. Do not scan arbitrary untrusted repositories.</p>
-        <p className="text-ink-body mt-1">Scanners run as this user, with full filesystem access. Only scan projects you trust.</p>
-      </div>
+      {/* Live security status (Phase 9 §10): the sandbox probe,
+       * OSV-DB state and integrity state read from the backend —
+       * replaces the stale "isolation is NOT implemented" warning. */}
+      <SecurityStatusBanner />
 
       {itemsError ? (
         <div className="mt-6"><ErrorState message={itemsError} onRetry={loadList} /></div>
@@ -89,7 +90,7 @@ export default function Dashboard() {
           ) : (
             <>
               {(latest.incomplete_scanners?.length ?? 0) > 0 && (
-                <div className="mt-6"><PartialBanner incompleteScanners={latest.incomplete_scanners ?? []} context="latest assessment" /></div>
+                <div className="mt-6"><PartialBanner incompleteScanners={latest.incomplete_scanners ?? []} context="latest assessment" osvUnavailable={osvUnavailable(latest.scanner_details, latest.scanner_status)} /></div>
               )}
 
               {/* Posture: one editorial panel with the headline numbers. */}

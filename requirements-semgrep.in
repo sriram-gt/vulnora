@@ -1,0 +1,5 @@
+# Pinned input for the hash-checked Semgrep install (Phase 9, dependency
+# integrity). Only the Semgrep dependency path is hashed; the rest of
+# requirements.txt keeps the normal dev flow. See
+# docs/DEPENDENCY-INTEGRITY.md for the generation and upgrade procedure.
+semgrep==1.79.0

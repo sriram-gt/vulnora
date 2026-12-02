@@ -25,17 +25,28 @@ from vulnora_cli.normalize import Confidence, Finding, Provenance, Severity
 from vulnora_cli.risk import RiskEngine
 
 
+# Phase 9: the server now requires token auth on every data route, and
+# default-deny scan roots. These tests run against a temp DB with a fixed
+# test token, and /tmp as the allowed root (every tmp_path project lives
+# under /tmp). Tests that need different roots override VULNORA_SCAN_ROOTS
+# in the test body.
+_TEST_TOKEN = "vulnora_test_token_0123456789abcdef0123456789abcdef"
+
+
 @pytest.fixture(autouse=True)
 def _temp_db(monkeypatch, tmp_path):
     monkeypatch.setattr(db_mod, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
+    monkeypatch.setenv("VULNORA_API_TOKEN", _TEST_TOKEN)
+    monkeypatch.setenv("VULNORA_SCAN_ROOTS", "/tmp")
     monkeypatch.setenv("VULNORA_REGISTRY_CHECK", "0")
     return tmp_path
 
 
 @pytest.fixture()
 def client():
-    return TestClient(server_app.app, raise_server_exceptions=False)
+    return TestClient(server_app.app, raise_server_exceptions=False,
+                      headers={"Authorization": f"Bearer {_TEST_TOKEN}"})
 
 
 def _make_assessment(project: Path, with_risk: bool = True) -> dict:

@@ -6,6 +6,7 @@ the FastAPI server reads and that maps to Postgres later.
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -16,8 +17,64 @@ from .normalize import Finding, FindingGroup
 from .privacy import redact_finding_dict
 
 
+class VulnoraDirError(ValueError):
+    """<project>/.vulnora is unsafe to use (Phase 9 H3).
+
+    Raised by :func:`vulnora_dir` when .vulnora is a symlink, is not a
+    directory, or resolves outside the project. Callers that must never
+    fail (identity-key loading) degrade to an ephemeral key instead of
+    letting this propagate; writers let it propagate — fail closed.
+    """
+
+
+def vulnora_dir(project: Path) -> Path:
+    """Return the validated <project>/.vulnora directory (resolved).
+
+    Fail-closed (Phase 9 H3): every scan output — assessments,
+    history.json, state.json, identity.key, cache — lives under
+    .vulnora, so a symlinked .vulnora redirects ALL of it outside the
+    project. This is the single guard every writer calls before
+    creating or writing anything there:
+    - .vulnora is a symlink (to anywhere) -> error. A symlink to a
+      directory INSIDE the project is rejected too: the resolved
+      location must be the project itself (<project>/.vulnora), not
+      merely inside it — an inside-project target is still a
+      redirection (the target can later be moved, renamed, or itself
+      symlinked elsewhere, silently moving the outputs), and the only
+      layout the rest of the code may assume is the literal one.
+    - .vulnora exists but is not a directory -> error.
+    - .vulnora resolves anywhere other than <resolved project>/.vulnora
+      -> error (backstop for any other redirection).
+    A missing .vulnora is fine (the caller creates it as a real
+    directory). Does NOT create anything: callers mkdir after
+    validating. Raises VulnoraDirError on violation.
+    """
+    root = Path(project).resolve()
+    vdir = Path(project) / ".vulnora"
+    if vdir.is_symlink():
+        try:
+            target = os.readlink(vdir)
+        except OSError:
+            target = "?"
+        raise VulnoraDirError(
+            f"refusing to use {vdir}: .vulnora is a symlink to {target}; "
+            f"scan outputs must live in the project's own .vulnora "
+            f"directory, not through a symlink")
+    if vdir.exists() and not vdir.is_dir():
+        raise VulnoraDirError(
+            f"refusing to use {vdir}: .vulnora exists and is not a directory")
+    expected = root / ".vulnora"
+    if vdir.resolve() != expected:
+        raise VulnoraDirError(
+            f"refusing to use {vdir}: it resolves to {vdir.resolve()}, "
+            f"outside the project (expected {expected})")
+    return expected
+
+
 def assessment_dir(project: Path) -> Path:
-    d = project / ".vulnora" / "assessments"
+    # Phase 9 H3: never write (or read back) assessments through a
+    # symlinked .vulnora — validate before creating anything.
+    d = vulnora_dir(project) / "assessments"
     d.mkdir(parents=True, exist_ok=True)
     return d
 

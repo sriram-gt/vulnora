@@ -85,9 +85,19 @@ def test_html_report_has_dependency_explainer_and_isolation_warning():
 
 
 # --- 4. Isolation warning --------------------------------------------------
-def test_cli_scan_prints_isolation_warning(monkeypatch, tmp_path, capsys):
+def test_cli_scan_prints_sandbox_status(monkeypatch, tmp_path, capsys):
     import vulnora_cli.__main__ as cli_main
 
+    # Phase 9: the unconditional isolation warning is replaced by the
+    # live sandbox probe result (sandbox_summary()), printed first by
+    # every scan. The status line is present in all three states
+    # (active / unavailable / unsafe mode), so the assertion is the
+    # "Scanner isolation" prefix, not one environment's wording.
+    # VULNORA_MIN_TMP_MB=10: the pre-flight floor (500 MB) is
+    # incidental here — /tmp free space during a full suite can dip
+    # below it and fail the scan with exit 2 for reasons unrelated
+    # to what this test pins.
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     # Phase 1: scanners run behind run_all_scanners, not as four separate
     # imports in __main__ — patch that seam instead (same behaviour pinned).
     # Phase 2: run_all_scanners returns {name: ScannerResult}; no scanners
@@ -99,17 +109,22 @@ def test_cli_scan_prints_isolation_warning(monkeypatch, tmp_path, capsys):
                         progress_cb=None: {})
     rc = cli_main.main(["scan", str(tmp_path)])
     assert rc == 0
-    assert WARNING in capsys.readouterr().out
+    assert "Scanner isolation" in capsys.readouterr().out
 
 
-def test_dashboard_contains_isolation_warning():
-    # Phase 8 Milestone 2: the scan trigger moved from the Dashboard to
-    # the Scans page, so the warning must appear in both places — the
-    # Overview top banner and the scan-trigger area on Scans.
+def test_dashboard_shows_live_security_status():
+    # Phase 9: the static isolation warning is replaced by the live
+    # SecurityStatusBanner (GET /api/security-status), which must
+    # appear in both places — the Overview top banner and the
+    # scan-trigger area on Scans. The stale sentence must not appear
+    # in either page (it survives only in code comments explaining
+    # the replacement).
     dashboard = (REPO / "web" / "src" / "pages" / "Dashboard.tsx").read_text()
     scans = (REPO / "web" / "src" / "pages" / "Scans.tsx").read_text()
-    assert dashboard.count(WARNING) >= 1  # top banner
-    assert scans.count(WARNING) >= 1  # scan-trigger area
+    assert "<SecurityStatusBanner />" in dashboard  # top banner
+    assert "<SecurityStatusBanner />" in scans  # scan-trigger area
+    assert "Scanner isolation is NOT implemented" not in dashboard
+    assert "Scanner isolation is NOT implemented" not in scans
 
 
 # --- 5. Loopback only ------------------------------------------------------

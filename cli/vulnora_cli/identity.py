@@ -25,6 +25,7 @@ import stat
 from pathlib import Path
 
 from .discovery import _iter_files
+from .store import VulnoraDirError, vulnora_dir
 
 IDENTITY_KEY_FILENAME = "identity.key"
 _KEY_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -69,6 +70,21 @@ def load_or_create_identity_key(root: Path) -> tuple[bytes, list[str]]:
     root = Path(root)
     path = root / ".vulnora" / IDENTITY_KEY_FILENAME
     warnings: list[str] = []
+    # Phase 9 H3: never create (or read) the identity key through a
+    # symlinked .vulnora. This function's contract is "never fails",
+    # so a redirected .vulnora degrades to an ephemeral in-memory key
+    # (no write outside the project) with a warning — the scan's
+    # up-front check in cmd_scan rejects such a project outright, so
+    # this is defence-in-depth for direct callers.
+    try:
+        vulnora_dir(root)
+    except VulnoraDirError:
+        warnings.append(
+            "WARNING: .vulnora is a symlink or resolves outside the "
+            "project; using an ephemeral in-memory identity key for "
+            "this scan only and NOT writing an identity key file. "
+            "Credential correlation will not match previous scans.")
+        return _generate_key_bytes(), warnings
     if path.is_file():
         try:
             raw = path.read_text(errors="strict")

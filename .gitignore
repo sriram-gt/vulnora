@@ -12,7 +12,8 @@ tools/*.tar.gz
 .env.*.local
 .vulnora/
 server/data/
-tools/
+tools/*
+!tools/checksums.json
 .pytest_cache/
 *.tsbuildinfo
 web/dist/

@@ -1,6 +1,7 @@
 import { Link } from "react-router-dom";
 import type { ScanJob } from "../api";
 import { PartialBanner, ScannerStatusBadge } from "./ScannerBadge";
+import { isIntegrityFailure } from "./SecurityStatus";
 
 /** Stage-based progress only — there is no percentage anywhere in
  * this model, because no stage has a knowable fraction. The steps
@@ -57,7 +58,7 @@ export default function ScanProgress({ job }: { job: ScanJob }) {
         </div>
       )}
       {job.status === "partial" && (
-        <div className="mt-4"><PartialBanner incompleteScanners={job.incomplete_scanners} context={`scan job ${job.id}`} /></div>
+        <div className="mt-4"><PartialBanner incompleteScanners={job.incomplete_scanners} context={`scan job ${job.id}`} osvUnavailable={job.scanners.some((s) => s.name === "osv-scanner" && /OSV offline|offline vulnerability DBs/i.test(s.detail ?? ""))} /></div>
       )}
       {(job.status === "completed" || job.status === "partial") && job.assessment_id && (
         <div className="vn-card-inset mt-4">
@@ -95,9 +96,15 @@ export default function ScanProgress({ job }: { job: ScanJob }) {
               </div>
               {(() => {
                 const detail = s.status === "pending" ? "Waiting for a result — not a claim it is running." : s.detail;
-                return detail ? (
+                if (!detail) return null;
+                // An integrity-gate refusal is called out as such:
+                // the binary was NOT executed, so its findings are
+                // absent — never a silent gap.
+                return isIntegrityFailure(s.detail) ? (
+                  <p className="mt-1 text-xs font-semibold text-warn break-words">Integrity failure — scanner was not executed: {detail}</p>
+                ) : (
                   <p className="mt-1 text-xs text-ink-muted break-words">{detail}</p>
-                ) : null;
+                );
               })()}
             </li>
           ))}

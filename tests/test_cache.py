@@ -164,6 +164,66 @@ def test_scanner_version_change_invalidates(tmp_path, monkeypatch):
         assert k1[name].key != k2[name].key, name
 
 
+def test_cache_version_query_does_not_execute_unverified_binary(tmp_path, monkeypatch):
+    """H1: the cache version probe must never execute an unverified
+    binary. A fake gitleaks at the resolved path — printing exactly
+    the pinned version string — must not run: no marker file, version
+    None ("unknown" in the key), and the runner still reports the
+    scanner unavailable with an integrity reason."""
+    faketools = tmp_path / "faketools"
+    faketools.mkdir()
+    marker = tmp_path / "executed.marker"
+    fake = faketools / "gitleaks"
+    fake.write_text("#!/bin/sh\n"
+                    f"touch {marker}\n"
+                    'echo "gitleaks version 8.30.1"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("VULNORA_TOOLS", str(faketools))
+    root = make_project(tmp_path)
+    c = Cache(root)
+    # Direct version query: must not execute the fake.
+    assert c._versions.get("gitleaks") is None
+    assert not marker.exists()
+    # Full key build (the __main__ path, before any scanner runs):
+    # same guarantee, and the key records the version as unknown.
+    keys = build_cache_keys(root, RULES, discover(root), c)
+    assert not marker.exists()
+    assert keys["gitleaks"].components["version"] == "unknown"
+    # And the runner still refuses to run it, with an integrity reason.
+    result = scanners.run_gitleaks(root)
+    assert not marker.exists()
+    assert result.status == STATUS_UNAVAILABLE
+    assert "integrity check failed" in result.detail
+    assert "checksum mismatch" in result.detail
+
+
+def test_trivy_db_metadata_fallback_does_not_execute_unverified_binary(tmp_path, monkeypatch):
+    """H1: the `trivy version` fallback in get_trivy_db_metadata must
+    not execute an unverified binary either. With no DB metadata file
+    anywhere and a fake trivy at the resolved path, the fallback yields
+    no metadata, the fake never runs, and Trivy is therefore not cached."""
+    faketools = tmp_path / "faketools"
+    faketools.mkdir()
+    marker = tmp_path / "executed.marker"
+    fake = faketools / "trivy"
+    fake.write_text("#!/bin/sh\n"
+                    f"touch {marker}\n"
+                    'echo "Version: 0.76.2"\n'
+                    'echo "UpdatedAt: 2020-01-01T00:00:00Z"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("VULNORA_TOOLS", str(faketools))
+    # No metadata file anywhere: empty TRIVY_CACHE_DIR and a HOME
+    # without a trivy cache.
+    monkeypatch.setenv("TRIVY_CACHE_DIR", str(tmp_path / "empty-trivy-cache"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert cache_mod.get_trivy_db_metadata() is None
+    assert not marker.exists()
+    root = make_project(tmp_path)
+    keys = build_cache_keys(root, RULES, discover(root), Cache(root))
+    assert keys["trivy"] is None
+    assert not marker.exists()
+
+
 def test_trivy_db_update_invalidates_trivy(tmp_path, monkeypatch):
     root = make_project(tmp_path)
     c = Cache(root)
@@ -501,6 +561,14 @@ def test_gitleaks_ignores_vulnora_managed_files(tmp_path, monkeypatch):
 
     monkeypatch.setattr(scanners, "_run", fake_run)
     monkeypatch.setattr(scanners, "resolve_tool", lambda name: "/usr/bin/gitleaks")
+    # Phase 9 integrity gate: this test is about report filtering, not
+    # verification — the stubbed path is not a real binary, so the gate
+    # is stubbed to pass (gating itself is covered by
+    # tests/test_integrity.py). Without this the gate fails closed
+    # (L5: a missing path is not ok) and the runner never reaches _run.
+    monkeypatch.setattr(scanners, "verify_scanner_tool",
+                        lambda name, tool, **k: SimpleNamespace(
+                            ok=True, status="ok", detail="stubbed for test"))
     result = scanners.run_gitleaks(root)
     assert result.status == STATUS_OK
     assert len(result.findings) == 1
@@ -633,6 +701,13 @@ def _cli_scan(monkeypatch, root, argv):
 
 
 def test_cli_no_cache_disables_reads_and_writes(tmp_path, monkeypatch, capsys):
+    # VULNORA_MIN_TMP_MB=10: the 500 MB pre-flight floor is incidental
+    # here — /tmp free space during a full suite can dip below it and
+    # fail the scan with exit 2 for reasons unrelated to cache
+    # behaviour (which is what this test pins). The floor itself is
+    # pinned by test_preflight_min_tmp_mb_resolution and
+    # test_preflight_both_dirs_full_fails_closed.
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     root = make_project(tmp_path)
     rc, calls = _cli_scan(monkeypatch, root, ["scan", str(root)])
     assert rc == 0
@@ -649,6 +724,7 @@ def test_cli_no_cache_disables_reads_and_writes(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_clear_cache(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")  # see test_cli_no_cache_disables_reads_and_writes
     root = make_project(tmp_path)
     _cli_scan(monkeypatch, root, ["scan", str(root)])
     assert Cache(root).info()["entry_count"] > 0
@@ -659,6 +735,7 @@ def test_cli_clear_cache(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_cache_info(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")  # see test_cli_no_cache_disables_reads_and_writes
     root = make_project(tmp_path)
     _cli_scan(monkeypatch, root, ["scan", str(root)])
     rc, _ = _cli_scan(monkeypatch, root, ["scan", str(root), "--cache-info"])
@@ -671,6 +748,7 @@ def test_cli_cache_info(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_second_scan_hits_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")  # see test_cli_no_cache_disables_reads_and_writes
     root = make_project(tmp_path)
     rc, calls = _cli_scan(monkeypatch, root, ["scan", str(root)])
     assert rc == 0

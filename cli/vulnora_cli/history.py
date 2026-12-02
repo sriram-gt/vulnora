@@ -26,9 +26,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .normalize import Confidence, Evidence, Finding, Provenance, Severity
-from .privacy import redact_finding_dict
+from .privacy import redact_finding_dict, redact_text
 from .risk import RiskAssessment
-from .store import list_assessments
+from .store import list_assessments, vulnora_dir
 
 PROJECT_ID_NAMESPACE = "vulnora-project-v1"
 HISTORY_FORMAT_VERSION = 1
@@ -193,6 +193,10 @@ def acquire_history_lock(project_root: Path):
     the kernel on process death; the file's mere existence never blocks
     a later writer. NEVER lock history.json itself.
     """
+    # Phase 9 H3: the lock file lives in .vulnora — never create it
+    # (or anything else) through a symlinked .vulnora. Validating here
+    # covers every history write, since all of them hold this lock.
+    vulnora_dir(project_root)
     lock_path = history_lock_path(project_root)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     f = open(lock_path, "a+")
@@ -284,6 +288,9 @@ def save_history(root: Path, history: dict) -> None:
     (defence-in-depth, like save_assessment), writes a temp file in the
     same directory and os.replace()s it into place. Never writes in place.
     """
+    # Phase 9 H3: validate .vulnora before writing (defence-in-depth
+    # alongside acquire_history_lock, which callers already hold).
+    vulnora_dir(root)
     # Phase 6 Stage 6 (e): normalise remediation fields BEFORE the
     # checksum is computed, so the stored checksum always covers the
     # normalised findings — the same shape load_history returns.
@@ -719,7 +726,12 @@ def _record_from_snapshot(rec: dict, created_at: str, assessment_id: str,
         "rule_id": rec.get("rule_id") or "",
         "asset": rec.get("asset") or "",
         "severity": rec.get("severity") or "medium",
-        "title": rec.get("title") or "",
+        # Phase 9 §7: the title is free text copied from a snapshot
+        # entry. Snapshots are redacted at save time, but a legacy or
+        # hand-crafted snapshot could carry a raw secret here; redact
+        # it before the record enters history (save_history re-redacts
+        # on write, this closes the in-memory path as well).
+        "title": redact_text(rec.get("title") or ""),
         # Phase 6 Stage 6: remediation state starts not_started; a
         # backfilled record has no human state to preserve.
         "remediation_state": REMEDIATION_STATE_DEFAULT,

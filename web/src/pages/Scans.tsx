@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { ApiError, api, ScanJob } from "../api";
 import PageHeader from "../components/PageHeader";
 import ScanProgress from "../components/ScanProgress";
+import { SecurityStatusBanner, useSecurityStatus } from "../components/SecurityStatus";
 import { EmptyState, ErrorState, LoadingState } from "../components/States";
 
 function jobStatusClass(status: ScanJob["status"]): string {
@@ -25,6 +26,7 @@ export default function Scans() {
   const [jobError, setJobError] = useState("");
   const [jobs, setJobs] = useState<ScanJob[] | null>(null);
   const [jobsError, setJobsError] = useState("");
+  const { status: securityStatus } = useSecurityStatus();
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadJobs = useCallback(() => {
@@ -72,6 +74,22 @@ export default function Scans() {
       if (e instanceof ApiError && e.status === 409 && typeof e.data?.job_id === "string") {
         setRunningJobId(e.data.job_id as string);
         setStartError("A scan is already running — only one scan runs at a time.");
+      } else if (e instanceof ApiError && e.status === 400) {
+        // Scan-root / path-confinement rejection (Phase 9 §6): show
+        // the server's own reason verbatim — it names exactly what
+        // was wrong with the path — plus the allowed roots, so the
+        // user can pick a permitted target instead of guessing.
+        const roots = securityStatus?.scan_roots;
+        setStartError(
+          `Scan target rejected: ${e.message}.` +
+            (roots && roots.length > 0 ? ` Allowed scan roots: ${roots.join(", ")}.` : "") +
+            " Targets outside the allowed roots, and system/secret directories, are never scanned.",
+        );
+      } else if (e instanceof ApiError && e.status === 500 && /scan roots misconfigured/i.test(e.message)) {
+        setStartError(
+          "Scan target rejected: the server's scan-root configuration is misconfigured (VULNORA_SCAN_ROOTS). " +
+            "Fix the server configuration and restart it — no scan can start until then.",
+        );
       } else {
         setStartError(`Could not start the scan: ${String(e)}`);
       }
@@ -90,7 +108,7 @@ export default function Scans() {
 
       <section className="vn-card vn-anim-in" aria-label="Run a scan">
         <h2 className="vn-card-title mb-1">Run a scan</h2>
-        <p className="vn-meta mb-4">Scanning runs the real CLI on this machine and can take a few minutes (Trivy downloads its DB on first run).</p>
+        <p className="vn-meta mb-4">Scanning runs the real CLI on this machine and can take a few minutes. Scanners run sandboxed and offline — Trivy and OSV use only their pre-cached databases, never the network.</p>
         <div className="flex flex-col gap-2 sm:flex-row">
           <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="/path/to/project — e.g. fixtures/vulnerable-nextjs-supabase"
             className="min-w-0 flex-1 vn-field py-3 text-base" aria-label="Project path to scan" />
@@ -105,9 +123,15 @@ export default function Scans() {
             {runningJobId && <Link to={`/scans/${runningJobId}`} className="vn-link">View the running scan →</Link>}
           </p>
         )}
-        <div className="vn-banner-warn mt-4 text-sm" role="alert">
-          <p className="font-semibold text-warn">Warning: Scanner isolation is NOT implemented in this prototype. Do not scan arbitrary untrusted repositories.</p>
-        </div>
+        {securityStatus && securityStatus.scan_roots.length > 0 && !securityStatus.scan_roots_error && (
+          <p className="text-xs text-ink-muted mt-3">
+            Allowed scan roots: {securityStatus.scan_roots.join(", ")}
+            {!securityStatus.scan_roots_env_set ? " (default: $HOME — VULNORA_SCAN_ROOTS is unset)" : ""}
+          </p>
+        )}
+        {/* Live security status (Phase 9 §10) — replaces the stale
+         * "isolation is NOT implemented" warning. */}
+        <div className="mt-4"><SecurityStatusBanner /></div>
       </section>
 
       {jobId && (

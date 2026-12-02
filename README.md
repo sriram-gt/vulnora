@@ -4,11 +4,19 @@
 
 Vulnora is a local-first application security auditor for individual developers and indie SaaS builders. Point it at a project on your own machine and it finds vulnerabilities, insecure configurations, and leaked secrets — with evidence for every finding and no source code ever leaving your machine.
 
-> **Warning: Scanner isolation is NOT implemented in this version. Do not scan arbitrary untrusted repositories.**
->
-> Scanners run as your user, with full filesystem access. Only scan projects you trust.
+> **Scanner isolation (Phase 9):** scanners run inside a Bubblewrap
+> sandbox as an unprivileged user (uid 65534), with the project
+> mounted read-only, no network, no host credentials, and a seccomp
+> filter — on hosts where the sandbox probe passes. The CLI prints
+> the live probe result at the start of every scan, and the
+> dashboard shows the live status; if the sandbox is unavailable,
+> scanners are marked unavailable and scans are partial — never
+> silently unsandboxed. **Do not scan arbitrary untrusted
+> repositories when the sandbox is unavailable or in the dev-only
+> unsafe mode** (`VULNORA_UNSAFE_NO_SANDBOX=1`, never the default).
+> Full detail: [docs/SCANNER-ISOLATION.md](docs/SCANNER-ISOLATION.md).
 
-**Status:** under active development — Phases 0–4 complete (see [PLAN-PHASES.md](PLAN-PHASES.md)). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md). This is not a production-security claim.
+**Status:** under active development — Phases 0–8 complete, Phase 9 (security hardening) in progress (see [PLAN-PHASES.md](PLAN-PHASES.md)). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md). This is not a production-security claim.
 
 ---
 
@@ -55,17 +63,35 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 # Binaries are resolved in order: $VULNORA_TOOLS, tools/ in the repo, then $PATH.
 # If a scanner is missing, the assessment records it as
 # scanner-unavailable / Not Verified — never faked.
+# Every scanner binary is SHA-256-verified against tools/checksums.json
+# BEFORE it is executed; a mismatch, an unlisted version, or an
+# unverified binary makes that scanner unavailable (never silently
+# run). Full provenance, verification commands, and the update
+# process: docs/DEPENDENCY-INTEGRITY.md.
+# Semgrep (pip) has a hardened install path with per-artifact hashes:
+#   .venv/bin/pip install --require-hashes -r requirements-semgrep-hashed.txt
+# The default `pip install -r requirements.txt` flow still works for
+# development; the hashed file is the hardened path — use it for any
+# install whose integrity matters.
 
-# 3. Scan a project (prints the isolation warning first)
+# 3. Scan a project (prints the live sandbox status first)
 PYTHONPATH=cli .venv/bin/python -m vulnora_cli scan fixtures/vulnerable-nextjs-supabase
 PYTHONPATH=cli .venv/bin/python -m vulnora_cli scan fixtures/clean-nextjs-supabase
 
 # 4. Local report (JSON + HTML)
 PYTHONPATH=cli .venv/bin/python -m vulnora_cli report <assessment-id> --project fixtures/vulnerable-nextjs-supabase
 
-# 5. Backend + dashboard — loopback only
+# 5. Backend + dashboard — loopback only, token-authenticated (Phase 9)
 PYTHONPATH=cli .venv/bin/python -m vulnora_cli serve
 # FastAPI on http://127.0.0.1:8000 — binds 127.0.0.1 only; there is no --host option
+# The server prints its API token ONCE at startup (or set
+# VULNORA_API_TOKEN). Every data route requires it: the dashboard
+# login screen exchanges it for an HttpOnly session cookie + CSRF
+# token (kept in memory, never in localStorage). Unauthenticated
+# requests get 401. Full detail: docs/API-AUTHENTICATION.md.
+# Scan targets are default-deny: VULNORA_SCAN_ROOTS unset means
+# $HOME only; targets outside the roots are rejected (400).
+# Full detail: docs/SCAN-ROOTS.md, docs/THREAT-MODEL.md.
 
 cd web && npm install && npm run dev
 # Vite on http://127.0.0.1:5173 — proxies /api to :8000
@@ -102,7 +128,7 @@ cd web && npm install && npm run dev
 # Frontend tests: cd web && npm run test   # Vitest + Testing Library
 
 # 6. Tests
-.venv/bin/python -m pytest tests/ -q   # 597 passed (Phase 8 review, 2026-12-01: 591 + 6 review-fix regressions)
+.venv/bin/python -m pytest tests/ -q   # 812 passed (Phase 9, 2026-12-01: 766 pre-review + 46 review-fix regressions)
 cd web && npm run build
 ```
 
@@ -192,8 +218,8 @@ OSV is network-backed, so an unchanged lockfile does not prove the
 intelligence is unchanged: OSV entries expire after a conservative TTL
 of **24 hours** (`VULNORA_OSV_CACHE_TTL_HOURS` to change it).
 
-**Cache format is v2 (Phase 5).** After the upgrade the first scan is
-cold — v1 entries are invalidated, never served — and the second scan
+**Cache format is v3 (Phase 7).** After the upgrade the first scan is
+cold — v2 entries are invalidated, never served — and the second scan
 is warm with finding IDs identical to `--no-cache`. `--cache-info`
 reports the format version.
 
@@ -504,9 +530,7 @@ The design system lives in `web/src/index.css` as Tailwind v4
   Severity colours: critical `#f87171`, high `#fb923c`, medium
   `#fde047`, low `#60a5fa`, info `#94a3b8`. Distribution bars are
   coloured by the same severity/band hues as their badges.
-- **Typography:** system sans stack (the dashboard works offline
-  against a loopback server, so no webfont is fetched); monospace
-  for code, CVEs, hashes, paths and ids.
+- **Typography:** self-hosted Inter Variable (`web/public/fonts/inter-var-latin.woff2`, no Google Fonts CDN, offline-safe). **Known discrepancy:** that font file is present in this working tree but is absent from GitHub `main` — the snapshot-push path carries UTF-8 only and has no binary upload — so a fresh checkout from `main` falls back to the system sans stack until the file is pushed from a local clone. Never substitute a fake font file.
 - **Layout:** sticky nav with a filled-pill active item; dense
   readable pages (`16px` gutters at 360px, `24px` tablet, `32px`
   desktop); one shared table style with row hover; every wide
@@ -539,13 +563,15 @@ Scanned 2026-12-01, after Phase 7 (fixture copies in /tmp, `VULNORA_MIN_TMP_MB=1
 
 The clean fixture now scans clean (0 findings) because its dependencies were upgraded in the 2026-11-30 baseline (Next 15.5.29). The freeze-era numbers (vulnerable 53, clean 30 with 3 critical dependency findings in `next` 14.2.32) are recorded in [VALIDATION.md](VALIDATION.md) §1–§2. No scan result is a claim that an application is secure — see [VALIDATION.md](VALIDATION.md) and [PLAN-PHASES.md](PLAN-PHASES.md).
 
+**Phase 9 final verification (2026-12-01, fixture copies, `VULNORA_MIN_TMP_MB=10`):** vulnerable warm — **51** (5/21/21/4), bands 8/18/21/4, exit 0, assessment `dd32d03f676c`; vulnerable cold (`--no-cache`) — **51** (5/21/21/4), bands 8/17/22/4, exit 3 (partial, OSV only), assessment `a6750765fd03`; clean warm — **0**, exit 0, assessment `b464175d44c9`; clean cold — **0**, exit 3 (OSV only), assessment `bc09a73d9805`. Warm == cold finding IDs (51). CVE-2026-75604: severity critical, risk 50.0 (high) warm / 45.0 (medium) cold — the cold drop is the D6 confidence mechanism (corroborated → single-source, OSV unavailable), disclosed on the record. Backend full suite 812 passed, frontend 68 passed (13 files), production build 1.88 s. Independent security review: 0 Critical, 4 High + 3 Medium + 5 Low, all fixed with regression tests — see [PLAN-PHASES.md](PLAN-PHASES.md) §Phase 9.
+
 Full audit tables, the per-critical deep dives, and the before/after results are in [VALIDATION.md](VALIDATION.md).
 
 ## Limitations — read before you use it
 
-- **No scanner isolation.** Scanners parse arbitrary repo files as the CLI user with full filesystem access; Trivy downloads its database and OSV queries the network. Do not scan untrusted repositories.
-- **No API authentication.** The server binds loopback only (`127.0.0.1:8000`, verified: reachable on loopback, not on the machine's external IP), and `POST /api/scans` is path-confined and single-scan — but anyone on this machine who can reach `127.0.0.1:8000` can trigger a scan. Loopback binding is not authentication.
-- **Redaction is pattern-based, not a guarantee.** Unlabelled short secrets and formats no pattern covers can still leak (see VALIDATION.md §4).
+- **Scanner isolation is Bubblewrap-only and host-dependent (Phase 9).** On this VM the sandbox is proven (adversarial tests in `tests/test_isolation.py`); it runs as root with unprivileged user namespaces enabled. As an unprivileged user on this VM the sandbox fails and scans fail closed (scanners unavailable, never unsandboxed). Docker/Podman/firejail are absent here. **OSV-Scanner is unavailable on this VM**: sandboxed OSV runs offline only and its offline DBs cannot be provisioned here (the DB host returns 403), so every cold scan is partial with OSV missing — the finding total is still 51 because Trivy corroborates the same CVEs, but OSV provenance and OSV-attributed remediation detail are absent from cold scans (warm scans keep the cached OSV results). See [docs/SCANNER-ISOLATION.md](docs/SCANNER-ISOLATION.md).
+- **API authentication is local-token only (Phase 9).** The server binds loopback only (`127.0.0.1:8000`) and every data route requires a bearer token (exchanged for a 12 h HttpOnly session cookie + in-memory CSRF token in the dashboard) or a session; `/api/health` and `/api/auth/status` are the only public endpoints. The token is a long-lived 256-bit secret with rotation/revocation and no expiry by default (documented in [docs/API-AUTHENTICATION.md](docs/API-AUTHENTICATION.md)); anyone who can read the server's token file or the once-printed token on this machine can use the API. Loopback binding alone was never authentication — now the token is.
+- **Redaction is structured, not a guarantee (Phase 9).** Secrets are detected by labelled-key, format, and encoded-content rules in `cli/vulnora_cli/privacy.py`, not regexes alone — but a secret in a form no detector covers (an unlabelled short token, a secret split across fields, a `\uXXXX`-escaped value) can still leak. See the honest limits in [docs/REDACTION.md](docs/REDACTION.md) §8 and VALIDATION.md §4.
 - **Reachability is not proven for most dependency findings.** They are marked Unknown / unproven; no call-graph analysis in this version. Risk never claims a finding is exploitable or safe — see [docs/RISK-MODEL.md](docs/RISK-MODEL.md).
 - **Risk is a deterministic model, not a measurement.** It combines severity, applicability, reachability, confidence and exposure from evidence already available; it has no call-graph, runtime, deployment, hosting or network data, so dependency reachability is always unproven and dependency exposure always unknown.
 - **Dependency coverage is lockfile-bound.** Packages in `package.json` but absent from the lockfile are unscanned.
@@ -558,15 +584,23 @@ vulnora/
   cli/vulnora_cli/   CLI: discovery, scanner runners, Vulnora checks,
                      normalisation, privacy, report, store, history,
                      incremental state, remediation intelligence,
-                     risk engine
-  docs/              Risk model document (docs/RISK-MODEL.md) and
-                     store-reconciliation record (docs/STORE-RECONCILIATION.md)
-  server/            FastAPI backend over SQLite (loopback only)
+                     risk engine, sandbox (bubblewrap), integrity
+                     (binary checksums)
+  docs/              Risk model (docs/RISK-MODEL.md), store
+                     reconciliation (docs/STORE-RECONCILIATION.md),
+                     scanner isolation (docs/SCANNER-ISOLATION.md),
+                     API authentication (docs/API-AUTHENTICATION.md),
+                     scan roots (docs/SCAN-ROOTS.md), threat model
+                     (docs/THREAT-MODEL.md), redaction
+                     (docs/REDACTION.md), dependency integrity
+                     (docs/DEPENDENCY-INTEGRITY.md)
+  server/            FastAPI backend over SQLite (loopback only,
+                     token-authenticated; server/auth.py)
   web/               React + TypeScript + Vite + Tailwind dashboard
   rules/             Vulnora-owned Semgrep rules only
                      (never Semgrep registry rules — see VALIDATION.md)
   fixtures/          Seeded vulnerable and clean Next.js + Supabase samples
-  tests/             pytest — 597 tests (Phase 8 review, 2026-12-01)
+  tests/             pytest — Phase 9 count in PLAN-PHASES.md §Phase 9
   PLAN.md            Plan, acceptance criteria, and deferred list
   VALIDATION.md      Validation & hardening report (§1–§10)
   PLAN-PHASES.md     Phased plan (Phases 0–10) with measured results

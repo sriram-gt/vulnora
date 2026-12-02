@@ -34,7 +34,7 @@ export function LogoMark({ size = 30 }: { size?: number }) {
   );
 }
 
-export default function AppHeader() {
+export default function AppHeader({ onLogout }: { onLogout?: () => void }) {
   const [open, setOpen] = useState(false);
   return (
     <header className="vn-header">
@@ -56,17 +56,24 @@ export default function AppHeader() {
             </NavLink>
           ))}
         </nav>
-        <div className="ml-auto md:hidden">
-          <button
-            type="button"
-            className="vn-btn vn-btn-ghost"
-            aria-label={open ? "Close navigation" : "Open navigation"}
-            aria-expanded={open}
-            aria-controls="vn-mobile-nav"
-            onClick={() => setOpen((v) => !v)}
-          >
-            <span>{open ? "✕" : "☰"}</span> Menu
-          </button>
+        <div className="ml-auto flex items-center gap-2">
+          {onLogout && (
+            <button type="button" className="vn-btn vn-btn-ghost hidden md:inline-flex" onClick={() => void onLogout()}>
+              Log out
+            </button>
+          )}
+          <div className="md:hidden">
+            <button
+              type="button"
+              className="vn-btn vn-btn-ghost"
+              aria-label={open ? "Close navigation" : "Open navigation"}
+              aria-expanded={open}
+              aria-controls="vn-mobile-nav"
+              onClick={() => setOpen((v) => !v)}
+            >
+              <span>{open ? "✕" : "☰"}</span> Menu
+            </button>
+          </div>
         </div>
       </div>
       {open && (
@@ -82,6 +89,18 @@ export default function AppHeader() {
               {item.label}
             </NavLink>
           ))}
+          {onLogout && (
+            <button
+              type="button"
+              className="vn-drawer-link text-left"
+              onClick={() => {
+                setOpen(false);
+                void onLogout();
+              }}
+            >
+              Log out
+            </button>
+          )}
         </nav>
       )}
     </header>

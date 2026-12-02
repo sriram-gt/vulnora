@@ -60,18 +60,29 @@ ALL_SCANNERS = {"gitleaks", "semgrep", "trivy", "osv-scanner"}
 ALL5 = set(ALL_SCANNERS) | {"vulnora-check"}
 
 
+# Phase 9: the server now requires token auth on every data route, and
+# default-deny scan roots. These tests run against a temp DB with a fixed
+# test token, and /tmp as the allowed root (every tmp_path project lives
+# under /tmp). Tests that need different roots override VULNORA_SCAN_ROOTS
+# in the test body.
+_TEST_TOKEN = "vulnora_test_token_0123456789abcdef0123456789abcdef"
+
+
 @pytest.fixture(autouse=True)
 def _temp_db(monkeypatch, tmp_path):
     """Every test runs against a temp DB, never the real one."""
     monkeypatch.setattr(db_mod, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
+    monkeypatch.setenv("VULNORA_API_TOKEN", _TEST_TOKEN)
+    monkeypatch.setenv("VULNORA_SCAN_ROOTS", "/tmp")
     monkeypatch.setenv("VULNORA_REGISTRY_CHECK", "0")
     return tmp_path
 
 
 @pytest.fixture()
 def client():
-    return TestClient(server_app.app, raise_server_exceptions=False)
+    return TestClient(server_app.app, raise_server_exceptions=False,
+                      headers={"Authorization": f"Bearer {_TEST_TOKEN}"})
 
 
 def make_finding(rule: str = "RULE-1", asset: str = "app/page.ts",

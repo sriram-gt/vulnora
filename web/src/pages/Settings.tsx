@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, AssessmentSummary } from "../api";
 import PageHeader from "../components/PageHeader";
+import { SecurityConfiguration } from "../components/SecurityStatus";
 import { EmptyState, ErrorState, LoadingState } from "../components/States";
 
 /** Settings (Phase 8 Milestone 2) — only what is real.
@@ -59,7 +60,7 @@ export default function Settings() {
                 <dd className="font-mono text-sm">{health.mode}</dd>
               </div>
             </dl>
-            <p className="text-sm text-ink-muted mt-4">The backend binds 127.0.0.1:8000 only and the dashboard proxies /api to it. There is no authentication in this prototype — anyone on this machine who can reach 127.0.0.1:8000 can trigger a scan.</p>
+            <p className="text-sm text-ink-muted mt-4">The backend binds 127.0.0.1:8000 only and the dashboard proxies /api to it. Authentication is on (Phase 9 §5): every data route requires a session — the server token is exchanged once at login for an HttpOnly session cookie plus an in-memory CSRF token. The session lasts 12 hours; use the Log out button in the header to end it.</p>
           </div>
         )}
       </section>
@@ -94,12 +95,13 @@ python -m vulnora_cli scan --clear-cache /path/to/project`}
         </div>
       </section>
 
-      <section className="mt-10" aria-label="Scan safety">
-        <h2 className="vn-section-title mb-3">Scan safety</h2>
-        <div className="vn-banner-warn text-sm">
-          <p className="font-semibold text-warn">Scanner isolation is NOT implemented in this prototype.</p>
-          <p className="text-ink-body mt-1">Scanners run as this user, with full filesystem access. Only scan projects you trust. Scan targets are path-confined (no system directories; optional VULNORA_SCAN_ROOTS allowlist) and only one scan runs at a time.</p>
-        </div>
+      {/* Security configuration (Phase 9 §10): auth, scan roots,
+       * sandbox probe, integrity manifest and offline-DB state —
+       * all read live from GET /api/security-status. This replaces
+       * the stale "isolation is NOT implemented" warning. */}
+      <section className="mt-10" aria-label="Security configuration">
+        <h2 className="vn-section-title mb-3">Security configuration</h2>
+        <SecurityConfiguration />
       </section>
     </div>
   );

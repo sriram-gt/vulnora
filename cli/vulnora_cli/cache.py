@@ -40,8 +40,9 @@ from pathlib import Path
 from typing import Callable
 
 from .discovery import Discovery, _iter_files
+from .integrity import verify_scanner_tool  # Phase 9: hash-verify before ANY exec
 from .normalize import Finding
-from .privacy import redact_finding_dict
+from .privacy import redact_finding_dict, redact_text
 from .scanners import STATUS_OK, ScannerResult, resolve_tool
 
 CACHE_FORMAT_VERSION = 3  # Phase 7: Finding gained parse-time CVSS provenance
@@ -214,7 +215,13 @@ class CacheLookup:
 
 # --- Scanner versions ------------------------------------------------------
 def _query_binary_version(tool_path: str, argv: list[str]) -> str | None:
-    """Run a scanner's version command and extract X.Y.Z. None on failure."""
+    """Run a scanner's version command and extract X.Y.Z. None on failure.
+
+    SECURITY: this EXECUTES the binary. Call it only on a file whose
+    SHA-256 has already matched the manifest (see _VersionCache.get,
+    which verifies first) — never on a merely-resolved path. An
+    unverified binary must never reach this function.
+    """
     try:
         r = subprocess.run([tool_path, *argv], capture_output=True, text=True,
                            timeout=30)
@@ -244,7 +251,20 @@ class _VersionCache:
     A version change must invalidate the cache, and the version string is
     part of every key — so a stale version here would be a correctness
     bug, not just a performance miss. size+mtime is the change detector;
-    the version string itself is what goes into the key."""
+    the version string itself is what goes into the key.
+
+    SECURITY (H1, Phase 9): no binary is executed here until its
+    SHA-256 has matched the manifest. On a cache miss the binary is
+    verified first (verify_scanner_tool, which hashes before it probes
+    anything); only a verified binary is version-probed, and the
+    version the verification itself confirmed is reused so a good
+    binary is not executed twice. An unverified or missing binary
+    yields version None ("unknown" in the key) without being run.
+    The size+mtime fast path is deliberately kept first: a binary
+    substituted with matching size+mtime returns the cached version
+    without being re-executed — the runner's own integrity gate still
+    refuses to run it, so this can only ever serve a stale key, never
+    execute a substituted binary."""
 
     def __init__(self, cache_dir: Path):
         self._path = cache_dir / "versions.json"
@@ -266,10 +286,23 @@ class _VersionCache:
         entry = self._data.get(tool)
         if entry and entry.get("size") == st.st_size and entry.get("mtime_ns") == st.st_mtime_ns:
             return entry.get("version")
-        if name == "semgrep":
-            version = _semgrep_version_fast() or _query_binary_version(tool, _VERSION_ARGV[name])
+        # Hash-verify BEFORE executing anything: an unverified binary
+        # is never version-probed (H1). verify_scanner_tool hashes
+        # first and only probes after the hash matches; its result
+        # carries the version it confirmed, so a verified binary is
+        # executed once, not twice.
+        verified = verify_scanner_tool(name, tool)
+        if verified.ok:
+            version = verified.version
+            if version is None:
+                # Hash verified but no pinned version was recorded to
+                # report: probing is safe now — the binary is trusted.
+                if name == "semgrep":
+                    version = _semgrep_version_fast()
+                else:
+                    version = _query_binary_version(tool, _VERSION_ARGV[name])
         else:
-            version = _query_binary_version(tool, _VERSION_ARGV[name])
+            version = None
         self._data[tool] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
                             "version": version}
         try:
@@ -320,7 +353,11 @@ def get_trivy_db_metadata() -> dict | None:
         return {"version": str(meta.get("Version", "")),
                 "updated_at": str(meta["UpdatedAt"])}
     tool = resolve_tool("trivy")
-    if tool:
+    if tool and verify_scanner_tool("trivy", tool).ok:
+        # The binary is hash-verified (H1): running `trivy version`
+        # for its DB UpdatedAt is safe. An unverified binary is never
+        # executed — the fallback simply yields no metadata and the
+        # caller refuses to cache Trivy results.
         try:
             r = subprocess.run([tool, "version"], capture_output=True,
                                text=True, timeout=30)
@@ -444,7 +481,11 @@ class Cache:
                                    reason=f"cached findings do not validate: {e}")
             result = ScannerResult(
                 findings=findings, status=STATUS_OK,
-                detail=entry.get("detail", ""),
+                # Phase 9 §7: the detail string is re-redacted on read
+                # as well as on write, so an entry stored before this
+                # change (or by a hand-crafted cache file) cannot
+                # return a raw secret to a caller.
+                detail=redact_text(entry.get("detail", "") or ""),
                 duration_s=0.0,  # replaced by the lookup time by the caller
                 report_bytes=int(entry.get("report_bytes", 0)),
                 retries=int(entry.get("retries", 0)))
@@ -488,7 +529,10 @@ class Cache:
             "created_at": datetime.now(timezone.utc).isoformat(),
             "_cache_created_epoch": time.time(),
             "status": result.status,
-            "detail": result.detail,
+            # Phase 9 §7: the detail string can carry scanner stderr /
+            # exception text (see scanners._result_from_error), so it is
+            # redacted before it enters the cache, like the findings.
+            "detail": redact_text(result.detail or ""),
             "duration_s": result.duration_s,
             "report_bytes": result.report_bytes,
             "retries": result.retries,

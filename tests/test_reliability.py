@@ -22,6 +22,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
 
 from vulnora_cli import scanners
+from vulnora_cli.sandbox import Sandbox
 from vulnora_cli.normalize import Confidence, Finding, Provenance, Severity
 from vulnora_cli.scanners import (
     ScannerResult, _Attempt, _backoff_delay, _is_transient_network,
@@ -42,6 +43,19 @@ child = subprocess.Popen(["sleep", "30"])
 with open(sys.argv[1], "w") as f:
     f.write(f"{os.getpid()} {child.pid}")
 time.sleep(30)
+"""
+
+# A fake scanner that spews 300 MB to stdout, then writes a marker
+# ONLY if it runs to clean exit: used to prove the output cap kills
+# the process instead of buffering everything (Phase 9, M2).
+SPEW_SCRIPT = """\
+import sys
+chunk = "x" * 1_000_000
+for _ in range(300):
+    sys.stdout.write(chunk)
+    sys.stdout.flush()
+with open(sys.argv[1], "w") as f:
+    f.write("clean-exit")
 """
 
 
@@ -244,6 +258,21 @@ def test_no_report_retried(monkeypatch):
     assert len(calls) == 3
 
 
+def test_no_report_detail_carries_process_stderr(monkeypatch):
+    """Phase 9 integration: a bare "no report produced" hides the cause
+    (e.g. prlimit failing to exec a ".." tool path inside the sandbox).
+    When the process wrote stderr, a short redacted snippet is appended
+    to the detail so the failure is diagnosable from the assessment."""
+    calls = []
+    monkeypatch.setattr(scanners, "_run", _fake_run(
+        write=None, rc=0, stderr="prlimit: failed to execute /x/bin/semgrep: "
+        "No such file or directory", calls=calls))
+    r = scanners.run_trivy(ROOT)
+    assert r.status == "invalid_output"
+    assert r.detail.startswith("no report produced (stderr: prlimit: failed to execute")
+    assert len(calls) == 3
+
+
 # --- OSV exit-code handling (B6) -------------------------------------------
 def _osv_report(vulns=1):
     pkgs = []
@@ -292,7 +321,12 @@ def test_osv_nonzero_exit_other_than_1_is_failed(monkeypatch):
     assert r.status == "failed"
     assert "127" in r.detail
     assert r.findings == []
-    assert len(sleeps) == 2, "transient network failure must be retried twice"
+    # The patch is global (scanners.time IS the time module), so the
+    # integrity gate's version-probe subprocess waits are recorded too.
+    # Retry backoffs are ~2 s then ~4 s; anything sub-second is not a
+    # retry. Count only the backoffs.
+    retry_sleeps = [s for s in sleeps if s >= 1.0]
+    assert len(retry_sleeps) == 2, "transient network failure must be retried twice"
 
 
 def test_osv_partial_findings_with_failed_status(monkeypatch):
@@ -401,8 +435,53 @@ def test_retry_loop_deadline_blocks_retry():
 
 
 # --- Pre-flight --------------------------------------------------------------
+# The /tmp tmpfs is 512 MB against the 500 MB pre-flight floor, so a
+# REAL disk_usage() on a tmp_path (pytest puts tmp_path under /tmp)
+# is load-dependent in the full suite: pytest scratch alone can push
+# free space below the floor and make a fallback choice fail
+# spuriously. The tests below therefore fake shutil.disk_usage for
+# paths under tmp_path (spacious, unless listed in `full`), while
+# delegating every other path to the real call. The product floor
+# (500 MB) and the fail-closed behaviour are untouched, and the
+# floor itself stays pinned by test_preflight_min_tmp_mb_resolution.
+
+
+class _SpaciousUsage:
+    total = 10 ** 12
+    used = 10 ** 9
+    free = 10 ** 12 - 10 ** 9  # ~1 TB free — far above the 500 MB floor
+
+
+class _FullUsage:
+    total = 10 ** 9
+    used = 10 ** 9
+    free = 1024  # 1 KB free — far below the 500 MB floor
+
+
+def _fake_disk_usage(monkeypatch, tmp_path, full_paths=()):
+    """Fake shutil.disk_usage for tmp_path and everything under it.
+
+    Paths in `full_paths` report ~1 KB free; every other path under
+    tmp_path reports ~1 TB free. Paths outside tmp_path use the real
+    disk_usage. Note the fallback <tmp_path>/.vulnora/tmp is a
+    subpath of tmp_path, so it must be faked too — faking only the
+    TMPDIR path (as the old insufficient-space test did) still left
+    the fallback on the real, nearly-full /tmp tmpfs."""
+    real_disk_usage = shutil.disk_usage
+    full = {Path(p) for p in full_paths}
+
+    def fake(p):
+        pp = Path(p)
+        if pp == tmp_path or tmp_path in pp.parents:
+            return _FullUsage() if pp in full else _SpaciousUsage()
+        return real_disk_usage(p)
+
+    monkeypatch.setattr(shutil, "disk_usage", fake)
+
+
 def test_preflight_valid_tmpdir(monkeypatch, tmp_path):
     monkeypatch.setenv("TMPDIR", str(tmp_path))
+    _fake_disk_usage(monkeypatch, tmp_path)
     choice, err = choose_temp_dir(tmp_path)
     assert err == "" and choice is not None
     assert choice.path == tmp_path and choice.source == "TMPDIR"
@@ -410,6 +489,7 @@ def test_preflight_valid_tmpdir(monkeypatch, tmp_path):
 
 def test_preflight_missing_tmpdir_uses_fallback(monkeypatch, tmp_path):
     monkeypatch.setenv("TMPDIR", "/proc/definitely-not-a-real-dir/tmp")
+    _fake_disk_usage(monkeypatch, tmp_path)
     choice, err = choose_temp_dir(tmp_path)
     assert err == "" and choice is not None
     assert choice.source.startswith("fallback")
@@ -420,6 +500,7 @@ def test_preflight_tmpdir_is_a_file_uses_fallback(monkeypatch, tmp_path):
     f = tmp_path / "not-a-dir"
     f.write_text("x")
     monkeypatch.setenv("TMPDIR", str(f))
+    _fake_disk_usage(monkeypatch, tmp_path)
     choice, err = choose_temp_dir(tmp_path)
     assert err == "" and choice is not None
     assert choice.source.startswith("fallback")
@@ -427,6 +508,7 @@ def test_preflight_tmpdir_is_a_file_uses_fallback(monkeypatch, tmp_path):
 
 def test_preflight_unwritable_tmpdir_uses_fallback(monkeypatch, tmp_path):
     monkeypatch.setenv("TMPDIR", str(tmp_path))
+    _fake_disk_usage(monkeypatch, tmp_path)
 
     def fake_probe(p):
         if p == tmp_path:
@@ -442,23 +524,23 @@ def test_preflight_unwritable_tmpdir_uses_fallback(monkeypatch, tmp_path):
 
 def test_preflight_insufficient_space_uses_fallback(monkeypatch, tmp_path):
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    real_disk_usage = shutil.disk_usage
-
-    class Usage:
-        total = 10 ** 9
-        used = 10 ** 9
-        free = 1024  # 1 KB free — far below the 500 MB default
-
-    def fake_disk_usage(p):
-        # Only the system TMPDIR looks full; the fallback is genuinely fine.
-        if Path(p) == tmp_path:
-            return Usage()
-        return real_disk_usage(p)
-
-    monkeypatch.setattr(shutil, "disk_usage", fake_disk_usage)
+    # Only the system TMPDIR looks full; the fallback is genuinely fine.
+    _fake_disk_usage(monkeypatch, tmp_path, full_paths=(tmp_path,))
     choice, err = choose_temp_dir(tmp_path)
     assert err == "" and choice is not None
     assert choice.source.startswith("fallback")
+
+
+def test_preflight_both_dirs_full_fails_closed(monkeypatch, tmp_path):
+    """Fail-closed regression pin: with a faked full disk on BOTH
+    candidates (TMPDIR and the repo-local fallback), choose_temp_dir
+    must return (None, reason) — never silently pick a full dir."""
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    _fake_disk_usage(monkeypatch, tmp_path,
+                     full_paths=(tmp_path, tmp_path / ".vulnora" / "tmp"))
+    choice, err = choose_temp_dir(tmp_path)
+    assert choice is None and "no usable temporary directory" in err
+    assert "TMPDIR" in err and "fallback" in err
 
 
 def test_preflight_both_dirs_unusable(monkeypatch, tmp_path):
@@ -641,7 +723,10 @@ def test_cli_exit_0_all_ok(monkeypatch, tmp_path, capsys):
     assert "scanners failed" not in out  # (the isolation warning still contains "WARNING")
     assert "PARTIAL" not in out
     assert (tmp_path / ".vulnora" / "assessments").glob("*.json")
-    assert "Scanner isolation is NOT implemented" in out
+    # Phase 9: the CLI prints the live sandbox probe result instead of
+    # the unconditional warning (the warning survives only when the
+    # sandbox is unavailable or unsafe mode is on).
+    assert "Scanner isolation: bubblewrap sandbox active" in out
 
 
 def test_cli_exit_3_scanner_failure(monkeypatch, tmp_path, capsys):
@@ -737,8 +822,20 @@ def _run_job_to_completion(server_app, target: Path) -> dict:
     calling the old synchronous run_scan — the exit-code mapping
     (0 = completed, 3 = partial, other = failed, timeout = failed)
     is what is being pinned here, and it lives in _run_scan_job."""
-    job = server_app.scan_jobs.JOBS.create(str(target))
-    server_app._run_scan_job(job["id"], str(target))
+    # Phase 9: _run_scan_job re-validates the target against the
+    # default-deny scan roots before executing. These tests drive the job
+    # worker directly, so permit exactly this target for the duration.
+    import os as _os
+    _old_roots = _os.environ.get("VULNORA_SCAN_ROOTS")
+    _os.environ["VULNORA_SCAN_ROOTS"] = str(target)
+    try:
+        job = server_app.scan_jobs.JOBS.create(str(target))
+        server_app._run_scan_job(job["id"], str(target))
+    finally:
+        if _old_roots is None:
+            del _os.environ["VULNORA_SCAN_ROOTS"]
+        else:
+            _os.environ["VULNORA_SCAN_ROOTS"] = _old_roots
     finished = server_app.scan_jobs.JOBS.get(job["id"])
     assert finished is not None
     return finished
@@ -754,9 +851,9 @@ def test_server_exit_3_returns_partial_assessment(monkeypatch, tmp_path):
 
     monkeypatch.setattr(server_app.store, "save_assessment", fake_save)
 
-    def fake_streaming(target, line_cb):
+    def fake_streaming(target, line_cb, job_id=None):
         _write_assessment(tmp_path)  # the CLI "writes" this during the run
-        return 3, "WARNING: 1 of 5 scanners failed", "", False
+        return 3, "WARNING: 1 of 5 scanners failed", "", False, False
 
     monkeypatch.setattr(server_app, "_run_cli_streaming", fake_streaming)
     job = _run_job_to_completion(server_app, tmp_path)
@@ -773,9 +870,9 @@ def test_server_exit_0_is_not_partial(monkeypatch, tmp_path):
     monkeypatch.setattr(server_app.store, "save_assessment",
                         lambda data: {"status": "ok", "mode": "projection-only"})
 
-    def fake_streaming(target, line_cb):
+    def fake_streaming(target, line_cb, job_id=None):
         _write_assessment(tmp_path, statuses={"gitleaks": "ok"}, incomplete=[])
-        return 0, "Assessment ok", "", False
+        return 0, "Assessment ok", "", False, False
 
     monkeypatch.setattr(server_app, "_run_cli_streaming", fake_streaming)
     job = _run_job_to_completion(server_app, tmp_path)
@@ -790,7 +887,7 @@ def test_server_exit_2_fails_job(monkeypatch, tmp_path):
     job — no assessment is produced or imported."""
     server_app = _server_app()
     monkeypatch.setattr(server_app, "_run_cli_streaming",
-                        lambda *a, **k: (2, "", "error: unusable scan environment", False))
+                        lambda *a, **k: (2, "", "error: unusable scan environment", False, False))
     job = _run_job_to_completion(server_app, tmp_path)
     assert job["status"] == "failed"
     assert "unusable scan environment" in (job["error"] or "")
@@ -804,7 +901,7 @@ def test_server_scan_timeout_fails_job(monkeypatch, tmp_path):
     on the job."""
     server_app = _server_app()
     monkeypatch.setattr(server_app, "_run_cli_streaming",
-                        lambda *a, **k: (None, "", "", True))
+                        lambda *a, **k: (None, "", "", True, False))
     job = _run_job_to_completion(server_app, tmp_path)
     assert job["status"] == "failed"
     assert "timed out" in (job["error"] or "")
@@ -822,7 +919,190 @@ def test_server_cli_streaming_timeout_kills_process_group(monkeypatch, tmp_path)
     # cannot turn this timeout test into a fast exit-2 instead.
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     monkeypatch.setattr(server_app, "_SCAN_TIMEOUT_S", 0.05)
-    rc, stdout, stderr, timed_out = server_app._run_cli_streaming(
+    rc, stdout, stderr, timed_out, cancelled = server_app._run_cli_streaming(
         tmp_path, lambda line: None)
     assert timed_out is True
-    assert rc is None
+    assert cancelled is False
+    # Phase 9: the timeout path now returns the real returncode — the
+    # CLI died from the SIGTERM group kill (-15), not None.
+    assert rc == -15
+
+
+# --- Phase 9 review fixes (M2, M3, L2, L3) ---------------------------------
+
+def _procs_with_arg(needle: str) -> list[str]:
+    """Pids of live processes whose argv contains `needle` (best
+    effort, /proc scan). Used to prove a killed scanner left no
+    orphan behind."""
+    found = []
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(needle.encode() in a for a in argv):
+            found.append(proc.name)
+    return found
+
+
+def test_run_kills_spewing_scanner_at_output_cap(monkeypatch, tmp_path):
+    """Phase 9, M2: a scanner printing 300 MB to stdout used to be
+    fully buffered by communicate() before any length check ran
+    (reviewer reproduction: peak RSS 920 MB, rc=-3). _run now reads
+    incrementally and kills the process group once the cap is
+    passed, so retained output stays bounded.
+
+    The cap is lowered to 1 MB for speed; what is asserted is prompt
+    termination (the spewer never reaches its clean-exit marker),
+    the -3/truncated contract, and no orphaned spewer process.
+    Peak RSS is not asserted in-process (the retained buffer is
+    capped by construction at STDOUT_CAP characters)."""
+    monkeypatch.setattr(scanners, "STDOUT_CAP", 1_000_000)
+    script = tmp_path / "spewer.py"
+    script.write_text(SPEW_SCRIPT)
+    marker = tmp_path / "clean-exit.txt"
+    start = time.monotonic()
+    rc, out, err = scanners._run(
+        [sys.executable, str(script), str(marker)], timeout=60)
+    elapsed = time.monotonic() - start
+    assert rc == -3, f"expected over-cap return code -3, got {rc}"
+    assert err == "output too large, truncated"
+    assert len(out) == 1_000_000, f"retained output must be capped, got {len(out)}"
+    assert not marker.exists(), \
+        "spewer ran to clean exit — it was not killed at the cap"
+    assert elapsed < 20, f"spewer was not killed promptly: {elapsed:.1f}s"
+    assert _procs_with_arg(str(script)) == [], "orphaned spewer process left running"
+
+
+def test_cpu_limit_kills_burning_scanner(monkeypatch):
+    """Optional Phase 9 verification: the prlimit CPU limit
+    (600/660 s in production) is exercised here with a SHORTENED
+    limit (1 s soft / 2 s hard) through _run, proving the mechanism
+    kills a CPU-burning scanner instead of letting it run to the
+    per-scanner timeout."""
+    if not shutil.which("prlimit"):
+        pytest.skip("prlimit not available on this machine")
+    monkeypatch.setattr(scanners, "_PRLIMIT_PREFIX",
+                        ["prlimit", "--cpu=1:2", "--"])
+    start = time.monotonic()
+    rc, _so, _se = scanners._run(
+        [sys.executable, "-c", "while True: pass"], timeout=30)
+    elapsed = time.monotonic() - start
+    assert rc in (-24, -9), f"expected SIGXCPU/SIGKILL kill, got rc={rc}"
+    assert elapsed < 10, f"CPU limit did not kill promptly: {elapsed:.1f}s"
+
+
+def test_semgrep_path_fallback_not_executed(monkeypatch, tmp_path):
+    """Phase 9, M3: with no semgrep in the trusted locations
+    (resolve_tool returns None) and a fake semgrep first on PATH,
+    run_semgrep must NOT execute it — it returns unavailable. The
+    old shutil.which("semgrep") fallback executed the PATH binary
+    after a check that said nothing about it."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake = fake_bin / "semgrep"
+    marker = tmp_path / "marker.txt"
+    fake.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(scanners, "resolve_tool", lambda name: None)
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep +
+                       os.environ.get("PATH", ""))
+    r = scanners.run_semgrep(ROOT, RULES)
+    assert r.status == "unavailable"
+    assert not marker.exists(), "fake semgrep on PATH was executed"
+
+
+def test_osv_broken_sandbox_reports_unavailable_not_not_applicable(tmp_path):
+    """Phase 9, L2: with a broken sandbox and no lockfile, OSV must
+    report unavailable — the sandbox gate runs before the lockfile
+    check, as in the other three runners. (Without a sandbox at all,
+    the same root is still not_applicable — see
+    test_osv_no_lockfile_is_not_applicable.)"""
+    sb = Sandbox.for_root(tmp_path / "no-such-dir")
+    assert not sb.available, "expected a broken sandbox for a missing root"
+    with scanners.sandbox_scope(sb):
+        r = scanners.run_osv(tmp_path)
+    assert r.status == "unavailable"
+    assert "sandbox unavailable" in r.detail
+
+
+def test_strip_proxy_userinfo():
+    """Phase 9, L3 (unit): proxy URLs keep scheme/host/port/path,
+    lose only the userinfo; unparseable values are dropped (None)."""
+    f = scanners._strip_proxy_userinfo
+    assert f("http://user:pass@proxy.example:8080") == "http://proxy.example:8080"
+    assert f("http://user@proxy.example:8080") == "http://proxy.example:8080"
+    assert f("https://proxy.example:3128") == "https://proxy.example:3128"
+    assert f("http://proxy.example") == "http://proxy.example"
+    assert f("http://user:pass@proxy.example:8080/path?q=1") == \
+        "http://proxy.example:8080/path?q=1"
+    assert f("socks5://u:p@[::1]:1080") == "socks5://[::1]:1080"
+    assert f("proxy.example:8080") == "proxy.example:8080"  # schemeless: unchanged
+    assert f("http:///no-host") is None
+
+
+def _proxy_env(monkeypatch):
+    """Proxy vars with embedded credentials, plus a marker API token
+    that must never reach a scanner child."""
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy-user:proxy-password@proxy.example:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy-user:proxy-password@proxy.example:3128")
+    monkeypatch.setenv("http_proxy", "http://proxy-user:proxy-password@proxy.example:8080")
+    monkeypatch.setenv("https_proxy", "http://proxy-user:proxy-password@proxy.example:3128")
+    monkeypatch.setenv("ALL_PROXY", "socks5://proxy-user:proxy-password@proxy.example:1080")
+    monkeypatch.setenv("all_proxy", "socks5://proxy-user:proxy-password@proxy.example:1080")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
+    monkeypatch.setenv("VULNORA_API_TOKEN", "marker-api-token-value")
+
+
+def _env_dict(output: str) -> dict:
+    env = {}
+    for line in output.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            env[k] = v
+    return env
+
+
+def test_unsafe_mode_proxy_credentials_stripped(monkeypatch):
+    """Phase 9, L3: in unsandboxed (unsafe) mode the scanner env
+    still gets working proxy URLs — but with userinfo stripped — and
+    the API token stays absent."""
+    monkeypatch.setenv("VULNORA_UNSAFE_NO_SANDBOX", "1")
+    _proxy_env(monkeypatch)
+    rc, out, _err = scanners._run(["env"], timeout=30)
+    assert rc == 0, f"env run failed: {out}"
+    env = _env_dict(out)
+    assert env.get("HTTP_PROXY") == "http://proxy.example:8080"
+    assert env.get("HTTPS_PROXY") == "http://proxy.example:3128"
+    assert env.get("ALL_PROXY") == "socks5://proxy.example:1080"
+    # NO_PROXY is a host list, never a URL: passed through unchanged.
+    assert env.get("NO_PROXY") == "localhost,127.0.0.1"
+    assert "proxy-user" not in out and "proxy-password" not in out
+    assert "VULNORA_API_TOKEN" not in out
+    assert "marker-api-token-value" not in out
+
+
+def test_sandboxed_mode_gets_no_proxy_vars(monkeypatch, tmp_path):
+    """Phase 9, L3 (unchanged behaviour): a sandboxed scanner gets
+    no proxy variables at all (bwrap --clearenv + allow-list), and
+    the API token stays absent."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text("print('hello')\n")
+    sb = Sandbox.for_root(project)
+    if not sb.available:
+        pytest.skip(f"sandbox unavailable on this machine: {sb.reason}")
+    _proxy_env(monkeypatch)
+    with scanners.sandbox_scope(sb):
+        rc, out, _err = scanners._run(["env"], timeout=30)
+    assert rc == 0, f"env run failed: {out}"
+    env = _env_dict(out)
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+              "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+        assert k not in env, f"sandboxed scanner saw {k}"
+    assert "proxy-user" not in out and "proxy-password" not in out
+    assert "VULNORA_API_TOKEN" not in out
+    assert "marker-api-token-value" not in out

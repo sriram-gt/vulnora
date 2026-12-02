@@ -27,18 +27,179 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit, urlunsplit
 from concurrent.futures import ThreadPoolExecutor
 import concurrent.futures
+import functools
 from dataclasses import dataclass, field, replace as _dc_replace
 from pathlib import Path
 from typing import Callable
 
 from .identity import credential_token, extract_env_var_name, resolve_env_credential
+from .integrity import verify_scanner_tool  # Phase 9: hash-verify scanners before exec
 from .normalize import (
     CANONICAL_SCANNER_ORDER, Confidence, Evidence, Finding, Provenance,
     Severity, canonical_rule_for,
 )
 from .privacy import redact_secret_value, redact_text
+from .sandbox import (
+    Sandbox, SandboxUnavailable, osv_cache_root, osv_offline_db_present,
+    trivy_cache_dir, trivy_db_present, unsafe_mode_enabled,
+)
+
+# Report-size cap (§9): a scanner must not be able to exhaust memory by
+# emitting an unbounded report file. Reports are validated before they
+# are read; anything over this is `invalid_output`, never parsed.
+REPORT_MAX_BYTES = 20_000_000
+
+# Scanner stdout/stderr capture caps (Phase 9, M2): _run reads output
+# incrementally and kills the process once a cap is passed, so a
+# spewing scanner cannot OOM the CLI by buffering unbounded output
+# before any check runs. Deliberately module-level (not literals
+# inside _run) so tests can lower them and exercise the kill-at-cap
+# path quickly. The values match the old post-hoc check (20 MB
+# stdout / 5 MB stderr) and the -3 return contract is unchanged.
+STDOUT_CAP = 20_000_000
+STDERR_CAP = 5_000_000
+
+# --- Sandbox context (Phase 9 §4) -------------------------------------------
+# The sandbox a scan runs under is carried in a thread-local, set ONLY
+# by the real scanner runners (via @_sandboxed_runner below) or by an
+# explicit sandbox_scope (tests / direct calls). It is deliberately NOT
+# set by run_all_scanners' task wrapper: test fakes replace the runners
+# and call _run with commands that reference files outside any sandbox
+# bind (e.g. a sleeper script in a temp dir) — wrapping those would
+# break them, and a fake is not a scanner binary. The real runners
+# pick the sandbox up from the ambient slot (set by run_all_scanners
+# for the pool) or from an explicit thread-local scope, whichever is
+# set; _run then confines the scanner binary. A direct runner call
+# with neither set runs unsandboxed (legacy behaviour, preserved for
+# existing callers/tests); the CLI and the server always go through
+# run_all_scanners with sandbox="auto".
+_SANDBOX_CTX = threading.local()
+_AMBIENT_SANDBOX: Sandbox | None = None
+_AMBIENT_LOCK = threading.Lock()
+
+
+def _set_sandbox_context(sandbox: Sandbox | None,
+                         writable_dirs: list[Path] | None = None) -> None:
+    _SANDBOX_CTX.sandbox = sandbox
+    _SANDBOX_CTX.writable_dirs = list(writable_dirs or [])
+
+
+def _get_sandbox_context() -> tuple[Sandbox | None, list[Path]]:
+    return (getattr(_SANDBOX_CTX, "sandbox", None),
+            list(getattr(_SANDBOX_CTX, "writable_dirs", None) or []))
+
+
+def _set_writable_dirs(dirs: list[Path]) -> None:
+    """Record this thread's writable report dir(s) for _run."""
+    _SANDBOX_CTX.writable_dirs = list(dirs)
+
+
+def _set_ambient_sandbox(sandbox: Sandbox | None) -> Sandbox | None:
+    """Set the process-wide ambient sandbox for a scan; returns the
+    previous value. Only run_all_scanners touches this."""
+    global _AMBIENT_SANDBOX
+    with _AMBIENT_LOCK:
+        prev = _AMBIENT_SANDBOX
+        _AMBIENT_SANDBOX = sandbox
+        return prev
+
+
+def _resolve_effective_sandbox() -> Sandbox | None:
+    """The sandbox for this thread: an explicit scope wins, else the
+    ambient sandbox set by run_all_scanners, else None."""
+    sb, _ = _get_sandbox_context()
+    if sb is not None:
+        return sb
+    with _AMBIENT_LOCK:
+        return _AMBIENT_SANDBOX
+
+
+def _sandboxed_runner(fn):
+    """Decorator for the real scanner runners: activate the effective
+    sandbox for the call (explicit scope > ambient > none) and restore
+    the previous thread-local context on exit. The gate check and the
+    sandboxed _run calls inside the runner then see it; a monkeypatched
+    fake runner has no decorator, so its _run calls stay unsandboxed.
+    """
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        prev = _get_sandbox_context()
+        _set_sandbox_context(_resolve_effective_sandbox(), prev[1])
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _set_sandbox_context(prev[0], prev[1])
+
+    return wrapped
+
+
+class sandbox_scope:
+    """Context manager: run the enclosed code with `sandbox` active.
+
+    Used by tests and direct runner calls. Restores the previous
+    context on exit. Does NOT change the unsafe-mode flag.
+    """
+
+    def __init__(self, sandbox: Sandbox | None):
+        self.sandbox = sandbox
+        self._prev: tuple[Sandbox | None, list[Path]] | None = None
+
+    def __enter__(self) -> Sandbox | None:
+        self._prev = _get_sandbox_context()
+        _set_sandbox_context(self.sandbox, self._prev[1])
+        return self.sandbox
+
+    def __exit__(self, *exc) -> None:
+        assert self._prev is not None
+        _set_sandbox_context(self._prev[0], self._prev[1])
+
+
+def _resolve_run_sandbox(sandbox: Sandbox | str | None,
+                         root: Path) -> Sandbox | None:
+    """Resolve run_all_scanners' `sandbox` argument.
+
+    "auto" (default) builds a sandbox for `root` (the probe runs lazily
+    on first use and is cached per process); a Sandbox instance is used
+    as-is; None means no sandboxing (legacy callers/tests only).
+    """
+    if sandbox is None:
+        return None
+    if isinstance(sandbox, Sandbox):
+        return sandbox
+    if sandbox == "auto":
+        return Sandbox.for_root(root)
+    raise ValueError(f"unknown sandbox argument: {sandbox!r}")
+
+
+def _sandbox_gate(scanner: str, t0: float) -> ScannerResult | None:
+    """Fail-closed gate for one runner: return an `unavailable`
+    ScannerResult when the active sandbox is required but unusable,
+    else None (proceed with the run).
+
+    No active sandbox (direct call / legacy path) means no gate. The
+    dev-only unsafe mode (VULNORA_UNSAFE_NO_SANDBOX=1) bypasses the
+    gate and runs unsandboxed — loudly warned about by the CLI.
+    """
+    sb, _ = _get_sandbox_context()
+    if sb is None or sb.available:
+        return None
+    if unsafe_mode_enabled():
+        return None
+    return ScannerResult(
+        status=STATUS_UNAVAILABLE,
+        detail=(f"sandbox unavailable: {sb.reason}. Scanner not run; "
+                "assessment is partial, never clean."),
+        duration_s=time.monotonic() - t0)
+
+
+def _sandboxed() -> bool:
+    """True when the current thread runs scanners inside a live sandbox."""
+    sb, _ = _get_sandbox_context()
+    return sb is not None and sb.available and not unsafe_mode_enabled()
+
 
 TIMEOUT = 180
 
@@ -319,7 +480,15 @@ def resolve_tool(name: str) -> str | None:
     candidates.append(Path(sys.executable).parent / name)
     for c in candidates:
         if c.is_file() and os.access(c, os.X_OK):
-            return str(c)
+            # Canonicalise: the caller may have been invoked via a path
+            # containing ".." (e.g. ../.venv/bin/python from cli/), which
+            # sys.executable preserves verbatim. The host kernel resolves
+            # ".." fine, but inside the bubblewrap sandbox only the REAL
+            # paths are bound (tools/, .venv/) — a ".." path that traverses
+            # an unbound directory fails to exec with "No such file or
+            # directory". Resolving here makes the sandbox argv, the
+            # integrity hash, and the exec all use the same real path.
+            return str(c.resolve())
     return None
 
 
@@ -371,26 +540,59 @@ def _unregister_proc(proc: subprocess.Popen) -> None:
         _LIVE_PROCS.discard(proc)
 
 
+def _child_pids(pid: int) -> list[int]:
+    """Direct children of `pid`, read from /proc (best-effort)."""
+    kids: list[int] = []
+    try:
+        for task in Path(f"/proc/{pid}/task").iterdir():
+            try:
+                kids += [int(x) for x in (task / "children").read_text().split()]
+            except (OSError, ValueError):
+                pass
+    except OSError:
+        pass
+    return kids
+
+
 def _kill_process_group(proc: subprocess.Popen, force: bool = False) -> None:
     """SIGTERM (or SIGKILL) the scanner process AND its children.
 
     Scanners run with start_new_session=True, so each is a session leader
     and its process group id equals its pid; killpg therefore reaches the
     scanner, its prlimit parent, and any children the scanner spawned
-    (e.g. Trivy's helpers, a scanner's own subprocesses)."""
+    (e.g. Trivy's helpers, a scanner's own subprocesses).
+
+    Phase 9: a SANDBOXED scanner runs under bwrap with --new-session, so
+    it is a session leader in its OWN process group — killing bwrap's
+    group does not reach it. The scanner is bwrap's direct child, so
+    its process group is killed too (its descendants inherit that
+    group). --die-with-parent is a backstop: the scanner is SIGKILLed
+    when bwrap dies even if the /proc lookup races.
+    """
+    sig = signal.SIGKILL if force else signal.SIGTERM
     try:
         if os.name == "posix":
             try:
                 pgid = os.getpgid(proc.pid)
             except (ProcessLookupError, OSError):
                 pgid = proc.pid
-            os.killpg(pgid, signal.SIGKILL if force else signal.SIGTERM)
+            os.killpg(pgid, sig)
         elif force:
             proc.kill()
         else:
             proc.terminate()
     except (ProcessLookupError, PermissionError, OSError):
         pass
+    if os.name == "posix":
+        for child in _child_pids(proc.pid):
+            try:
+                pgid = os.getpgid(child)
+            except (ProcessLookupError, OSError):
+                pgid = child
+            try:
+                os.killpg(pgid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
 
 
 def terminate_tracked_processes(grace_s: float = 5.0) -> list[int]:
@@ -420,67 +622,235 @@ def terminate_tracked_processes(grace_s: float = 5.0) -> list[int]:
     return [p.pid for p in procs]
 
 
+# Proxy variables that carry URLs (and therefore possibly userinfo).
+# NO_PROXY / no_proxy are host lists, never URLs, and are passed
+# through unchanged — they never go through _strip_proxy_userinfo.
+_PROXY_URL_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+                   "ALL_PROXY", "all_proxy")
+_PROXY_HOST_VARS = ("NO_PROXY", "no_proxy")
+
+
+def _strip_proxy_userinfo(value: str) -> str | None:
+    """Return a proxy URL with any embedded userinfo removed, or None
+    when the value cannot be parsed as a URL (drop it rather than
+    pass a credential-shaped string through blind).
+
+    Phase 9, L3: proxy URLs commonly embed credentials
+    (http://user:pass@proxy:8080). The scheme/host/port survive so
+    proxied scanners keep working; only the userinfo — the secret —
+    is removed. Values without "://" carry no standard userinfo
+    syntax and pass through unchanged.
+    """
+    if "://" not in value:
+        return value
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if not parts.hostname:
+        return None
+    if parts.username is None and parts.password is None:
+        return value
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host if port is None else f"{host}:{port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query,
+                       parts.fragment))
+
+
+def _drain_capped(proc: subprocess.Popen, timeout_s: float
+                  ) -> tuple[str, str, str]:
+    """Read a child's stdout/stderr incrementally until it exits.
+
+    Returns (stdout, stderr, status) with status one of "ok",
+    "over_cap", "timeout". At most STDOUT_CAP / STDERR_CAP characters
+    are retained per stream; anything beyond is counted, not stored,
+    so a spewing process cannot grow this process's memory.
+
+    Phase 9, M2: the old proc.communicate() buffered ALL output
+    before any length check ran — a scanner printing 300 MB drove
+    the CLI to ~920 MB peak RSS. Here two reader threads drain the
+    pipes in 64 KiB chunks; the moment either stream's total passes
+    its cap (or the timeout expires) the whole process GROUP is
+    killed (same _kill_process_group as the timeout path) and the
+    child is reaped. Reader threads are daemons and join-bounded so
+    a grandchild holding a pipe open cannot hang the caller.
+    """
+    lock = threading.Lock()
+    over_cap = threading.Event()
+    # Per stream: [total_chars_seen, retained_chunks]. Retained text
+    # never exceeds the cap; `total` keeps counting past it so the
+    # over-cap condition is exact (strictly greater than the cap,
+    # matching the old `len(out) > CAP` check).
+    out_buf: list = [0, []]
+    err_buf: list = [0, []]
+
+    def _reader(stream, buf: list, cap: int) -> None:
+        while True:
+            try:
+                chunk = stream.read(65536)
+            except (OSError, ValueError):
+                return
+            if not chunk:
+                return
+            with lock:
+                if buf[0] < cap:
+                    room = cap - buf[0]
+                    buf[1].append(chunk[:room])
+                buf[0] += len(chunk)
+                if buf[0] > cap:
+                    over_cap.set()
+
+    out_thread = threading.Thread(target=_reader,
+                                  args=(proc.stdout, out_buf, STDOUT_CAP),
+                                  daemon=True)
+    err_thread = threading.Thread(target=_reader,
+                                  args=(proc.stderr, err_buf, STDERR_CAP),
+                                  daemon=True)
+    out_thread.start()
+    err_thread.start()
+    deadline = time.monotonic() + timeout_s
+    status = "ok"
+    while True:
+        if proc.poll() is not None:
+            break
+        if over_cap.is_set():
+            status = "over_cap"
+            break
+        if time.monotonic() >= deadline:
+            status = "timeout"
+            break
+        try:
+            proc.wait(timeout=0.05)
+        except subprocess.TimeoutExpired:
+            pass
+    if status != "ok":
+        # Kill the whole process group (scanner + its children),
+        # then reap. A plain proc.kill() would leave children behind.
+        _kill_process_group(proc)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc, force=True)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        # A grandchild that ignored SIGTERM could still linger in the
+        # group — force-kill any stragglers (no-op when already gone).
+        _kill_process_group(proc, force=True)
+    out_thread.join(timeout=5)
+    err_thread.join(timeout=5)
+    if status == "ok" and over_cap.is_set():
+        # The process exited on its own, but only after spewing past
+        # the cap — still an over-cap run, not a clean exit.
+        status = "over_cap"
+    return "".join(out_buf[1]), "".join(err_buf[1]), status
+
+
 def _run(cmd: list[str], timeout: int = TIMEOUT,
          deadline: float | None = None, tmpdir: Path | None = None):
     """Run one scanner command. Returns (returncode, stdout, stderr).
 
     Special return codes: -1 timeout (per-scanner or cumulative deadline),
-    -2 binary not found at exec, -3 output exceeded the size cap.
+    -2 binary not found at exec, -3 output exceeded the size cap,
+    -4 sandbox unavailable (fail closed — the scanner was not run).
     The process runs in its own session (start_new_session=True) so the
     cumulative-deadline path can kill the whole process group, and it is
     registered in _LIVE_PROCS while running. The effective timeout is
     min(timeout, time left until deadline). Resource limits come from the
     prlimit prefix (unchanged by Phase 2).
+
+    Phase 9: when a sandbox is active in this thread's context (set by
+    run_all_scanners or sandbox_scope), the command runs inside bwrap
+    (see sandbox.Sandbox.wrap_command) with the thread's writable dirs
+    bound read-write for the report. The bwrap process itself is the
+    tracked child, so process-group kill reaches it; _kill_process_group
+    additionally kills bwrap's direct children's groups (the sandboxed
+    scanner is a session leader under --new-session).
     """
     # List form only, never shell=True. Minimal env: scanners inherit
     # PATH/HOME/TMPDIR only, not the full parent environment (which may
-    # hold secrets). Output is capped: a hung/huge scanner cannot
-    # exhaust memory via unbounded capture_output.
+    # hold secrets). Output is capped incrementally by _drain_capped:
+    # a hung/huge scanner cannot exhaust memory via unbounded capture.
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
            "HOME": os.environ.get("HOME", str(Path.home())),
            "TMPDIR": str(tmpdir) if tmpdir is not None else os.environ.get("TMPDIR", "/tmp")}
     # Proxy vars are passed through: OSV-Scanner queries api.osv.dev and
     # Trivy downloads its DB; without them network-dependent scanners
-    # fail silently in proxied environments. Nothing secret-bearing is
-    # passed (no API keys / tokens).
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
-              "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
-        if k in os.environ:
-            env[k] = os.environ[k]
+    # fail silently in proxied environments. No API keys / tokens are
+    # passed. Phase 9, L3: a proxy URL may embed credentials
+    # (http://user:pass@proxy) — userinfo is stripped before the var
+    # is passed through, so the proxy still works but the secret never
+    # reaches the scanner. A value that cannot be parsed as a URL is
+    # dropped, not passed blind. Phase 9: this pass-through applies
+    # ONLY to the unsandboxed path — a sandboxed run uses bwrap
+    # --clearenv plus the allow-list in sandbox.SANDBOX_ENV, so no
+    # proxy variable (or credential) ever reaches a sandboxed scanner.
+    sb, writable_dirs = _get_sandbox_context()
+    sandboxed = sb is not None and sb.available and not unsafe_mode_enabled()
+    if sb is not None and not sb.available and not unsafe_mode_enabled():
+        return -4, "", f"sandbox unavailable: {sb.reason}"
+    if not sandboxed:
+        for k in _PROXY_URL_VARS:
+            if k in os.environ:
+                clean = _strip_proxy_userinfo(os.environ[k])
+                if clean is not None:
+                    env[k] = clean
+        for k in _PROXY_HOST_VARS:
+            if k in os.environ:
+                env[k] = os.environ[k]
     effective = timeout
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return -1, "", "timeout"
         effective = min(timeout, remaining)
+    argv = list(cmd)
+    pass_fds: tuple[int, ...] = ()
+    seccomp_fds: list[int] = []
+    if sandboxed:
+        assert sb is not None
+        try:
+            argv, seccomp_fds = sb.wrap_command(cmd, writable_dirs=writable_dirs)
+        except SandboxUnavailable as e:
+            return -4, "", f"sandbox unavailable: {e}"
+        # bwrap --clearenv builds the child's environment from --setenv
+        # only; the parent env below never reaches the scanner.
+        env = {"PATH": "/usr/bin:/bin"}
+        pass_fds = tuple(seccomp_fds)
+    else:
+        argv = _PRLIMIT_PREFIX + cmd
     try:
-        proc = subprocess.Popen(_PRLIMIT_PREFIX + cmd,
+        proc = subprocess.Popen(argv,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, env=env, start_new_session=True)
+                                text=True, env=env, start_new_session=True,
+                                pass_fds=pass_fds)
     except FileNotFoundError:
         return -2, "", "not found"
+    finally:
+        # The child inherited the seccomp fd(s); close the parent's copies.
+        for fd in seccomp_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     _register_proc(proc)
     try:
-        try:
-            out, err = proc.communicate(timeout=effective)
-        except subprocess.TimeoutExpired:
-            # Kill the whole process group (scanner + its children),
-            # then reap. A plain proc.kill() would leave children behind.
-            _kill_process_group(proc)
-            try:
-                out, err = proc.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                _kill_process_group(proc, force=True)
-                out, err = proc.communicate()
-            # The direct child is reaped, but a grandchild that ignored
-            # SIGTERM could still linger in the group — force-kill any
-            # stragglers (no-op when the group is already gone).
-            _kill_process_group(proc, force=True)
-            return -1, "", "timeout"
+        out, err, status = _drain_capped(proc, effective)
     finally:
         _unregister_proc(proc)
-    if len(out) > 20_000_000 or len(err) > 5_000_000:
-        return -3, out[:20_000_000], "output too large, truncated"
+    if status == "timeout":
+        return -1, "", "timeout"
+    if status == "over_cap":
+        return -3, out, "output too large, truncated"
+    if len(out) > STDOUT_CAP or len(err) > STDERR_CAP:
+        return -3, out[:STDOUT_CAP], "output too large, truncated"
     return proc.returncode, out, err
 
 
@@ -488,14 +858,15 @@ def _classify_returncode(rc: int, deadline: float | None) -> str | None:
     """Map a scanner subprocess return code to an error string, or None
     when the run completed normally (rc == 0).
 
-    Negative codes are signals. -1/-2/-3 are _run's own sentinels
-    (timeout / not found / output too large). Any other negative code
-    means the process was killed: a timeout when the cumulative deadline
-    has passed — that is the deadline path's SIGTERM/SIGKILL reaching a
-    still-running scanner (terminate_tracked_processes) — and a failure
-    otherwise (e.g. a segfault). Positive non-zero codes are the
-    scanner's own business and return None here; the runner decides
-    (OSV exit 1 means 'vulnerabilities found', Trivy exits 0, ...).
+    Negative codes are signals. -1/-2/-3/-4 are _run's own sentinels
+    (timeout / not found / output too large / sandbox unavailable). Any
+    other negative code means the process was killed: a timeout when
+    the cumulative deadline has passed — that is the deadline path's
+    SIGTERM/SIGKILL reaching a still-running scanner
+    (terminate_tracked_processes) — and a failure otherwise (e.g. a
+    segfault). Positive non-zero codes are the scanner's own business
+    and return None here; the runner decides (OSV exit 1 means
+    'vulnerabilities found', Trivy exits 0, ...).
     """
     if rc == 0:
         return None
@@ -505,6 +876,8 @@ def _classify_returncode(rc: int, deadline: float | None) -> str | None:
         return "scanner binary not found at execution"
     if rc == -3:
         return "scanner output too large"
+    if rc == -4:
+        return "sandbox unavailable"
     if rc < 0:
         if deadline is not None and time.monotonic() >= deadline:
             return "timeout"
@@ -519,7 +892,9 @@ def _result_from_error(scanner: str, att: _Attempt, t0: float, retries: int,
     partial findings parsed before the failure (att.data)."""
     if att.error == "timeout":
         return _timed_out(scanner, t0, retries)
-    if att.error == "scanner binary not found at execution":
+    if att.error == "sandbox unavailable" or (att.error or "").startswith("sandbox unavailable"):
+        status = STATUS_UNAVAILABLE
+    elif att.error == "scanner binary not found at execution":
         status = STATUS_UNAVAILABLE
     elif (att.error == "scanner output too large"
           or (att.error or "").startswith("scanner killed by signal")
@@ -533,7 +908,23 @@ def _result_from_error(scanner: str, att: _Attempt, t0: float, retries: int,
             findings = parse_fn(att.data)
         except Exception:
             findings = []
-    return ScannerResult(findings=findings, status=status, detail=att.error or "",
+    # For the sandbox sentinel, the detailed reason is in stderr
+    # (_run returns "sandbox unavailable: <reason>" there).
+    detail = att.error or ""
+    if status == STATUS_UNAVAILABLE and att.error == "sandbox unavailable" \
+            and att.stderr:
+        detail = att.stderr
+    elif att.stderr:
+        # A bare validation error ("no report produced") hides the cause:
+        # the process's own stderr (e.g. "prlimit: failed to execute …:
+        # No such file or directory") is the diagnosis. Append a short,
+        # redacted snippet — never the full stderr, which may be large.
+        # Empty stderr leaves the detail exactly as before (pinned by
+        # test_no_report_retried).
+        snippet = redact_text(att.stderr.strip()[:300])
+        if snippet and snippet not in detail:
+            detail = f"{detail} (stderr: {snippet})" if detail else snippet
+    return ScannerResult(findings=findings, status=status, detail=detail,
                          duration_s=time.monotonic() - t0,
                          report_bytes=att.report_bytes, retries=retries)
 
@@ -549,6 +940,14 @@ def _validate_report(out: Path, kind: str) -> tuple[object | None, str | None, i
     """
     if not out.exists():
         return None, "no report produced", 0
+    try:
+        size = out.stat().st_size
+    except OSError as e:
+        return None, f"could not read report: {e}", 0
+    if size > REPORT_MAX_BYTES:
+        # §9: no unbounded scanner output — a report over the cap is
+        # rejected without being read into memory.
+        return None, f"report too large ({size} bytes)", size
     try:
         raw = out.read_text()
         size = len(raw.encode())
@@ -747,17 +1146,32 @@ def _timed_out(scanner: str, t0: float, retries: int = 0) -> ScannerResult:
                          duration_s=time.monotonic() - t0, retries=retries)
 
 
+@_sandboxed_runner
 def run_gitleaks(root: Path, tmpdir: Path | None = None,
                  deadline: float | None = None,
                  identity_key: bytes | None = None) -> ScannerResult:
     t0 = time.monotonic()
+    gated = _sandbox_gate("gitleaks", t0)
+    if gated is not None:
+        return gated
     tool = resolve_tool("gitleaks")
     if not tool:
         return _unavailable("gitleaks", t0)
+    # --- Phase 9 integrity gate (BEGIN) --------------------------------
+    # Hash-verify the binary before executing it (see integrity.py).
+    # A failed check makes this scanner unavailable; there is NO
+    # fallback to another binary or PATH location.
+    _integrity = verify_scanner_tool("gitleaks", tool)
+    if not _integrity.ok:
+        return ScannerResult(status=STATUS_UNAVAILABLE,
+                             detail=f"integrity check failed: {_integrity.detail}",
+                             duration_s=time.monotonic() - t0)
+    # --- Phase 9 integrity gate (END) ----------------------------------
     with tempfile.TemporaryDirectory(dir=tmpdir) as td:
         out = Path(td) / "gitleaks.json"
 
         def attempt(idx: int) -> _Attempt:
+            _set_writable_dirs([Path(td)])
             rc, _so, se = _run([tool, "detect", "--source", str(root), "--no-git",
                                 "--report-format", "json", "--report-path", str(out),
                                 "--exit-code", "0", "--redact"],
@@ -831,6 +1245,7 @@ def run_gitleaks(root: Path, tmpdir: Path | None = None,
                          report_bytes=att.report_bytes, retries=retries)
 
 
+@_sandboxed_runner
 def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
                 deadline: float | None = None,
                 targets: list[str] | None = None,
@@ -841,9 +1256,22 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
     rules/FILE-LOCALITY-AUDIT.md). Scoped runs set scoped=True on the
     result and are never cached (see run_all_scanners)."""
     t0 = time.monotonic()
-    tool = resolve_tool("semgrep") or shutil.which("semgrep")
+    gated = _sandbox_gate("semgrep", t0)
+    if gated is not None:
+        return gated
+    tool = resolve_tool("semgrep")
     if not tool:
         return _unavailable("semgrep", t0)
+    # --- Phase 9 integrity gate (BEGIN) --------------------------------
+    # Verify the installed semgrep distribution version against the
+    # pinned version (see integrity.py). A failed check makes this
+    # scanner unavailable; there is NO fallback to another binary.
+    _integrity = verify_scanner_tool("semgrep", tool)
+    if not _integrity.ok:
+        return ScannerResult(status=STATUS_UNAVAILABLE,
+                             detail=f"integrity check failed: {_integrity.detail}",
+                             duration_s=time.monotonic() - t0)
+    # --- Phase 9 integrity gate (END) ----------------------------------
     scoped = targets is not None
     if scoped and not targets:
         return ScannerResult(status=STATUS_OK, detail="no scoped targets",
@@ -858,6 +1286,7 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
         out = Path(td) / "semgrep.json"
 
         def attempt(idx: int) -> _Attempt:
+            _set_writable_dirs([Path(td)])
             rc, _so, se = _run([tool, "--config", str(rules_dir), "--json",
                                 "--output", str(out), "--metrics", "off",
                                 "--disable-version-check", "--", *scan_targets],
@@ -923,21 +1352,56 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
                          scoped=scoped)
 
 
+@_sandboxed_runner
 def run_trivy(root: Path, tmpdir: Path | None = None,
               deadline: float | None = None,
               identity_key: bytes | None = None) -> ScannerResult:
     t0 = time.monotonic()
+    gated = _sandbox_gate("trivy", t0)
+    if gated is not None:
+        return gated
     tool = resolve_tool("trivy")
     if not tool:
         return _unavailable("trivy", t0)
+    # --- Phase 9 integrity gate (BEGIN) --------------------------------
+    # Hash-verify the binary before executing it (see integrity.py).
+    # A failed check makes this scanner unavailable; there is NO
+    # fallback to another binary or PATH location.
+    _integrity = verify_scanner_tool("trivy", tool)
+    if not _integrity.ok:
+        return ScannerResult(status=STATUS_UNAVAILABLE,
+                             detail=f"integrity check failed: {_integrity.detail}",
+                             duration_s=time.monotonic() - t0)
+    # --- Phase 9 integrity gate (END) ----------------------------------
+    # Phase 9 §4: sandboxed Trivy runs ONLY against the cached DB
+    # (--skip-db-update always). With no network in the sandbox a DB
+    # download is impossible, and a missing DB must fail closed
+    # (unavailable, partial scan) rather than silently opening the
+    # network. Provision on the host with:
+    #   trivy fs --download-db-only <dir>
+    if _sandboxed() and not trivy_db_present():
+        return ScannerResult(
+            status=STATUS_UNAVAILABLE,
+            detail=("Trivy vulnerability DB is not cached on this host "
+                    "(expected at " +
+                    str(trivy_cache_dir() / "db" / "trivy.db") +
+                    "). Sandboxed Trivy runs offline only; provision the "
+                    "DB on the host with "
+                    "`trivy fs --download-db-only <dir>` and re-scan."),
+            duration_s=time.monotonic() - t0)
     with tempfile.TemporaryDirectory(dir=tmpdir) as td:
         out = Path(td) / "trivy.json"
 
         def attempt(idx: int) -> _Attempt:
+            _set_writable_dirs([Path(td)])
             # First run cannot --skip-db-update (Trivy needs to download its
             # DB once); the retry without the skip flag is the existing
             # behaviour, now inside the bounded retry loop (B4/B7).
-            skip = ["--skip-db-update", "--skip-java-db-update"] if idx == 0 else []
+            # Phase 9: a sandboxed run ALWAYS skips the DB update — the
+            # sandbox has no network, so a download attempt can only
+            # fail (and must never be the reason to open the network).
+            skip = ["--skip-db-update", "--skip-java-db-update"] \
+                if idx == 0 or _sandboxed() else []
             rc, _so, se = _run([tool, "fs", "--format", "json", "--output", str(out),
                                 "--scanners", "vuln,misconfig,secret",
                                 *skip, "--", str(root)],
@@ -1062,24 +1526,68 @@ def _parse_trivy(root: Path, data: dict,
     return findings
 
 
+@_sandboxed_runner
 def run_osv(root: Path, tmpdir: Path | None = None,
             deadline: float | None = None) -> ScannerResult:
     t0 = time.monotonic()
+    # Phase 9, L2: the sandbox gate runs FIRST, as in the other three
+    # runners — with a broken sandbox and no lockfile OSV used to
+    # report "not_applicable" (complete) instead of "unavailable".
+    gated = _sandbox_gate("osv-scanner", t0)
+    if gated is not None:
+        return gated
     tool = resolve_tool("osv-scanner")
     if not tool:
         return _unavailable("osv-scanner", t0)
+    # --- Phase 9 integrity gate (BEGIN) --------------------------------
+    # Hash-verify the binary before executing it (see integrity.py).
+    # A failed check makes this scanner unavailable; there is NO
+    # fallback to another binary or PATH location.
+    _integrity = verify_scanner_tool("osv-scanner", tool)
+    if not _integrity.ok:
+        return ScannerResult(status=STATUS_UNAVAILABLE,
+                             detail=f"integrity check failed: {_integrity.detail}",
+                             duration_s=time.monotonic() - t0)
+    # --- Phase 9 integrity gate (END) ----------------------------------
     # OSV needs a lockfile; without one it reports nothing — record that honestly.
     has_lock = any((root / f).exists() for f in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock"))
     if not has_lock:
         return ScannerResult(status=STATUS_NOT_APPLICABLE,
                              detail="no lockfile found (osv-scanner needs a lockfile)",
                              duration_s=time.monotonic() - t0)
+    # Phase 9 §4: sandboxed OSV runs ONLY against pre-provisioned offline
+    # DBs (--offline-vulnerabilities, never --download-offline-databases).
+    # The online API (api.osv.dev) would need network, which the sandbox
+    # does not provide — and unrestricted network is never an acceptable
+    # substitute for isolation. With no offline DBs cached, OSV is
+    # unavailable and the scan is partial. On this VM the OSV DB host
+    # (storage.googleapis.com) is blocked by the egress proxy (HTTP 403),
+    # so the DBs cannot be provisioned here at all (verified 2026-12-01);
+    # on a host where the DB host is reachable, provision with:
+    #   osv-scanner scan source --offline-vulnerabilities \
+    #       --download-offline-databases -r <any project>
+    # or copy <ecosystem>/all.zip files from gs://osv-vulnerabilities
+    # into $OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY/osv-scalibr/.
+    if _sandboxed() and not osv_offline_db_present():
+        return ScannerResult(
+            status=STATUS_UNAVAILABLE,
+            detail=("OSV offline vulnerability DBs are not cached on this "
+                    "host (looked under " +
+                    str(osv_cache_root()) +
+                    " for osv-scalibr/<ecosystem>/all.zip or "
+                    "osv-scanner/<ecosystem>/all.zip). Sandboxed OSV runs "
+                    "offline only; provision the DBs on the host and "
+                    "re-scan."),
+            duration_s=time.monotonic() - t0)
     with tempfile.TemporaryDirectory(dir=tmpdir) as td:
         out = Path(td) / "osv.json"
 
         def attempt(idx: int) -> _Attempt:
+            _set_writable_dirs([Path(td)])
+            # Sandboxed: offline mode only — no DB download, no API calls.
+            offline = ["--offline-vulnerabilities"] if _sandboxed() else []
             rc, _so, se = _run([tool, "scan", "--format", "json", "--output", str(out),
-                                "--recursive", "--", str(root)],
+                                "--recursive", *offline, "--", str(root)],
                                deadline=deadline, tmpdir=tmpdir)
             err = _classify_returncode(rc, deadline)
             if err is not None:
@@ -1097,6 +1605,17 @@ def run_osv(root: Path, tmpdir: Path | None = None,
 
         att, retries = _retry_loop(attempt, deadline=deadline)
         if att.error is not None:
+            # Phase 9: the offline DB could not be loaded at all (e.g.
+            # the cache layout differs from what the pre-check looked
+            # for). That is an unavailable scanner, not a failed run —
+            # and it must never be retried as a network problem.
+            if _sandboxed() and "could not load db" in (att.stderr or "").lower():
+                return ScannerResult(
+                    status=STATUS_UNAVAILABLE,
+                    detail=("OSV offline DB could not be loaded inside the "
+                            "sandbox; provision the offline DBs on the host "
+                            "and re-scan."),
+                    duration_s=time.monotonic() - t0, retries=retries)
             return _result_from_error(
                 "osv-scanner", att, t0, retries,
                 parse_fn=lambda d: _parse_osv(root, d) if isinstance(d, dict) else [])
@@ -1266,6 +1785,7 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
                      semgrep_targets: list[str] | None = None,
                      identity_key: bytes | None = None,
                      progress_cb: Callable[[dict], None] | None = None,
+                     sandbox: Sandbox | str | None = "auto",
                      ) -> dict[str, ScannerResult]:
     """Run the wanted scanners concurrently; return {name: ScannerResult} in canonical order.
 
@@ -1310,6 +1830,13 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
       completion order (dedupe() is a union merge since Stage 4, so
       input order no longer changes merged values — but canonical order
       keeps the survivor object deterministic too).
+    - `sandbox` (Phase 9 §4): "auto" (default) runs every scanner
+      inside a bubblewrap sandbox for `root` (probe cached per
+      process); a Sandbox instance is used as-is; None disables
+      sandboxing (legacy callers/tests only — the CLI always passes
+      "auto"). When the sandbox is unavailable and unsafe mode is off,
+      each binary scanner returns `unavailable` (fail closed, partial
+      scan, never clean); the pure-Python extra tasks still run.
     - `progress_cb` (Phase 8, Milestone 3): an optional callback invoked
       with one dict per progress event, as it happens — first a
       `{"kind": "plan", "scanners": [...]}` event naming exactly the
@@ -1323,6 +1850,8 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
       are printed after every scanner has finished, so they cannot
       drive a progress UI.
     """
+    run_sandbox = _resolve_run_sandbox(sandbox, root)
+
     def _cached_task(name: str, fn: Callable[[], ScannerResult]
                      ) -> Callable[[], ScannerResult]:
         """Wrap one scanner task with its cache lookup/store (Phase 3)."""
@@ -1381,56 +1910,66 @@ def run_all_scanners(root: Path, rules_dir: Path, wanted: set[str] | None = None
     workers = resolve_max_workers(max_workers)
     if not tasks:
         return {}
-    results: dict[str, ScannerResult] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(fn): name for name, fn in tasks.items()}
-        pending = set(futures)
-        while pending:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-            else:
-                remaining = None
-            done, pending = concurrent.futures.wait(
-                pending, timeout=remaining,
-                return_when=concurrent.futures.FIRST_COMPLETED)
-            for fut in done:
-                name = futures[fut]
-                try:
-                    results[name] = fut.result()
-                except Exception as e:  # one scanner's crash must not kill the rest
-                    results[name] = ScannerResult(
-                        status=STATUS_FAILED,
-                        detail=f"runner crashed: {redact_text(str(e))[:200]}")
-                _emit_progress(progress_cb,
-                               _scanner_event(name, results[name]))
-        if pending:
-            # Cumulative deadline expired with scanners still running.
-            # Terminate the actual scanner process groups, then collect
-            # what the threads return now that their children are dead.
-            # A future that was still pending at the deadline is forced
-            # to timeout even if it later returns ok: a late result
-            # must never be trusted as successful coverage (a hung
-            # pure-Python task has no subprocess to kill, so its late
-            # ok would otherwise be accepted verbatim).
-            terminate_tracked_processes()
-            for fut in pending:
-                name = futures[fut]
-                try:
-                    late = fut.result(timeout=15)
-                    results[name] = _dc_replace(
-                        late, status=STATUS_TIMEOUT, findings=[],
-                        detail=f"cumulative scan timeout ({total_timeout:g}s) exceeded; "
-                               "scanner returned after the deadline and its result "
-                               "was not trusted")
-                except Exception:
-                    results[name] = ScannerResult(
-                        status=STATUS_TIMEOUT,
-                        detail=f"cumulative scan timeout ({total_timeout:g}s) exceeded; "
-                               "scanner process terminated")
-                _emit_progress(progress_cb,
-                               _scanner_event(name, results[name]))
+    # Phase 9 §4: the ambient sandbox is live while the pool runs.
+    # Each real runner picks it up via @_sandboxed_runner; a
+    # monkeypatched fake runner has no decorator, so its _run calls
+    # stay unsandboxed (its commands may reference files outside
+    # any sandbox bind). Restored in `finally` so a later direct
+    # runner call never inherits a stale sandbox for another root.
+    _prev_ambient = _set_ambient_sandbox(run_sandbox)
+    try:
+        results: dict[str, ScannerResult] = {}
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(fn): name for name, fn in tasks.items()}
+            pending = set(futures)
+            while pending:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                else:
+                    remaining = None
+                done, pending = concurrent.futures.wait(
+                    pending, timeout=remaining,
+                    return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in done:
+                    name = futures[fut]
+                    try:
+                        results[name] = fut.result()
+                    except Exception as e:  # one scanner's crash must not kill the rest
+                        results[name] = ScannerResult(
+                            status=STATUS_FAILED,
+                            detail=f"runner crashed: {redact_text(str(e))[:200]}")
+                    _emit_progress(progress_cb,
+                                   _scanner_event(name, results[name]))
+            if pending:
+                # Cumulative deadline expired with scanners still running.
+                # Terminate the actual scanner process groups, then collect
+                # what the threads return now that their children are dead.
+                # A future that was still pending at the deadline is forced
+                # to timeout even if it later returns ok: a late result
+                # must never be trusted as successful coverage (a hung
+                # pure-Python task has no subprocess to kill, so its late
+                # ok would otherwise be accepted verbatim).
+                terminate_tracked_processes()
+                for fut in pending:
+                    name = futures[fut]
+                    try:
+                        late = fut.result(timeout=15)
+                        results[name] = _dc_replace(
+                            late, status=STATUS_TIMEOUT, findings=[],
+                            detail=f"cumulative scan timeout ({total_timeout:g}s) exceeded; "
+                                   "scanner returned after the deadline and its result "
+                                   "was not trusted")
+                    except Exception:
+                        results[name] = ScannerResult(
+                            status=STATUS_TIMEOUT,
+                            detail=f"cumulative scan timeout ({total_timeout:g}s) exceeded; "
+                                   "scanner process terminated")
+                    _emit_progress(progress_cb,
+                                   _scanner_event(name, results[name]))
+    finally:
+        _set_ambient_sandbox(_prev_ambient)
     ordered: dict[str, ScannerResult] = {}
     for name in CANONICAL_ORDER:
         if name in results:
