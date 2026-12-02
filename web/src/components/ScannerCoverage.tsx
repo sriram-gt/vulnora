@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import type { ScannerDetail } from "../api";
 import { ScannerStatusBadge } from "./ScannerBadge";
+import { isIntegrityFailure } from "./SecurityStatus";
 
 /** Scanner coverage (redesign §4/§8): a composed health list,
  * not a default table. Each scanner gets a row with its name,
@@ -53,7 +54,15 @@ export function ScannerCoverage({
               </span>
             </span>
           </div>
-          {r.detail && <p className="mt-1 text-xs text-ink-muted break-words">{r.detail}</p>}
+          {/* An integrity-gate refusal is called out as such: the
+           * binary was NOT executed (its checksum/version did not
+           * verify), so its findings are absent — never a silent gap. */}
+          {r.detail && (
+            <p className={`mt-1 text-xs break-words ${isIntegrityFailure(r.detail) ? "font-semibold text-warn" : "text-ink-muted"}`}>
+              {isIntegrityFailure(r.detail) ? "Integrity failure — scanner was not executed: " : ""}
+              {r.detail}
+            </p>
+          )}
         </li>
       ))}
     </ul>

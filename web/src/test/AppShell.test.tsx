@@ -32,7 +32,9 @@ describe("app shell / navigation", () => {
     stubFetch(() => ({ status: 200, body: [] }));
     renderShell(["/reports"]);
     expect(await screen.findByRole("heading", { name: "Reports" })).toBeInTheDocument();
-    expect(screen.getByText("No assessments yet")).toBeInTheDocument();
+    // The empty state renders after the page's async fetch resolves;
+    // asserting synchronously races that fetch (flaky under load).
+    expect(await screen.findByText("No assessments yet")).toBeInTheDocument();
   });
 
   it("shows an error state, not a blank page, when the backend is down", async () => {

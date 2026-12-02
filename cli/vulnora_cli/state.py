@@ -20,6 +20,7 @@ from pathlib import Path
 
 from .cache import hash_file
 from .discovery import _iter_files
+from .store import vulnora_dir
 
 STATE_FORMAT_VERSION = 1
 
@@ -139,6 +140,8 @@ def save_state(root: Path, state: dict) -> None:
     NOT lock — state.json is never locked separately and never locked
     by flock on itself.
     """
+    # Phase 9 H3: validate .vulnora before writing.
+    vulnora_dir(root)
     state["checksum"] = _state_checksum(state)
     path = state_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -383,8 +383,19 @@ def _partial_html(assessment: dict) -> str:
 
 def render_html(assessment: dict) -> str:
     # Defence-in-depth: re-redact before rendering (html.escape alone
-    # does not remove a secret — it only escapes it).
-    assessment = redact_finding_dict(assessment)
+    # does not remove a secret — it only escapes it). Redact ONLY the
+    # payloads that can carry a secret (findings, resolved,
+    # scanner_status, scanner_details, finding_groups,
+    # history_recovery); whole-dict redaction destroys the 64-hex
+    # project_id and long filesystem paths (target/project), mirroring
+    # store.load_assessment / server/db.redact_assessment_payload
+    # (Phase 9 §7). Group keys survive because redact_text protects
+    # well-formed Vulnora group keys (privacy._is_safe_group_key).
+    assessment = dict(assessment)
+    for key in ("findings", "resolved", "scanner_status",
+                "scanner_details", "finding_groups", "history_recovery"):
+        if key in assessment and assessment[key] is not None:
+            assessment[key] = redact_finding_dict(assessment[key])
     s = assessment["summary"]
     groups_by_id = {g["id"]: g for g in assessment.get("finding_groups") or []}
     rows = ""

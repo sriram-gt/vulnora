@@ -41,9 +41,14 @@ corrupt a response being serialised.
 from __future__ import annotations
 
 import copy
+import logging
+import os
 import secrets
+import signal
 import threading
 from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
 
 # Single-scan semaphore (was SCAN_LOCK in app.py before Milestone 3).
 SCAN_LOCK = threading.Semaphore(1)
@@ -54,12 +59,15 @@ _MAX_JOBS = 50
 # immediately, so a job is usually ``running`` by the time the caller
 # polls); ``completed`` means the CLI exited 0, ``partial`` means it
 # exited 3 (assessment stored, one or more scanners incomplete),
-# ``failed`` means no assessment was produced or imported.
-JOB_STATUSES = ("queued", "running", "completed", "partial", "failed")
+# ``failed`` means no assessment was produced or imported, and
+# ``cancelled`` means the operator cancelled the scan (Phase 9 §9) —
+# a cancelled scan never imports an assessment and never reports
+# success, even if the CLI had already written a file.
+JOB_STATUSES = ("queued", "running", "completed", "partial", "failed", "cancelled")
 # Honest stage labels only — there is no percentage anywhere in this
 # model. ``scanning`` covers the whole CLI run (discovery + scanners);
 # ``importing`` covers the assessment-file import after the CLI exits.
-JOB_STAGES = ("queued", "starting", "scanning", "importing", "done", "failed")
+JOB_STAGES = ("queued", "starting", "scanning", "importing", "done", "failed", "cancelled")
 # Per-scanner states. ``pending`` means "planned, no result reported
 # yet" — it is not a claim the scanner is running. The remaining
 # values are the Phase 2 ScannerResult statuses, verbatim.
@@ -90,6 +98,13 @@ class ScanJobRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
+        # Cancellation state (Phase 9 §9). The worker thread polls
+        # ``is_cancel_requested`` while the CLI runs; ``cancel`` also
+        # SIGTERMs the registered CLI process group so a scan blocked
+        # in a scanner does not have to finish before it can stop.
+        # The worker escalates to SIGKILL after its grace period.
+        self._cancel_requested: set[str] = set()
+        self._procs: dict[str, int] = {}  # job_id -> CLI process-group pid
 
     def create(self, path: str) -> dict:
         job = {
@@ -231,7 +246,12 @@ class ScanJobRegistry:
             finished_at = _now()
             job.update(fields)
             job["status"] = status
-            job["stage"] = "done" if status in ("completed", "partial") else "failed"
+            if status in ("completed", "partial"):
+                job["stage"] = "done"
+            elif status == "cancelled":
+                job["stage"] = "cancelled"
+            else:
+                job["stage"] = "failed"
             job["finished_at"] = finished_at
             if job.get("started_at"):
                 try:
@@ -240,11 +260,64 @@ class ScanJobRegistry:
                     job["duration_s"] = round((end - start).total_seconds(), 3)
                 except ValueError:
                     job["duration_s"] = None
+            self._cancel_requested.discard(job_id)
+            self._procs.pop(job_id, None)
+
+    # --- Cancellation (Phase 9 §9) -----------------------------------------
+
+    def register_process(self, job_id: str, pid: int) -> None:
+        """Record the CLI subprocess pid so ``cancel`` can signal its
+        process group. Called by the worker once Popen returns."""
+        with self._lock:
+            self._procs[job_id] = pid
+
+    def unregister_process(self, job_id: str) -> None:
+        with self._lock:
+            self._procs.pop(job_id, None)
+
+    def request_cancel(self, job_id: str) -> bool:
+        """Flag a job for cancellation. True when the job exists and is
+        still running; False for unknown or already-terminal jobs.
+        The flag alone is enough for the worker's poll loop; ``cancel``
+        additionally signals the process group immediately."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job["status"] not in ("queued", "running"):
+                return False
+            self._cancel_requested.add(job_id)
+            return True
+
+    def is_cancel_requested(self, job_id: str) -> bool:
+        with self._lock:
+            return job_id in self._cancel_requested
+
+    def cancel(self, job_id: str) -> bool:
+        """Cancel a running job: set the flag and SIGTERM its CLI
+        process group (the worker escalates to SIGKILL after its grace
+        period and reaps the child). Returns False when the job is
+        unknown or already terminal. A missing process group is not an
+        error — the flag still stops the worker at its next check."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job["status"] not in ("queued", "running"):
+                return False
+            self._cancel_requested.add(job_id)
+            pid = self._procs.get(job_id)
+        if pid is not None:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            except OSError as exc:
+                logger.warning("cancel job %s: killpg(%s) failed: %s", job_id, pid, exc)
+        return True
 
     def clear(self) -> None:
         """Drop all jobs. Tests only — never called by the server."""
         with self._lock:
             self._jobs.clear()
+            self._cancel_requested.clear()
+            self._procs.clear()
 
     def _prune_locked(self) -> None:
         """Keep at most _MAX_JOBS jobs: drop the oldest terminal ones

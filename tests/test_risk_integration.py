@@ -76,6 +76,96 @@ def _norm_risk(finding: dict) -> dict:
     return d
 
 
+def _band_for(score: float) -> str:
+    """Risk band thresholds (docs/RISK-MODEL.md §5), recomputed here
+    so the test pins each band to its score rather than a table."""
+    if score >= 75:
+        return "critical"
+    if score >= 50:
+        return "high"
+    if score >= 25:
+        return "medium"
+    if score >= 10:
+        return "low"
+    return "minimal"
+
+
+_D6_LIMITATION_SUBSTR = \
+    "risk may be up to 5 points lower than on a full-coverage scan"
+
+
+def _assert_risk_compatible(warm_f: dict, cold_f: dict,
+                            warm_partial: bool, cold_partial: bool) -> bool:
+    """Assert two risk records for the same finding differ only by the
+    D6-narrowed partial-scan mechanism (Phase 9: the cold scan lacks
+    OSV, so corroboration from OSV is unavailable). Returns True if
+    the cold record shows the confidence drop, False otherwise.
+
+    Allowed differences, and nothing else:
+    * confidence corroborated -> single-source, evidence minus
+      'osv-scanner', score exactly 5.0 lower, contributions.confidence
+      exactly 5.0 lower;
+    * applicability.source dropping 'osv-scanner' from the comma list;
+    * coverage_limited False -> True and one D6 limitation added,
+      whenever that scan was partial.
+    Severity, applicability status/evidence/explanation, reachability,
+    exposure, model version and evidence_refs must be identical.
+    """
+    fid = warm_f["id"]
+    wr, cr = warm_f["risk"], cold_f["risk"]
+    assert wr["model_version"] == cr["model_version"] == RISK_MODEL_VERSION, fid
+    assert wr["severity"] == cr["severity"], fid
+    assert wr["applicability"]["status"] == cr["applicability"]["status"], fid
+    assert wr["applicability"]["evidence"] == cr["applicability"]["evidence"], fid
+    assert wr["applicability"]["explanation"] == cr["applicability"]["explanation"], fid
+    assert wr["reachability"] == cr["reachability"], fid
+    assert wr["exposure"] == cr["exposure"], fid
+    assert wr.get("evidence_refs") == cr.get("evidence_refs"), fid
+    # Applicability source may only lose 'osv-scanner' from the list.
+    w_src = wr["applicability"]["source"].split(",") if wr["applicability"]["source"] else []
+    c_src = cr["applicability"]["source"].split(",") if cr["applicability"]["source"] else []
+    assert c_src == w_src or c_src == [s for s in w_src if s != "osv-scanner"], fid
+    # Confidence: identical, or corroborated -> single-source with the
+    # OSV evidence removed (and only then may the score move, by -5).
+    dropped = False
+    if wr["confidence"] != cr["confidence"]:
+        assert wr["confidence"]["level"] == "corroborated", fid
+        assert "osv-scanner" in wr["confidence"]["evidence"], fid
+        assert cr["confidence"]["level"] == "single-source", fid
+        assert cr["confidence"]["evidence"] == [
+            e for e in wr["confidence"]["evidence"] if e != "osv-scanner"], fid
+        dropped = True
+    # Score: identical, or exactly 5.0 lower when confidence dropped.
+    if dropped:
+        assert cr["score"] == wr["score"] - 5.0, fid
+        assert cr["contributions"]["confidence"] == \
+            wr["contributions"]["confidence"] - 5.0, fid
+    else:
+        assert cr["score"] == wr["score"], fid
+        assert cr["contributions"]["confidence"] == \
+            wr["contributions"]["confidence"], fid
+    # No other contribution may move.
+    for key in ("severity", "applicability", "reachability", "exposure"):
+        assert cr["contributions"][key] == wr["contributions"][key], (fid, key)
+    # Bands follow the scores, and the prose tracks the finding's own
+    # score and band.
+    assert cr["band"] == _band_for(cr["score"]), fid
+    assert wr["band"] == _band_for(wr["score"]), fid
+    assert f"Risk {cr['score']} ({cr['band']})" in cr["explanation"], fid
+    assert f"Risk {wr['score']} ({wr['band']})" in wr["explanation"], fid
+    # Coverage disclosure: each scan's records say whether that scan
+    # was partial, and the D6 limitation is present exactly then.
+    assert wr["coverage_limited"] == warm_partial, fid
+    assert cr["coverage_limited"] == cold_partial, fid
+    w_d6 = [x for x in wr["limitations"] if _D6_LIMITATION_SUBSTR in x]
+    c_d6 = [x for x in cr["limitations"] if _D6_LIMITATION_SUBSTR in x]
+    assert len(w_d6) == (1 if warm_partial else 0), fid
+    assert len(c_d6) == (1 if cold_partial else 0), fid
+    assert [x for x in wr["limitations"] if _D6_LIMITATION_SUBSTR not in x] == \
+           [x for x in cr["limitations"] if _D6_LIMITATION_SUBSTR not in x], fid
+    return dropped
+
+
 @contextmanager
 def fixture_copy(tmp_path: Path, src: Path):
     def _skip(directory, names):
@@ -466,9 +556,9 @@ def test_live_vulnerable_warm_equals_no_cache_and_counts(tmp_path, monkeypatch):
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path, VULN) as root:
         cold = _live_scan(root, ["--no-cache"])
-        # The copied fixture cache is v2, so the first normal scan
-        # invalidates it (Phase 7 format bump to v3) and re-parses;
-        # only the second normal scan is a true cache hit.
+        # The copied fixture cache is v3 (refreshed by the Phase 8/9
+        # verification scans), so the first normal scan is already a
+        # cache hit; the second is belt-and-braces.
         _live_scan(root, [])
         warm = _live_scan(root, [])
         assert cold["summary"]["total"] == 51
@@ -476,18 +566,47 @@ def test_live_vulnerable_warm_equals_no_cache_and_counts(tmp_path, monkeypatch):
         assert cold["summary"]["by_severity"] == {
             "critical": 5, "high": 21, "medium": 21, "low": 4, "info": 0}
         assert warm["summary"]["by_severity"] == cold["summary"]["by_severity"]
+        # Phase 9: the cold scan is partial — sandboxed OSV is
+        # unavailable on this VM (no offline DBs; the DB host returns
+        # 403) — while the warm scan is full iff the copied OSV cache
+        # entry is still fresh (24 h TTL). Either way the contract is
+        # exact, never "approximately": risk records must agree modulo
+        # the D6 mechanism only (see _assert_risk_compatible).
+        assert cold["incomplete_scanners"] == ["osv-scanner"]
+        assert warm["incomplete_scanners"] in ([], ["osv-scanner"])
+        warm_partial = "osv-scanner" in warm["incomplete_scanners"]
         cold_by_id = {f["id"]: _norm_risk(f) for f in cold["findings"]}
         warm_by_id = {f["id"]: _norm_risk(f) for f in warm["findings"]}
         assert set(warm_by_id) == set(cold_by_id)
-        differing = [fid for fid in cold_by_id
-                     if warm_by_id[fid] != cold_by_id[fid]]
-        assert differing == [], f"warm/cold differ on {differing}"
+        dropped = [fid for fid in cold_by_id
+                   if _assert_risk_compatible(warm_by_id[fid],
+                                              cold_by_id[fid],
+                                              warm_partial, True)]
+        if not warm_partial:
+            # The D6 mechanism is actually exercised: OSV-corroborated
+            # findings in the warm scan lose exactly 5 points cold.
+            assert len(dropped) >= 1, \
+                "expected OSV-corroborated findings to drop 5 points cold"
+        else:
+            # Both scans lack OSV, so no finding may move at all.
+            assert dropped == []
         # Every finding carries exactly one risk record.
         for f in warm["findings"]:
             assert f.get("risk") is not None, f["id"]
             assert f["risk"]["model_version"] == RISK_MODEL_VERSION
         # Cache was actually used on the warm run.
         assert warm["cache"]["hit"], warm["cache"]
+        # Full-coverage baseline (Phase 7), when the warm scan is
+        # full: the documented bands and the two pinned verdicts.
+        if not warm_partial:
+            assert warm["summary"]["by_risk_band"] == {
+                "critical": 8, "high": 18, "medium": 21, "low": 4,
+                "minimal": 0, "unassessed": 0}
+            by_rule = {f["rule_id"]: f for f in warm["findings"]}
+            assert by_rule["CVE-2026-75604"]["risk"]["score"] == 50.0
+            assert by_rule["CVE-2026-75604"]["risk"]["band"] == "high"
+            by_key = {f.get("key_name"): f for f in warm["findings"]}
+            assert by_key["NEXT_PUBLIC_SUPABASE_ANON_KEY"]["risk"]["score"] == 70.0
 
 
 def test_live_cve_75604_migrated_verdict(tmp_path, monkeypatch):
@@ -502,14 +621,26 @@ def test_live_cve_75604_migrated_verdict(tmp_path, monkeypatch):
         assert f["cvss_score"] == 9.1
         assert f["cvss_source"] == "ghsa"
         # The migrated structured verdict: not applicable in this
-        # configuration, reachability unproven, risk high (50.0).
+        # configuration, reachability unproven. At full coverage the
+        # risk is 50.0 high (asserted on the warm scan in
+        # test_live_vulnerable_warm_equals_no_cache_and_counts);
+        # this test runs a COLD scan, so sandboxed OSV is unavailable
+        # (Phase 9) and the D6 mechanism applies: confidence drops
+        # corroborated -> single-source, score 50.0 -> 45.0, band
+        # high -> medium, with the drop disclosed. Severity stays
+        # critical and applicability/reachability are untouched.
         risk = f["risk"]
         assert risk["applicability"]["status"] == "not_applicable_in_config"
         assert "no-pages-dir" in risk["applicability"]["evidence"]
         assert risk["reachability"]["status"] == "unproven"
-        assert risk["score"] == 50.0
-        assert risk["band"] == "high"
+        assert risk["confidence"]["level"] == "single-source"
+        assert risk["confidence"]["evidence"] == ["trivy"]
+        assert risk["score"] == 45.0
+        assert risk["band"] == "medium"
         assert risk["severity"] == "critical"
+        assert risk["coverage_limited"] is True
+        assert any("risk may be up to 5 points lower" in x
+                   for x in risk["limitations"])
         # CVSS provenance is now structured, not prose-only.
         assert f["cvss_vector"] is not None
         assert f["cvss_version"] in ("3.1", "4.0")
@@ -564,9 +695,16 @@ def test_live_anon_key_secret_is_unproven_not_critical(tmp_path, monkeypatch):
         assert service_role["risk"]["band"] == "critical"
         assert service_role["risk"]["reachability"]["status"] == "proven"
         assert service_role["risk"]["exposure"]["level"] == "high"
-        # The anon finding moving critical -> high changes the bands.
+        # The anon finding moving critical -> high changes the bands
+        # at full coverage (8/18/21/4, asserted on the warm scan in
+        # test_live_vulnerable_warm_equals_no_cache_and_counts).
+        # This test runs a COLD scan, so sandboxed OSV is unavailable
+        # (Phase 9): CVE-2026-75604 drops high -> medium by the D6
+        # mechanism (50.0 -> 45.0), and the cold bands are 8/17/22/4.
+        # The anon finding itself is unaffected — its sources are
+        # gitleaks + trivy, not OSV — so it stays 70.0 high.
         assert data["summary"]["by_risk_band"] == {
-            "critical": 8, "high": 18, "medium": 21, "low": 4,
+            "critical": 8, "high": 17, "medium": 22, "low": 4,
             "minimal": 0, "unassessed": 0}
 
 

@@ -349,34 +349,169 @@ async function errorMessage(r: Response): Promise<{ message: string; data?: Reco
     return { message: `${r.status} ${r.statusText}` };
   }
 }
-async function get<T>(url: string): Promise<T> {
+async function get<T>(url: string, opts?: { skipSessionNotify?: boolean }): Promise<T> {
   let r: Response;
   try {
-    r = await fetch(url);
+    // credentials: "include" sends the HttpOnly session cookie the
+    // server set at login (same-origin via the Vite proxy, and the
+    // CORS allowlist permits it from the dev origin). The cookie is
+    // the session; nothing credential-like is stored in JS.
+    r = await fetch(url, { credentials: "include" });
   } catch (e) {
     throw new ApiError(0, `Could not reach the backend (${url}): ${e instanceof Error ? e.message : String(e)}`);
   }
   if (!r.ok) {
     const err = await errorMessage(r);
-    throw new ApiError(r.status, err.message, err.data);
+    const apiErr = new ApiError(r.status, err.message, err.data);
+    if (!opts?.skipSessionNotify && isSessionExpiredError(apiErr)) notifySessionExpired();
+    throw apiErr;
   }
   return r.json() as Promise<T>;
 }
-async function postJson<T>(url: string, body: unknown): Promise<T> {
+async function postJson<T>(url: string, body: unknown, opts?: { skipSessionNotify?: boolean }): Promise<T> {
   let r: Response;
   try {
-    r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    r = await fetch(url, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json", ...csrfHeader() },
+      body: JSON.stringify(body),
+    });
   } catch (e) {
     throw new ApiError(0, `Could not reach the backend (${url}): ${e instanceof Error ? e.message : String(e)}`);
   }
   if (!r.ok) {
     const err = await errorMessage(r);
-    throw new ApiError(r.status, err.message, err.data);
+    const apiErr = new ApiError(r.status, err.message, err.data);
+    if (!opts?.skipSessionNotify && isSessionExpiredError(apiErr)) notifySessionExpired();
+    throw apiErr;
   }
   return r.json() as Promise<T>;
+}
+
+/** Phase 9 §5 — dashboard session auth (see docs/API-AUTHENTICATION.md).
+ *
+ * The bearer token is exchanged ONCE at login (POST /api/auth/login)
+ * for an HttpOnly SameSite=Lax session cookie (12 h) plus a CSRF
+ * token. The CSRF token lives ONLY in this module-level variable —
+ * in memory, never localStorage (a long-lived secret in
+ * localStorage is readable by any script on the origin) — and is
+ * sent as X-Vulnora-CSRF on every state-changing request. The
+ * session cookie itself is HttpOnly, so JS never sees it.
+ *
+ * The server has no machine-readable error code in the 401 body
+ * (detail is a human string: "session invalid or expired; log in
+ * again" / "authentication required"); a 401 whose message matches
+ * those strings is a session problem, while a 401 from login itself
+ * ("invalid or expired token") is a wrong token. Callers use
+ * isSessionExpiredError to tell them apart. When a protected call
+ * reports a dead session, every subscriber (the App shell's auth
+ * gate) is notified once per call so the login screen re-appears
+ * instead of a generic error. */
+let csrfToken: string | null = null;
+export function getCsrfToken(): string | null {
+  return csrfToken;
+}
+/** Test/maintenance hook: drop the in-memory CSRF token (as a
+ * session expiry does). The token is never persisted anywhere. */
+export function clearCsrfToken(): void {
+  csrfToken = null;
+}
+function csrfHeader(): Record<string, string> {
+  return csrfToken ? { "X-Vulnora-CSRF": csrfToken } : {};
+}
+export function isSessionExpiredError(e: unknown): boolean {
+  return (
+    e instanceof ApiError &&
+    e.status === 401 &&
+    /session invalid or expired|authentication required/i.test(e.message)
+  );
+}
+type AuthEventListener = (event: "session-expired") => void;
+const authEventListeners = new Set<AuthEventListener>();
+/** Subscribe to session-expiry notifications; returns an unsubscribe. */
+export function onAuthEvent(cb: AuthEventListener): () => void {
+  authEventListeners.add(cb);
+  return () => {
+    authEventListeners.delete(cb);
+  };
+}
+function notifySessionExpired(): void {
+  csrfToken = null;
+  for (const cb of [...authEventListeners]) cb("session-expired");
+}
+
+/** Security-configuration status (Phase 9 §10) — mirrors
+ * GET /api/security-status in server/app.py. Every field is read
+ * from the backend at request time; the dashboard never hardcodes
+ * sandbox, integrity, or scan-root state. */
+export interface SecurityStatus {
+  auth_configured: boolean;
+  scan_roots: string[];
+  scan_roots_env_set: boolean;
+  scan_roots_error: string | null;
+  sandbox: {
+    available: boolean; bwrap: string | null; seccomp_available: boolean;
+    reason: string; detail: string; unsafe_mode: boolean;
+    checks: Record<string, boolean>;
+  };
+  integrity: {
+    manifest_present: boolean;
+    scanners: Record<string, { status: string | null; version: string | null }>;
+  };
+  osv: { offline_db_present: boolean; cache_root: string };
+  trivy: { db_present: boolean; cache_dir: string };
+}
+/** Shape-check a security-status payload: stubbed/legacy responses
+ * (e.g. a bare list in tests) must degrade to "unavailable", never
+ * crash a page that only wanted a status line. */
+export function isValidSecurityStatus(v: unknown): v is SecurityStatus {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  return (
+    typeof o.auth_configured === "boolean" &&
+    Array.isArray(o.scan_roots) &&
+    !!o.sandbox && typeof o.sandbox === "object" &&
+    typeof (o.sandbox as Record<string, unknown>).available === "boolean" &&
+    !!o.integrity && typeof o.integrity === "object" &&
+    !!o.osv && typeof o.osv === "object" &&
+    typeof (o.osv as Record<string, unknown>).offline_db_present === "boolean" &&
+    !!o.trivy && typeof o.trivy === "object" &&
+    typeof (o.trivy as Record<string, unknown>).db_present === "boolean"
+  );
 }
 export const api = {
   health: () => get<{ status: string; version: string; mode: string }>("/api/health"),
+  /** Public: whether any credential is configured at all. Used only
+   * to decide whether a login prompt makes sense; it answers nothing
+   * about the token itself. */
+  authStatus: () => get<{ auth_configured: boolean }>("/api/auth/status"),
+  /** Exchange the once-printed server token for a session. On
+   * success the CSRF token is kept in memory (see above) and the
+   * session cookie is set by the server. On failure the token is
+   * never echoed: the caller shows a generic "not accepted" error. */
+  login: async (token: string) => {
+    const r = await postJson<{ csrf_token: string; expires_at: string }>(
+      "/api/auth/login", { token }, { skipSessionNotify: true });
+    csrfToken = r.csrf_token;
+    return r;
+  },
+  /** End the session server-side and drop the in-memory CSRF token.
+   * Succeeds (locally) even if the session already expired. */
+  logout: async () => {
+    try {
+      await postJson<{ logged_out: boolean }>(
+        "/api/auth/logout", {}, { skipSessionNotify: true });
+    } catch {
+      // The session may already be dead (expired / revoked): logout
+      // is still a local success — the CSRF token is dropped below.
+    } finally {
+      csrfToken = null;
+    }
+  },
+  /** Live security-configuration status (Phase 9 §10). Protected:
+   * a 401 here means the session is dead (see isSessionExpiredError). */
+  securityStatus: () => get<SecurityStatus>("/api/security-status"),
   assessments: () => get<AssessmentSummary[]>("/api/assessments"),
   assessment: (id: string) => get<Assessment>(`/api/assessments/${id}`),
   findings: (assessment_id?: string) =>
@@ -396,13 +531,19 @@ export const api = {
     const body: { state: string; note?: string } = { state };
     if (note !== undefined && note !== "") body.note = note;
     const r = await fetch(`/api/assessments/${aid}/findings/${fid}/remediation-state`, {
-      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      // Phase 9 §5: session cookie + in-memory CSRF token, as for
+      // every state-changing request. A dead session re-shows login.
+      method: "PATCH", credentials: "include",
+      headers: { "Content-Type": "application/json", ...csrfHeader() },
+      body: JSON.stringify(body),
     });
     if (!r.ok) {
       let detail: { error?: string; detail?: string; allowed?: string[]; current?: string } | null = null;
       try { detail = await r.json(); } catch { /* non-JSON error body: fall back to status text */ }
       const message = detail?.detail || detail?.error || `${r.status} ${r.statusText}`;
-      throw new RemediationStateError(r.status, message, detail?.allowed, detail?.current);
+      const apiErr = new RemediationStateError(r.status, message, detail?.allowed, detail?.current);
+      if (r.status === 401 && /session invalid or expired|authentication required/i.test(message)) notifySessionExpired();
+      throw apiErr;
     }
     return r.json() as Promise<{
       assessment_id: string; finding_id: string; remediation_state: string;

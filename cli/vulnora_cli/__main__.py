@@ -37,16 +37,27 @@ from vulnora_cli.privacy import redact_text
 from vulnora_cli.remediation import RemediationEngine
 from vulnora_cli.report import render_html
 from vulnora_cli.risk import RiskEngine
+from vulnora_cli.sandbox import denied_root_reason, sandbox_summary
 from vulnora_cli.scanners import (
     CANONICAL_ORDER, INCOMPLETE_STATUSES, STATUS_OK, ScannerResult,
     choose_temp_dir, resolve_max_workers, resolve_scan_timeout,
     run_all_scanners,
 )
-from vulnora_cli.store import list_assessments, load_assessment, save_assessment
+from vulnora_cli.store import (
+    VulnoraDirError, list_assessments, load_assessment, save_assessment,
+    vulnora_dir,
+)
 
 RULES_DIR = Path(__file__).resolve().parents[2] / "rules"
 FILE_LOCALITY_AUDIT = RULES_DIR / "FILE-LOCALITY-AUDIT.md"
 
+# Phase 9 §4: scanner isolation is enforced by the bubblewrap sandbox
+# (see vulnora_cli/sandbox.py and docs/SCANNER-ISOLATION.md). The old
+# unconditional warning is replaced by a live probe result, printed at
+# the start of every scan: sandbox active, sandbox unavailable (scanners
+# then fail closed to `unavailable`), or the dev-only unsafe mode
+# (VULNORA_UNSAFE_NO_SANDBOX=1). The dashboard still carries its own
+# warning text until the web workstream updates it (see the doc).
 ISOLATION_WARNING = ("WARNING: Scanner isolation is NOT implemented in this prototype. "
                      "Do not scan arbitrary untrusted repositories.")
 
@@ -103,10 +114,31 @@ def _print_cache_info(cache: Cache) -> None:
 
 
 def cmd_scan(args) -> int:
-    print(ISOLATION_WARNING)
+    # Phase 9 §4: print the live sandbox status (probe runs once, cached
+    # for the scan). The warning stays — in its accurate form — whenever
+    # the sandbox is unavailable or unsafe mode is on.
+    print(sandbox_summary())
     root = Path(args.path).resolve()
     if not root.is_dir():
         print(f"error: not a directory: {root}", file=sys.stderr)
+        return 2
+    # Phase 9 H2: refuse a scan root that contains (or lies within) a
+    # denied directory (/etc, /proc, /sys, /dev, /root, ~/.ssh,
+    # ~/.gnupg, ~/.aws — same list as server/app.py _check_target).
+    # The sandbox binds the whole tree read-only, so scanning an
+    # ancestor of ~/.ssh would bind the keys along with the project.
+    reason = denied_root_reason(root)
+    if reason is not None:
+        print(f"error: refusing to scan: {reason}", file=sys.stderr)
+        return 2
+    # Phase 9 H3: reject a symlinked / redirected .vulnora BEFORE any
+    # writes — Cache creation below is the first write (it mkdirs
+    # .vulnora/cache), and identity/history/state/assessment writes
+    # all re-validate through vulnora_dir as defence-in-depth.
+    try:
+        vulnora_dir(root)
+    except VulnoraDirError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 2
     # Phase 3 cache controls that do not scan: --clear-cache removes the
     # project's local cache and exits; --cache-info prints statistics
@@ -235,7 +267,10 @@ def cmd_scan(args) -> int:
         if name in results:
             r = results[name]
             findings += r.findings
-            line = f"  {name}: {len(r.findings)} findings ({r.status_string()})"
+            # Phase 9: the status string can carry a scanner detail with
+            # secret-shaped content — redact before printing (the
+            # persisted copy is re-redacted again at save time).
+            line = redact_text(f"  {name}: {len(r.findings)} findings ({r.status_string()})")
             if r.cached:
                 line += " [cached]"
             if r.scoped:
@@ -431,7 +466,13 @@ def cmd_history_remediation_state(args) -> int:
 
 def cmd_report(args) -> int:
     root = Path(args.project).resolve()
-    data = load_assessment(root, args.assessment)
+    try:
+        data = load_assessment(root, args.assessment)
+    except VulnoraDirError as e:
+        # Phase 9 H3: load_assessment validates .vulnora before reading
+        # through it — report the redirection instead of trace-backing.
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     if not data:
         print(f"error: assessment {args.assessment} not found under {root}/.vulnora/assessments", file=sys.stderr)
         return 2

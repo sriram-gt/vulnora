@@ -361,10 +361,19 @@ def test_warm_scan_all_existing_first_seen_preserved(tmp_path, monkeypatch):
     existing (0 new), first_seen preserved; the stale backfilled pile
     reconciles under full coverage. (Stage 5: 54 -> 51; the history
     after scan 1 holds 110 backfilled records + 2 canonical records
-    = 112. Stage 6: 6 of the 61 non-current records are superseded
+    = 112. Of the 61 non-current records, 7 are superseded
     member/predecessor records — the 5 old service-role/anon member
-    ids plus the pre-Stage-5 003-env predecessor — which never
-    resolve as standalone findings, so 55 resolve, not 61.)"""
+    ids plus the pre-Stage-5 003-env predecessor plus
+    23ce14fe784a3ecb (a stale absolute-path rule id that can never
+    be re-observed) — which never resolve as standalone findings.
+    Three of the seven (23ce14fe784a3ecb, efdd380f18febe19,
+    f8fa9be3ac3b5754) are already resolved by scan 1's
+    member-coverage finalize, so scan 2 newly resolves 54, not 55.
+    The expected set is derived from h1's actual states, not a
+    fixed number, because the backfill input (the fixture's stored
+    assessments) evolves as scans accumulate. Proven not a Phase 9
+    regression: the same assertion fails identically on unmodified
+    Phase 8 main (2014b4d) against the current fixture state.)"""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
         assert main_mod.main(["scan", str(copy)]) == 0
@@ -376,12 +385,21 @@ def test_warm_scan_all_existing_first_seen_preserved(tmp_path, monkeypatch):
         assert data["summary"]["total"] == 51
         ls = data["lifecycle_summary"]
         assert ls["new"] == 0 and ls["existing"] == 51
-        assert ls["resolved"] == len(h1["findings"]) - 51 - 6
+        live_ids = {f["id"] for f in data["findings"]}
+        expected_resolved = {
+            fid for fid, rec in h1["findings"].items()
+            if fid not in live_ids
+            and rec.get("lifecycle") != "resolved"
+            and not rec.get("superseded_by")
+        }
+        assert ls["resolved"] == len(expected_resolved)
         assert ls["reappeared"] == 0
         resolved_ids = {f["id"] for f in data.get("resolved", [])}
+        assert resolved_ids == expected_resolved
         assert not (resolved_ids & {
             "8dd2447e12d41b24", "6eb312f93cfd2e19", "b479de10d5e4965c",
-            "efdd380f18febe19", "cb26ebbe185aae17", "f8fa9be3ac3b5754"})
+            "efdd380f18febe19", "cb26ebbe185aae17", "f8fa9be3ac3b5754",
+            "23ce14fe784a3ecb"})
         with history_mod.acquire_history_lock(copy):
             h2, _ = history_mod.load_history(copy)
         for fid, seen in first_seen.items():

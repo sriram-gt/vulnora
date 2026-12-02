@@ -54,8 +54,11 @@ export function RiskBadge({ band }: { band: string }) {
 /** PARTIAL banner: shown whenever a scan or assessment has incomplete
  * coverage, naming the scanners that did not complete. Wording is
  * unchanged (Milestone 8 is visual only); the surface is the
- * shared warning-banner token class. */
-export function PartialBanner({ incompleteScanners, context }: { incompleteScanners: string[]; context: string }) {
+ * shared warning-banner token class. When `osvUnavailable` is set,
+ * the banner says plainly WHY OSV is missing (no offline DBs cached
+ * on this host) instead of letting the scan look like full coverage
+ * with zero OSV findings. */
+export function PartialBanner({ incompleteScanners, context, osvUnavailable }: { incompleteScanners: string[]; context: string; osvUnavailable?: boolean }) {
   if (incompleteScanners.length === 0) return null;
   return (
     <div className="vn-banner-warn text-sm" role="alert">
@@ -65,6 +68,12 @@ export function PartialBanner({ incompleteScanners, context }: { incompleteScann
         <strong>{incompleteScanners.join(", ")}</strong>. Findings from {incompleteScanners.length === 1 ? "it is" : "them are"} missing —
         this is not a clean result. Re-run the scan to restore full coverage.
       </p>
+      {osvUnavailable && (
+        <p className="mt-1 text-ink-body">
+          OSV-Scanner specifically did not run because no offline vulnerability DBs are cached on this host
+          (sandboxed OSV runs offline only). Its findings are missing from this scan — not zero.
+        </p>
+      )}
     </div>
   );
 }

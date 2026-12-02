@@ -268,10 +268,12 @@ live-scan test `tests/test_risk_integration.py::test_live_cve_75604_migrated_ver
 
 ### 10.3 Scanner-isolation warning
 
-Exact wording, identical in all three places: **"Scanner isolation is NOT implemented in this prototype. Do not scan arbitrary untrusted repositories."**
+**Freeze-era wording (2026-11-29), identical in all three places:** **"Scanner isolation is NOT implemented in this prototype. Do not scan arbitrary untrusted repositories."**
 - CLI: printed first by every `vulnora scan` run (verified in the rerun output below).
 - HTML report: banner in the report header.
 - Dashboard: amber banner at the top and again in the scan-trigger area.
+
+**Phase 9 (2026-12-01) — superseded on supported hosts.** Scanners now run inside a Bubblewrap sandbox (uid 65534, read-only project, no network, seccomp) wherever the sandbox probe passes, and the CLI prints the live probe result instead of the unconditional warning; the dashboard shows the live status from `GET /api/security-status`. The warning survives in its accurate form whenever the sandbox is unavailable or the dev-only unsafe mode is on. Adversarial tests (`tests/test_isolation.py`, 26 tests) prove the enforcement on this VM. The sandbox works as root on this VM only; OSV is unavailable on this VM (no offline DBs; DB host returns 403), so cold scans are partial. Full detail: `docs/SCANNER-ISOLATION.md`, `PLAN-PHASES.md` §Phase 9.
 
 ### 10.4 Loopback-only verification
 
@@ -284,7 +286,7 @@ Exact wording, identical in all three places: **"Scanner isolation is NOT implem
 - `curl http://0.0.0.0:8000/api/health` → failed: not reachable.
 - CORS remains restricted to `http://127.0.0.1:5173` and `http://localhost:5173` (`server/app.py`).
 
-**Remaining note:** loopback binding is not authentication — anyone who can reach 127.0.0.1:8000 on this machine can trigger a scan of an allowlisted directory (see §5 B1 / §9). That is unchanged and is a prototype limitation, not a fix claimed here.
+**Remaining note (Phase 9, 2026-12-01) — superseded.** Token authentication now sits on top of loopback binding: every data route requires a bearer token or a session (12 h HttpOnly cookie + in-memory CSRF token); only `/api/health` and `/api/auth/status` are public. Anyone who can read the server's token file or the once-printed token on this machine can still use the API — that is the documented local-trust boundary, not a bypass. See `docs/API-AUTHENTICATION.md` and `PLAN-PHASES.md` §Phase 9.
 
 ### 10.5 Rerun results (freeze pass)
 
@@ -298,6 +300,30 @@ Exact wording, identical in all three places: **"Scanner isolation is NOT implem
 | Dashboard / API | counts matched latest assessments | `/api/assessments` newest-first by mtime (`4b1afe78c8ae` 30, `3338c6437c37` 53); `/api/findings?assessment_id=3338c6437c37` → 53; `?assessment_id=4b1afe78c8ae` → 30 |
 | Web build | passed | `npm run build` passes (tsc + vite, 1.39 s) |
 | Clean criticals | CVE-2026-75604, GHSA-2464-fhr4-w9xw, GHSA-2xp9-vwfh-vxw4 | Same three, same packages/versions, in the new clean assessment |
+
+### 10.6 Phase 9 verification (2026-12-01)
+
+Security hardening, branch `feature/security-hardening` (base `2014b4d`, merged Phase 8 main). Full record: `PLAN-PHASES.md` §Phase 9; per-area docs `docs/SCANNER-ISOLATION.md`, `docs/API-AUTHENTICATION.md`, `docs/SCAN-ROOTS.md`, `docs/THREAT-MODEL.md`, `docs/REDACTION.md`, `docs/DEPENDENCY-INTEGRITY.md`.
+
+| Check | Result |
+|---|---|
+| Backend full suite | **812 passed, 0 failed** (590.43 s, exit 0; 1 pre-existing Starlette/`httpx` deprecation warning) — final serialized run after the review fixes (766 pre-review + 46 review-fix regressions) |
+| Frontend tests + build | **68 passed (13 files)**; production build passed 1.88 s (JS 266.92 kB / 79.19 kB gzip, CSS 32.15 kB / 7.08 kB gzip). One transient failure on the first independent frontend run (1 failed / 67 passed, test name lost to truncated output) — not reproduced in 4 subsequent runs (68/68 each). |
+| Vulnerable fixture, warm CLI scan | 51 (5/21/21/4), bands 8/18/21/4, exit 0 (all scanners cached), assessment `dd32d03f676c` |
+| Vulnerable fixture, cold (`--no-cache`) CLI scan | 51 (5/21/21/4), bands **8/17/22/4** (CVE-2026-75604 drops high → medium, 50.0 → 45.0, by the D6 confidence mechanism — the only permitted move), exit 3 — partial, OSV only (sandboxed OSV unavailable: no offline DBs on this VM), assessment `a6750765fd03` |
+| Clean fixture | 0, exit 3 cold (OSV only, assessment `bc09a73d9805`) / exit 0 warm (assessment `b464175d44c9`) |
+| Cache equivalence | Warm == `--no-cache` finding IDs (51); remediation identical modulo OSV attribution (41 findings differ only by OSV provenance/sources/limitations/applicability clause; recommended versions + verification states identical); risk identical modulo the D6 confidence drop (41 findings −5 cold, disclosed via `coverage_limited` + limitation) |
+| Isolation adversarial tests | **29 passed** (`tests/test_isolation.py`) + **7 passed** (`tests/test_vulnora_dir.py`, new) — sentinel/SSH/env unreadable, no repo write, symlink escape blocked, socket invisible, seccomp denies ptrace, loopback + metadata unreachable, resource limits enforced, fail-closed; H2 denied-root refusal (ancestor + within directions) and H3 `.vulnora` symlink refusal (exit 2, zero files outside) |
+| Auth / scan roots / endpoint | **28 + 25 + 23 passed** (`test_auth` / `test_scan_roots` / `test_endpoint_hardening`) + 12 (`test_scan_jobs`) + 3 (`test_security_status`) — unauthenticated 401 on every protected route, rotation/revocation/CSRF/Origin, traversal + nested-symlink escapes blocked, TOCTOU re-validation, caps + cancellation + cleanup; M1 correct credential never rate-limited; L1 cancelled reports `cancelled`; L4 import validates required fields (400 not 500) |
+| Redaction adversarial tests | **70 passed** (34 + 33 + 3) — nested JSON, URLs, PEM blocks, encoded/escaped, exceptions, remediation snippets, reports/exports; H4 quoted short values (`password = "hunter2"`) now masked (16 new tests) |
+| Integrity | **21 passed** (`tests/test_integrity.py`) + 45 (`tests/test_cache.py`) — all four binaries hash-verified against vendor checksum files; H1 cache version query now hash-verifies before any exec (fake binary never runs, version `"unknown"`); L5 missing binary is `ok=False, not_found`; M3 Semgrep PATH fallback deleted |
+| Independent security review (§13) | **0 Critical; 4 High (H1–H4) + 3 Medium + 5 Low — all fixed with regression tests**; reproductions re-run by the coordinator (H1 fake binary not executed, H2 `$HOME` refused, H3 symlinked `.vulnora` exit 2 with zero files outside, H4 all 8 quoted shapes masked); live auth smoke: unauthenticated/wrong/query-token 401, login 200 + CSRF, `security-status` live (sandbox available, seccomp on, integrity all four verified), scan `/etc` 400/403, scan `$HOME` 400, logout 200 then old cookie 401 |
+| Fixture secret audit (§7.5) | `.env.local` is placeholder/fake — no rotation needed, fixture unmodified, never in Git history |
+| `git diff --check` | clean |
+
+**Integration defect found and fixed (not a test edit):** a cold CLI scan failed Semgrep with "no report produced" (50 findings). Root cause: `resolve_tool` returned the venv path verbatim from `sys.executable`; invoked as `../.venv/bin/python`, the path contains `..`, which the sandbox cannot exec (only real paths are bound). Fix: canonicalise tool paths with `Path.resolve()`; failure details now carry a redacted stderr snippet. Regression tests added. After the fix the same cold scan gives Semgrep ok, 51 findings, partial only for OSV.
+
+**Remaining limitations (Phase 9):** sandbox works as root on this VM only; OSV unavailable on this VM; Inter font file present locally but absent from GitHub `main` (system-font fallback on a fresh checkout — never substitute a fake); in-memory scan jobs lost on restart; PDF print-only.
 
 ## Reproduction commands
 
