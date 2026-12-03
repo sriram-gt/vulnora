@@ -108,11 +108,11 @@ The Phase 9 sandbox is bubblewrap (`bwrap` 0.9.0, see
 not guarantee `bwrap`, so the workflows handle it explicitly:
 
 * The setup action attempts `sudo apt-get install -y bubblewrap`
-  (only when `install-bwrap: "true"`, i.e. the real-scanner and
-  benchmark workflows), then grants `bwrap` user-namespace use with
-  a narrow AppArmor profile for `/usr/bin/bwrap` only (Ubuntu 24.04
-  sets `kernel.apparmor_restrict_unprivileged_userns=1`, so without
-  it an unprivileged runner user gets `bwrap: setting up uid map:
+  (only when `install-bwrap: "true"`), then grants `bwrap`
+  user-namespace use with a narrow AppArmor profile for
+  `/usr/bin/bwrap` only (Ubuntu 24.04 sets
+  `kernel.apparmor_restrict_unprivileged_userns=1`, so without it an
+  unprivileged runner user gets `bwrap: setting up uid map:
   Permission denied` / `bwrap: loopback: Failed RTM_NEWADDR`, even
   though the binary is installed — this was the PR #10 check
   failure), and then **probes** with a real `bwrap --unshare-user
@@ -126,12 +126,40 @@ not guarantee `bwrap`, so the workflows handle it explicitly:
   cannot provide a working sandbox is an **unsupported runner** for
   those workflows — the fix is to provide a runner with `bwrap` and
   working unprivileged user namespaces, not to weaken isolation.
-* In `ci.yml` the unit/integration jobs do not install `bwrap`; the
-  product itself is fail-closed (`cli/vulnora_cli/sandbox.py`): without
-  a working sandbox, scanners report "unavailable" and scans are
-  partial — nothing ever runs unsandboxed to make a test pass. Tests
-  that need a live sandbox skip with a reason, and the summary reports
-  those skips by name (see "Skip policy").
+* In `ci.yml` the unit/integration jobs also install `bwrap`
+  (`install-bwrap: "true"`) and need a live sandbox: those groups
+  contain real-scan tests (53 of them in the unit group alone), and
+  without a sandbox they fail for scanner-unavailable, not skip.
+  The product itself is fail-closed
+  (`cli/vulnora_cli/sandbox.py`): without a working sandbox, scanners
+  report "unavailable" and scans are partial — nothing ever runs
+  unsandboxed to make a test pass. Tests that need a live sandbox
+  skip with a reason, and the summary reports those skips by name
+  (see "Skip policy").
+
+PR #10, second check failure (2026-12-03): the AppArmor fix above
+landed, but all four test jobs still failed — the pipefail fix had
+unmasked failures that were previously hidden as green. Three causes,
+all fixed in the same round:
+
+* `ci.yml` unit/integration never set `install-bwrap`, so the
+  AppArmor step was skipped there and the probe reported the sandbox
+  broken: 53 unit tests failed. Fixed by setting
+  `install-bwrap: "true"` on both jobs.
+* Semgrep lives in the hostedtoolcache Python under `/opt`, which the
+  sandbox hides (`HIDDEN_DIRS`); the sandbox only bound the repo
+  `.venv`, which does not exist on a runner. Semgrep failed inside
+  the sandbox with "No such file or directory". Fixed in
+  `sandbox.py`: the sandbox now binds the install prefix of the
+  resolved semgrep executable read-only (`semgrep_python_prefix()`),
+  so the script, its interpreter, stdlib and site-packages are
+  visible. Regression tests in `tests/test_isolation.py`.
+* The Trivy DB was never downloaded on a fresh runner: the workflows
+  only restored it from cache, and on a cold cache nothing created
+  it, so Trivy reported unavailable. Fixed in the setup action,
+  which now downloads the DB (`trivy image --download-db-only`)
+  when `~/.cache/trivy/db/trivy.db` is missing; the workflows
+  restore the cache first so warm runs skip the download.
 
 Note the local finding recorded in `docs/SCANNER-ISOLATION.md`: in
 some nested environments the sandbox only works when the CLI runs as
@@ -150,10 +178,11 @@ probe reports unavailable there, the policy above applies unchanged.
   acceptable.
 * **Trivy DB.** Trivy needs its vulnerability DB; the workflows cache
   `~/.cache/trivy` across runs (keyed on the pinned Trivy version).
-  On a cold cache Trivy downloads the DB from upstream, which makes
-  the first run slower. The sandboxed Trivy run uses
-  `--skip-db-update` and reads the cached DB read-only — the sandbox
-  never reaches the network.
+  On a cold cache the setup action downloads the DB from upstream
+  (`trivy image --download-db-only`, ~20 s, ~140 MB) when
+  `~/.cache/trivy/db/trivy.db` is missing, which makes the first run
+  slower. The sandboxed Trivy run uses `--skip-db-update` and reads
+  the cached DB read-only — the sandbox never reaches the network.
 * **Temp space.** The suite's pre-flight check needs adequate temp
   space. Locally `/tmp` is a 512 MB tmpfs against a 500 MB floor,
   which spuriously fails real-scan tests when pytest scratch
