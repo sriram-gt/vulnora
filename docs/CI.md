@@ -109,9 +109,17 @@ not guarantee `bwrap`, so the workflows handle it explicitly:
 
 * The setup action attempts `sudo apt-get install -y bubblewrap`
   (only when `install-bwrap: "true"`, i.e. the real-scanner and
-  benchmark workflows) and then **probes** for the binary. The probe
-  is the arbiter; a successful apt install that still leaves no
-  working `bwrap` counts as unavailable.
+  benchmark workflows), then grants `bwrap` user-namespace use with
+  a narrow AppArmor profile for `/usr/bin/bwrap` only (Ubuntu 24.04
+  sets `kernel.apparmor_restrict_unprivileged_userns=1`, so without
+  it an unprivileged runner user gets `bwrap: setting up uid map:
+  Permission denied` / `bwrap: loopback: Failed RTM_NEWADDR`, even
+  though the binary is installed — this was the PR #10 check
+  failure), and then **probes** with a real `bwrap --unshare-user
+  --unshare-net` run. The probe is the arbiter; a successful apt
+  install that still leaves no working `bwrap` counts as
+  unavailable. The system-wide `sysctl=0` fallback runs only if the
+  profile cannot be loaded, on the ephemeral runner only.
 * In `real-scanners.yml` and `benchmarks.yml`, a job **fails** if the
   probe reports unavailable. It never falls back to unsandboxed
   execution, and it never reports the run as passed. A runner that
