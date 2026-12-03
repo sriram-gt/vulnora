@@ -12,12 +12,15 @@
 #      from tools/checksums.json, verified before use, fail-closed.
 #      (Skipped when install-scanners is 'false', e.g. the frontend job
 #      does not use this action at all.)
-#   4. Optionally installs bubblewrap (install-bwrap 'true') and probes
-#      for a WORKING sandbox. The probe is the arbiter: bwrap merely
-#      being present is not enough. If bwrap is absent or unhealthy the
-#      output bwrap_available is 'false' and the calling workflow
-#      decides — the sandbox-dependent jobs FAIL rather than running
-#      unsandboxed (see docs/CI.md "Supported runner").
+#   4. Optionally installs bubblewrap (install-bwrap 'true'), grants
+#      it user-namespace use on Ubuntu 24.04 via a narrow AppArmor
+#      profile for /usr/bin/bwrap only, and probes for a WORKING
+#      sandbox with a real bwrap run (--unshare-user --unshare-net).
+#      The probe is the arbiter: bwrap merely being present is not
+#      enough. If bwrap is absent or unhealthy the output
+#      bwrap_available is 'false' and the calling workflow decides —
+#      the sandbox-dependent jobs FAIL rather than running unsandboxed
+#      (see docs/CI.md "Supported runner").
 #
 # What it never does:
 #   * Never installs a scanner from an unpinned "latest" URL.
@@ -104,14 +107,60 @@ runs:
           sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
         fi
 
+    - name: Allow bwrap user namespaces (Ubuntu 24.04 AppArmor)
+      # Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1,
+      # so an unprivileged user (the GitHub runner user) gets a user
+      # namespace with no capabilities inside it and bwrap fails with
+      # "setting up uid map: Permission denied" / "loopback: Failed
+      # RTM_NEWADDR". The binary being present is NOT enough — see the
+      # probe below. Narrow fix: an AppArmor profile granting `userns`
+      # to /usr/bin/bwrap only (Anthropic's documented bwrap profile);
+      # the system-wide sysctl=0 fallback runs only if the profile
+      # cannot be loaded, on this ephemeral runner only.
+      if: inputs.install-bwrap == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v bwrap >/dev/null 2>&1; then
+          echo "::warning::bwrap not installed; skipping AppArmor step (probe below will report unavailable)."
+          exit 0
+        fi
+        if [ "$(command -v bwrap)" != "/usr/bin/bwrap" ]; then
+          echo "::warning::bwrap is at $(command -v bwrap), not /usr/bin/bwrap; profile attaches by path, using sysctl fallback."
+          echo 'kernel.apparmor_restrict_unprivileged_userns=0' | sudo tee /etc/sysctl.d/60-vulnora-bwrap-userns.conf >/dev/null
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          exit 0
+        fi
+        {
+          echo 'abi <abi/4.0>,'
+          echo 'include <tunables/global>'
+          echo 'profile bwrap /usr/bin/bwrap flags=(unconfined) {'
+          echo '  userns,'
+          echo '  include if exists <local/bwrap>'
+          echo '}'
+        } | sudo tee /etc/apparmor.d/bwrap >/dev/null
+        if command -v apparmor_parser >/dev/null 2>&1 && sudo apparmor_parser -r /etc/apparmor.d/bwrap; then
+          echo "AppArmor profile for /usr/bin/bwrap loaded."
+        else
+          echo "::warning::AppArmor profile load failed; falling back to sysctl=0 on this ephemeral runner only."
+          echo 'kernel.apparmor_restrict_unprivileged_userns=0' | sudo tee /etc/sysctl.d/60-vulnora-bwrap-userns.conf >/dev/null
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+        fi
+
     - name: Probe for bwrap
       id: probe-bwrap
       shell: bash
       run: |
-        if command -v bwrap >/dev/null 2>&1; then
+        # Presence is NOT enough: the probe must run a REAL bwrap with
+        # the namespaces Vulnora needs (--unshare-user + --unshare-net),
+        # as the unprivileged runner user. On Ubuntu 24.04 without the
+        # AppArmor step above this fails with "setting up uid map:
+        # Permission denied" / "loopback: Failed RTM_NEWADDR".
+        if command -v bwrap >/dev/null 2>&1 && bwrap --unshare-user --unshare-net --ro-bind / / true 2> /tmp/bwrap-probe.err; then
           echo "available=true" >> "$GITHUB_OUTPUT"
-          echo "bwrap available: $(bwrap --version)"
+          echo "bwrap available and working: $(bwrap --version)"
         else
           echo "available=false" >> "$GITHUB_OUTPUT"
-          echo "::warning::bwrap (bubblewrap) is NOT available on this runner. Sandbox-dependent tests must not run unsandboxed; the calling workflow decides (fail, never silent-pass)."
+          echo "::error::bwrap is present but cannot create a working sandbox on this runner (see probe error below). Sandbox-dependent tests must not run unsandboxed; the calling workflow decides (fail, never silent-pass)."
+          cat /tmp/bwrap-probe.err 2>/dev/null || true
         fi
