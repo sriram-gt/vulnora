@@ -75,7 +75,19 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Restore cached Trivy DB
+        # The unit tests run real scans; the setup action provisions
+        # the DB on a cold cache, this restore keeps warm runs fast.
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          key: ${{ runner.os }}-trivy-db-0.76.2
       - uses: ./.github/actions/setup-vulnora
+        with:
+          # PR #10: without bwrap the AppArmor fix never runs here,
+          # the probe reports the sandbox broken, and the 53 real-scan
+          # tests in this group fail. These tests need a live sandbox.
+          install-bwrap: "true"
       - name: Run backend unit tests
         run: |
           set -o pipefail
@@ -119,7 +131,20 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Restore cached Trivy DB
+        # The integration tests run real scans; the setup action
+        # provisions the DB on a cold cache, this restore keeps warm
+        # runs fast.
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          key: ${{ runner.os }}-trivy-db-0.76.2
       - uses: ./.github/actions/setup-vulnora
+        with:
+          # PR #10: without bwrap the AppArmor fix never runs here
+          # and the real-scan integration tests fail for lack of a
+          # sandbox. These tests need a live sandbox.
+          install-bwrap: "true"
       - name: Run backend integration tests
         run: |
           set -o pipefail

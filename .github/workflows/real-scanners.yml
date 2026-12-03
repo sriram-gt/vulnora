@@ -114,6 +114,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Restore cached Trivy DB
+        # The security tests run real scans; the setup action provisions
+        # the DB on a cold cache, this restore keeps warm runs fast.
+        # (The E2E job already had this step; this job did not — PR #10.)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          key: ${{ runner.os }}-trivy-db-0.76.2
       - id: setup
         uses: ./.github/actions/setup-vulnora
         with:
