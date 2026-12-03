@@ -95,6 +95,28 @@ runs:
       shell: bash
       run: python3 .github/scripts/install_scanners.py
 
+    - name: Provision Trivy vulnerability DB (if missing)
+      # The sandboxed Trivy run uses --skip-db-update and reads the
+      # cached DB read-only, so the DB must exist on the host before
+      # any scan. The workflow restores ~/.cache/trivy from the
+      # actions/cache step before this action; on a cold cache this
+      # downloads it from Trivy's upstream (~20 s, ~140 MB). PR #10:
+      # no step ever downloaded it, so the first run on every fresh
+      # runner reported Trivy unavailable and the real-scanner tests
+      # failed. Runs on the host (the sandbox has no network), never
+      # inside the sandbox.
+      if: inputs.install-scanners == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        DB_DIR="${TRIVY_CACHE_DIR:-$HOME/.cache/trivy}"
+        if [ -s "$DB_DIR/db/trivy.db" ]; then
+          echo "Trivy DB already cached at $DB_DIR/db/trivy.db; skipping download."
+          exit 0
+        fi
+        echo "Trivy DB not cached; downloading (first run on this runner)..."
+        ./tools/trivy image --download-db-only
+
     - name: Install bubblewrap (best effort — the probe is the arbiter)
       if: inputs.install-bwrap == 'true'
       shell: bash
