@@ -68,6 +68,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -381,6 +382,37 @@ def trivy_db_present() -> bool:
         return db.is_file() and db.stat().st_size > 0
     except OSError:
         return False
+
+
+def semgrep_python_prefix() -> Path | None:
+    """Install prefix of the Python environment that owns `semgrep`.
+
+    Semgrep is pip-installed into the environment running this CLI, so
+    its console script sits in <prefix>/bin/semgrep next to that
+    environment's interpreter. Returns <prefix> when the script exists
+    and is executable, else None. resolve_tool() in scanners.py uses
+    the same candidate (``Path(sys.executable).parent / "semgrep"``);
+    this module must not import scanners.py (scanners.py imports this
+    module), so the one candidate that can hold a pip-installed tool
+    is recomputed here. The sandbox needs the prefix — not just the
+    script — because the script's shebang invokes the prefix's
+    interpreter, which loads its stdlib and site-packages from
+    <prefix>/lib.
+    """
+    try:
+        exe = Path(sys.executable).resolve().parent / "semgrep"
+        exe = exe.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if not (exe.is_file() and os.access(exe, os.X_OK)):
+        return None
+    # <prefix>/bin/semgrep -> <prefix>. A non-<prefix>/bin layout is
+    # unusual; bind the script's own directory instead of guessing a
+    # wider prefix (the interpreter would still be missing, but a
+    # guessed wide bind is worse than a partial one).
+    if exe.parent.name == "bin":
+        return exe.parents[1]
+    return exe.parent
 
 
 def osv_cache_root() -> Path:
@@ -721,6 +753,21 @@ class Sandbox:
                   self.repo_root / ".venv",
                   self.repo_root / "rules"):
             argv += ["--ro-bind-try", str(d), str(d)]
+        # Semgrep's Python environment (PR #10, second CI failure):
+        # on a developer machine that environment is the repo .venv
+        # (bound above), but on a GitHub runner it is the hostedtoolcache
+        # Python under /opt — which HIDDEN_DIRS hides. The runner's
+        # semgrep then failed inside the sandbox with "No such file or
+        # directory" for /opt/hostedtoolcache/.../bin/semgrep. Bind
+        # that environment's install prefix read-only so the script,
+        # its interpreter, stdlib and site-packages are all visible.
+        # --ro-bind-try: a missing path is skipped, never fatal; a
+        # prefix already bound above (repo .venv, /usr) is simply
+        # bound twice. A Python install holds code, never credentials,
+        # so a read-only bind does not weaken isolation.
+        prefix = semgrep_python_prefix()
+        if prefix is not None:
+            argv += ["--ro-bind-try", str(prefix), str(prefix)]
         # Scanner caches the scanners genuinely need, read-only and
         # only when present on the host.
         if trivy_db_present():
