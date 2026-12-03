@@ -93,6 +93,7 @@ jobs:
           exit 1
       - name: Run real-scanner E2E tests
         run: |
+          set -o pipefail
           mkdir -p test-results
           python -m pytest \
             tests/test_e2e_real_scanners.py \
@@ -124,6 +125,7 @@ jobs:
           exit 1
       - name: Run security boundary tests
         run: |
+          set -o pipefail
           mkdir -p test-results
           python -m pytest \
             tests/test_security_boundaries.py \

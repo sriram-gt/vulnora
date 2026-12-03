@@ -78,6 +78,7 @@ jobs:
       - uses: ./.github/actions/setup-vulnora
       - name: Run backend unit tests
         run: |
+          set -o pipefail
           mkdir -p test-results
           python -m pytest \
             tests/test_cache.py \
@@ -121,6 +122,7 @@ jobs:
       - uses: ./.github/actions/setup-vulnora
       - name: Run backend integration tests
         run: |
+          set -o pipefail
           mkdir -p test-results
           python -m pytest \
             tests/test_auth.py \
