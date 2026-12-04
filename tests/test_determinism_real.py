@@ -34,15 +34,16 @@ therefore stripped or asserted separately, never compared raw):
 - per-finding ``first_seen`` / ``last_seen`` (first observation time;
   preserved across re-scans of the SAME copy, but scan 1 of a fresh
   copy observes everything for the first time);
-- per-finding ``lifecycle`` (scan 1 of a fresh copy backfills the
-  fixture's stored assessments, so all 51 read ``existing``; a later
+- per-finding ``lifecycle`` (the first scan of a copy backfills the
+  copy's stored assessments — constructed by the test since round 4,
+  no longer inherited residue — so all 51 read ``existing``; a later
   scan of the same copy also reads ``existing`` — asserted separately);
 - ``remediation_state_updated_at``, risk ``assessed_at`` /
   ``computed_at`` and remediation ``verified_at`` (timestamps);
 - the assessment ``cache`` section and ``scanner_details`` durations
   (cold vs warm runs, wall-clock timing);
-- ``change_summary`` and ``lifecycle_summary`` (scan 1 is a
-  first-scan fallback; scan 2+ reconcile the stale backfilled pile).
+- ``change_summary`` and ``lifecycle_summary`` (the first scan is a
+  first-scan fallback; later scans reconcile the stale backfilled pile).
 
 Everything else — finding ids, canonical ids, titles, severity,
 confidence, evidence, sources, risk scores/bands, remediation
@@ -56,6 +57,7 @@ import shutil
 import sys
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -66,6 +68,7 @@ from vulnora_cli import __main__ as main_mod
 from vulnora_cli import scanners as scanners_mod
 from vulnora_cli.cache import Cache, build_cache_keys
 from vulnora_cli.discovery import discover
+from vulnora_cli.identity import identity_key_id, load_or_create_identity_key
 from vulnora_cli.sandbox import reset_probe_cache
 from vulnora_cli.scanners import (
     STATUS_FAILED,
@@ -163,19 +166,137 @@ def _raw_counts_from_stdout(out: str) -> dict[str, tuple[int, str]]:
 
 # --- §5.1: three consecutive real scans ------------------------------------
 
+# --- Constructed backfill state (PR #10 round 4) ---------------------------
+# The determinism test used to rely on the git-ignored residue the
+# source fixture accumulates on a dev VM (.vulnora/assessments/ + cache/,
+# absent on a fresh checkout): inherited snapshots backfilled the 51
+# live findings as `existing` and left a 54-record stale pile (41
+# OSV-corroborated coverage gaps + 13 resolvable) for later scans to
+# reconcile, and the inherited cache made every run a warm hit. The
+# helpers below construct the same state in the copy's own tmp dir,
+# from the committed golden assessment plus a synthetic stale pile.
+# Stale-pile ids/rules are synthetic (16-hex `f00d…` ids, fake
+# CVE-2020-90xxx rules) and collide with no live finding, so the D2
+# predecessor matcher and the canonical grouping never claim them;
+# only their `sources` matter to reconciliation (OSV in sources ->
+# coverage gap while OSV is unavailable; Trivy-only -> resolvable).
+# Verified by probe: warm-up + 3 scans on this state reproduce the
+# residue's numbers exactly (resolved 13/0/0, coverage_gap 41).
+
+_GOLDEN_ASSESSMENT = REPO / "tests" / "fixtures" / "stored-vulnerable-assessment.json"
+
+
+def _seed_determinism_state(copy: Path) -> None:
+    """Clear any inherited assessments/cache from the copy, then write
+    the Stage 5 golden snapshot verbatim (its 51 canonical findings
+    backfill as `existing` on the first scan) plus one legacy snapshot
+    carrying the synthetic 54-record stale pile."""
+    adir = copy / ".vulnora" / "assessments"
+    shutil.rmtree(adir, ignore_errors=True)
+    adir.mkdir(parents=True)
+    shutil.rmtree(copy / ".vulnora" / "cache", ignore_errors=True)
+    (adir / "815c6d0ee1f0.json").write_text(_GOLDEN_ASSESSMENT.read_text())
+    created = "2026-11-29T18:23:25.586031+00:00"
+    stale = []
+    for i in range(41):
+        stale.append({
+            "id": f"f00d{i + 1:012x}",
+            "source_scanner": "osv-scanner",
+            "sources": ["trivy", "osv-scanner"],
+            "rule_id": f"CVE-2020-{90001 + i}",
+            "asset": "package-lock.json",
+            "severity": "high",
+            "title": "Synthetic stale OSV finding (test-constructed)",
+            "disposition": "open", "status": "open",
+        })
+    for i in range(13):
+        stale.append({
+            "id": f"f00d{100 + i + 1:012x}",
+            "source_scanner": "trivy",
+            "sources": ["trivy"],
+            "rule_id": f"CVE-2020-{90101 + i}",
+            "asset": "package-lock.json",
+            "severity": "medium",
+            "title": "Synthetic stale Trivy finding (test-constructed)",
+            "disposition": "open", "status": "open",
+        })
+    by_severity: dict[str, int] = {}
+    by_scanner: dict[str, int] = {}
+    for f in stale:
+        by_severity[f["severity"]] = by_severity.get(f["severity"], 0) + 1
+        by_scanner[f["source_scanner"]] = \
+            by_scanner.get(f["source_scanner"], 0) + 1
+    legacy = {
+        "id": "ddef8612d703", "project": str(copy),
+        "project_name": copy.name, "target": str(copy),
+        "created_at": created, "discovery": {"root": str(copy)},
+        "scanner_status": {s: "ok" for s in
+                           ("gitleaks", "semgrep", "trivy", "osv-scanner",
+                            "vulnora-check")},
+        "findings": stale,
+        "summary": {"total": len(stale), "by_severity": by_severity,
+                    "by_scanner": by_scanner},
+    }
+    (adir / "ddef8612d703.json").write_text(json.dumps(legacy))
+
+
+def _plant_expired_osv_entry(copy: Path) -> None:
+    """Store a real OSV cache entry under this scan's own key, then age
+    it past the 24 h TTL — the fresh-checkout replacement for the
+    fixture's expired inherited OSV entry. Built with the product's own
+    Cache.store under the product's own key (computed with the copy's
+    identity key, exactly as the scan computes it); a real scan never
+    stores one here because OSV is unavailable on this VM, so only its
+    creation timestamp is backdated. A later scan must report
+    osv-scanner ``invalidated``, never a hit and never a miss."""
+    key_bytes, _warnings = load_or_create_identity_key(copy)
+    cache = Cache(copy)
+    keys = build_cache_keys(copy, RULES, discover(copy), cache,
+                            identity_key_id=identity_key_id(key_bytes))
+    osv_key = keys["osv-scanner"]
+    assert osv_key is not None
+    assert cache.store(osv_key,
+                       ScannerResult(findings=[], status=STATUS_OK))
+    entry_path = cache._entry_path(osv_key)
+    entry = json.loads(entry_path.read_text())
+    aged = datetime.now(timezone.utc) - timedelta(hours=25)
+    entry["_cache_created_epoch"] = aged.timestamp()
+    entry["created_at"] = aged.isoformat()
+    entry_path.write_text(json.dumps(entry, sort_keys=True))
+
+
 def test_three_consecutive_real_scans_deterministic(tmp_path, monkeypatch, capsys):
     """Three consecutive REAL scans of the same fixture copy produce
     identical substantive findings: same id set, same canonical ids,
     same severity, same risk scores/bands, same evidence, same
     remediation content, same scanner statuses. All three runs hit
-    the fixture copy's warm cache for the four ok scanners (a
-    genuinely cold run is covered by the --no-cache test in
-    test_cache_regression.py); the merged assessment must not depend
-    on cache temperature. (OSV is unavailable on every run here,
-    so the partial-variant bands 8/17/22/4 apply; see module docstring.)"""
+    the copy's warm cache for the four ok scanners (a genuinely cold
+    run is covered by the --no-cache test in test_cache_regression.py);
+    the merged assessment must not depend on cache temperature. (OSV
+    is unavailable on every run here, so the partial-variant bands
+    8/17/22/4 apply; see module docstring.)
+
+    PR #10 round 4: the copy's backfill state and warm cache used to
+    come from the git-ignored residue the source fixture accumulates
+    on a dev VM (absent on a fresh checkout). The test now constructs
+    both itself (_seed_determinism_state + a warm-up scan +
+    _plant_expired_osv_entry). The three asserted scans are scans 1-3
+    overall: scan 0 is the first-scan fallback (all 51 read `existing`
+    via backfill, nothing resolved, cold cache), so asserted scan 1
+    resolves the 13 stale records and scans 2-3 resolve nothing — the
+    same dynamics the residue used to produce, one scan later."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     monkeypatch.setenv("VULNORA_REGISTRY_CHECK", "0")
     with fixture_copy(tmp_path) as copy:
+        _seed_determinism_state(copy)
+        # Warm-up scan (scan 0): first scan after backfill — all 51
+        # read `existing`, nothing resolved, cold cache. It populates
+        # the v4 cache for the four ok scanners and establishes
+        # history; the expired OSV entry is planted after it so every
+        # asserted scan invalidates exactly ["osv-scanner"].
+        rc = main_mod.main(["scan", str(copy)])
+        _assert_real_scan_exit(rc, copy)
+        _plant_expired_osv_entry(copy)
         datas, raw_counts = [], []
         for i in range(3):
             capsys.readouterr()
@@ -237,29 +358,31 @@ def test_three_consecutive_real_scans_deterministic(tmp_path, monkeypatch, capsy
         assert json.loads(sub[1][cve["id"]])["risk"] == \
             _strip_volatile(cve["risk"])
 
-        # Lifecycle is identical on scans 2 and 3 per finding — except
-        # the summary's resolved count: scan 2 resolves the 13 stale
-        # records reconcilable under full coverage, so scan 3 has
-        # nothing left to resolve (0). The 41 coverage gaps persist.
-        # Scan 1 is the first-scan fallback for this copy: all 51 read
-        # `existing` via backfill, nothing resolved yet.
+        # Lifecycle is identical on asserted scans 2 and 3 per finding:
+        # asserted scan 1 (second scan overall, after the warm-up)
+        # resolves the 13 stale records reconcilable under full
+        # coverage, so scans 2-3 have nothing left to resolve (0).
+        # The 41 coverage gaps persist on all three asserted scans.
+        # The live 51 read `existing` on every asserted scan.
         assert all(f["lifecycle"] == "existing" for f in datas[0]["findings"])
-        assert datas[0]["lifecycle_summary"]["resolved"] == 0
+        assert datas[0]["lifecycle_summary"]["resolved"] == 13
         assert {f["id"]: f["lifecycle"] for f in datas[1]["findings"]} == \
             {f["id"]: f["lifecycle"] for f in datas[2]["findings"]}
-        assert datas[1]["lifecycle_summary"]["resolved"] == 13
+        assert datas[1]["lifecycle_summary"]["resolved"] == 0
         assert datas[2]["lifecycle_summary"]["resolved"] == 0
-        assert datas[1]["lifecycle_summary"]["coverage_gap"] == \
+        assert datas[0]["lifecycle_summary"]["coverage_gap"] == \
+            datas[1]["lifecycle_summary"]["coverage_gap"] == \
             datas[2]["lifecycle_summary"]["coverage_gap"] == 41
-        assert {f["id"] for f in datas[1].get("resolved", [])} != set()
+        assert {f["id"] for f in datas[0].get("resolved", [])} != set()
+        assert datas[1].get("resolved", []) == []
         assert datas[2].get("resolved", []) == []
 
         # Cache behaviour is itself stable across all three runs: the
-        # fixture copy carries a warm cache for the four ok scanners,
-        # so every run hits for them; OSV is invalidated on every run
-        # (its fixture cache entry is past the 24 h TTL — see the OSV
-        # TTL test in test_cache_regression.py). A genuinely cold run
-        # is covered by the --no-cache test in test_cache_regression.
+        # warm-up scan populated the cache for the four ok scanners,
+        # so every asserted run hits for them; OSV is invalidated on
+        # every run (the planted entry is past the 24 h TTL — see the
+        # OSV TTL test in test_cache_regression.py). A genuinely cold
+        # run is covered by the --no-cache test in test_cache_regression.
         for i, d in enumerate(datas):
             assert sorted(d["cache"]["hit"]) == [
                 "gitleaks", "semgrep", "trivy", "vulnora-check"], \

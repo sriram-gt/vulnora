@@ -93,6 +93,134 @@ def ok_results(*names: str) -> dict[str, ScannerResult]:
     return {n: ScannerResult(status=STATUS_OK) for n in names}
 
 
+# --- Stage 5 legacy state, constructed (no inherited residue) ------------
+#
+# The Stage 5 migration test used to rely on the git-ignored
+# .vulnora/assessments/ residue the source fixture accumulates on a dev
+# VM (149 snapshots, absent on a fresh checkout). The helpers below
+# construct the same state in the copy's own assessments/ from the
+# COMMITTED golden assessment (tests/fixtures/stored-vulnerable-
+# assessment.json) — a real scan's output whose 51 findings are exactly
+# the 51 a fresh scan produces on this fixture (verified by the test's
+# cold --no-cache run). Nothing is read from the residue.
+
+_GOLDEN_ASSESSMENT = REPO / "tests" / "fixtures" / "stored-vulnerable-assessment.json"
+
+# Finding key set of the Nov 29 legacy snapshots (4247e9ecf390.json,
+# ddef8612d703.json): pre-Stage-5 entries carry no canonical_id,
+# merged_from, lifecycle or disposition fields.
+_LEGACY_FINDING_KEYS = frozenset({
+    "asset", "category", "confidence", "cve", "cvss_score",
+    "cvss_source", "cwe", "description", "evidence", "first_seen",
+    "fixed_version", "id", "impact", "installed_version", "last_seen",
+    "nvd_score", "owasp", "package", "provenance", "remediation",
+    "rule_id", "severity", "source_scanner", "status", "title",
+})
+
+# Pinned ids (see the test): the service/anon canonicals, their
+# members, and the two line-drift predecessors the migration claims.
+_SERVICE_CANON = "814ff0f2385d19cd"
+_ANON_CANON = "4cb89a29aea32ec6"
+_LEGACY_T1 = "2026-11-29T18:06:49.760749+00:00"  # 4247e9ecf390 scan time
+_LEGACY_T2 = "2026-11-29T18:23:25.586031+00:00"  # ddef8612d703 scan time
+
+
+def _legacy_assessment(copy: Path, aid: str, created_at: str,
+                       findings: list[dict]) -> dict:
+    """One legacy-format (pre-Stage-5) assessment: the 9 top-level keys
+    the Nov 29 snapshots carried — no project_id, no canonical fields,
+    no lifecycle_summary. Summary counts are recomputed from the
+    findings so the snapshot is self-consistent."""
+    by_severity: dict[str, int] = {}
+    by_scanner: dict[str, int] = {}
+    for f in findings:
+        by_severity[f["severity"]] = by_severity.get(f["severity"], 0) + 1
+        by_scanner[f["source_scanner"]] = \
+            by_scanner.get(f["source_scanner"], 0) + 1
+    return {
+        "id": aid, "project": str(copy), "project_name": copy.name,
+        "target": str(copy), "created_at": created_at,
+        "discovery": {"root": str(copy)},
+        "scanner_status": {s: "ok" for s in
+                           ("gitleaks", "semgrep", "trivy", "osv-scanner",
+                            "vulnora-check")},
+        "findings": findings,
+        "summary": {"total": len(findings), "by_severity": by_severity,
+                    "by_scanner": by_scanner},
+    }
+
+
+def _reshape_legacy_finding(entry: dict, created_at: str) -> dict:
+    """A golden-file finding re-shaped to the legacy format: Phase 5+
+    canonical/lifecycle fields stripped, first/last_seen reset to the
+    legacy assessment's scan time. Backfill ignores first/last_seen
+    (it uses the assessment's created_at), but a Nov 29 snapshot must
+    not claim Dec 1 stamps."""
+    out = {k: v for k, v in entry.items() if k in _LEGACY_FINDING_KEYS}
+    out["first_seen"] = created_at
+    out["last_seen"] = created_at
+    return out
+
+
+def _seed_stage5_legacy_state(copy: Path) -> None:
+    """Construct the Stage 5 legacy state in the copy's own
+    .vulnora/assessments/. Any assessments the copy inherited from the
+    source fixture are cleared first, so the constructed state is the
+    whole state — the test is hermetic and fresh-checkout-faithful.
+
+    - 4247e9ecf390 (T1, legacy): a single finding — the line-drift
+      predecessor of the 003-env member (f8fa9be3ac3b5754, same
+      VULNORA-NEXTJS-003/.env.local as 6eb312f93cfd2e19, built from
+      that member's golden entry with only the id changed). The
+      D2-predecessor claim is what backfills the service canonical's
+      first_seen to T1. The other 50 Nov 29 records are omitted: they
+      are unobserved by every scan and affect no asserted value.
+    - ddef8612d703 (T2, legacy): the 49 non-canonical golden findings
+      re-shaped to the legacy format, plus the four member entries
+      first observed here (8dd2447e12d41b24, 6eb312f93cfd2e19,
+      b479de10d5e4965c, cb26ebbe185aae17 — the two gitleaks jwt entries
+      keep confidence "corroborated", as in the residue), plus the
+      003-client predecessor efdd380f18febe19 (built from the golden
+      05059aa80e1ae932 member entry with the id changed and the
+      residue's title; its first_seen is never asserted).
+    - 815c6d0ee1f0 (the golden file verbatim): the Stage 5 snapshot
+      whose canonical findings + merged_from create the canonical
+      records and the id_aliases the scan merges into.
+    """
+    golden = json.loads(_GOLDEN_ASSESSMENT.read_text())
+    adir = copy / ".vulnora" / "assessments"
+    shutil.rmtree(adir, ignore_errors=True)
+    adir.mkdir(parents=True)
+    merged = {m["id"]: m for f in golden["findings"]
+              for m in f.get("merged_from") or []}
+    pred_env = dict(merged["6eb312f93cfd2e19"])
+    pred_env["id"] = "f8fa9be3ac3b5754"
+    legacy_a = _legacy_assessment(
+        copy, "4247e9ecf390", _LEGACY_T1,
+        [_reshape_legacy_finding(pred_env, _LEGACY_T1)])
+    findings_b = [_reshape_legacy_finding(f, _LEGACY_T2)
+                  for f in golden["findings"]
+                  if f["id"] not in (_SERVICE_CANON, _ANON_CANON)]
+    for mid, confidence in (("8dd2447e12d41b24", "corroborated"),
+                            ("6eb312f93cfd2e19", None),
+                            ("b479de10d5e4965c", None),
+                            ("cb26ebbe185aae17", "corroborated")):
+        entry = dict(merged[mid])
+        if confidence is not None:
+            entry["confidence"] = confidence
+        findings_b.append(_reshape_legacy_finding(entry, _LEGACY_T2))
+    pred_client = dict(merged["05059aa80e1ae932"])
+    pred_client["id"] = "efdd380f18febe19"
+    pred_client["title"] = "Service-role key referenced in client-side code"
+    findings_b.append(_reshape_legacy_finding(pred_client, _LEGACY_T2))
+    legacy_b = _legacy_assessment(copy, "ddef8612d703", _LEGACY_T2,
+                                  findings_b)
+    (adir / "4247e9ecf390.json").write_text(json.dumps(legacy_a))
+    (adir / "ddef8612d703.json").write_text(json.dumps(legacy_b))
+    (adir / "815c6d0ee1f0.json").write_text(
+        _GOLDEN_ASSESSMENT.read_text())
+
+
 def run_scan(root: Path, findings, results=None, wanted=None,
              semgrep_targets=None, aid="aabbccddeeff"):
     pid = project_id_for(root)
@@ -882,13 +1010,16 @@ def test_t45_old_id_after_rekey_resolves_to_new_canonical(tmp_path):
 
 # --- Fixture: migration against the real Stage 5 state ---------------------------
 def test_stage5_state_fixture_migration(tmp_path, monkeypatch):
-    """The real repo-fixture state (task §(d)): the fixture copy's
-    backfill already contains canonical records created by Stage 5
-    verification scans (first_seen = Stage 5 scan time) and the old
-    member records marked resolved. The first Stage 6 scan must merge
-    INTO the existing canonical records — first_seen backfilled to the
-    min member first_seen — absorb the already-resolved members, and
-    never show an old member id as a resolved finding afterwards."""
+    """The constructed Stage 5 legacy state (task §(d)): the fixture
+    copy's own .vulnora/assessments/ holds two legacy Nov 29 snapshots
+    plus the Stage 5 golden snapshot (see _seed_stage5_legacy_state) —
+    no dependence on the git-ignored residue a dev VM accumulates.
+    Backfill from them already contains canonical records created by
+    the Stage 5 scan (first_seen = Stage 5 scan time) and the old
+    member records as standalone entries. The first Stage 6 scan must
+    merge INTO the existing canonical records — first_seen backfilled
+    to the min member first_seen — absorb the already-resolved members,
+    and never show an old member id as a resolved finding afterwards."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     from vulnora_cli.__main__ import main
 
@@ -898,6 +1029,7 @@ def test_stage5_state_fixture_migration(tmp_path, monkeypatch):
                            "b479de10d5e4965c", "efdd380f18febe19"}
     old_anon_member = "cb26ebbe185aae17"
     with fixture_copy(tmp_path) as copy:
+        _seed_stage5_legacy_state(copy)
         rc = main(["scan", str(copy)])
         _assert_real_scan_exit(rc, copy)
         assessments = sorted((copy / ".vulnora" / "assessments").glob("*.json"),

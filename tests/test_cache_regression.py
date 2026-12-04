@@ -33,7 +33,9 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -51,6 +53,7 @@ from vulnora_cli.cache import (
     resolve_osv_cache_ttl_hours,
 )
 from vulnora_cli.discovery import discover
+from vulnora_cli.identity import identity_key_id, load_or_create_identity_key
 from vulnora_cli.scanners import (
     STATUS_FAILED,
     STATUS_OK,
@@ -134,23 +137,143 @@ def _history(copy: Path) -> dict:
     return history
 
 
+# --- Fresh-checkout self-containment helpers --------------------------------
+# The fixture copy inherits the source fixture's git-ignored
+# .vulnora/cache/ and .vulnora/assessments/ residue, which does not
+# exist on a fresh checkout. The three tests below build their own
+# state instead: _strip_inherited_state removes the residue first, and
+# _plant_expired_osv_entry / _plant_prior_assessment create the exact
+# state the test needs inside the copy's own tmp dir.
+
+def _strip_inherited_state(copy: Path) -> None:
+    """Remove the inherited .vulnora/cache/ and .vulnora/assessments/
+    residue from a fixture copy, so the test starts from the
+    fresh-checkout state. Only the copy (a tmp dir) is touched; the
+    source fixture is never modified."""
+    for name in ("cache", "assessments"):
+        shutil.rmtree(copy / ".vulnora" / name, ignore_errors=True)
+
+
+def _plant_expired_osv_entry(copy: Path) -> None:
+    """Store a real OSV cache entry under this scan's own key, then age
+    it past the 24 h TTL — the fresh-checkout replacement for the
+    fixture's expired inherited OSV entry. The entry is built with the
+    product's own Cache.store under the product's own key (computed
+    with the copy's identity key, exactly as the scan computes it); a
+    real scan never stores one here because OSV is unavailable on
+    this VM, so only its creation timestamp is backdated, the way a
+    genuinely old entry would read. A later scan must report
+    osv-scanner ``invalidated``, never a hit and never a miss."""
+    key_bytes, _warnings = load_or_create_identity_key(copy)
+    cache = Cache(copy)
+    keys = build_cache_keys(copy, RULES, discover(copy), cache,
+                            identity_key_id=identity_key_id(key_bytes))
+    osv_key = keys["osv-scanner"]
+    assert osv_key is not None
+    assert cache.store(osv_key,
+                       ScannerResult(findings=[], status=STATUS_OK))
+    entry_path = cache._entry_path(osv_key)
+    entry = json.loads(entry_path.read_text())
+    aged = datetime.now(timezone.utc) - timedelta(hours=25)
+    entry["_cache_created_epoch"] = aged.timestamp()
+    entry["created_at"] = aged.isoformat()
+    entry_path.write_text(json.dumps(entry, sort_keys=True))
+
+
+# Synthetic prior-assessment entries (test-constructed, in the copy's
+# own tmp dir): one OSV-sourced finding later scans can never observe
+# through OSV, and one Trivy-only finding a full ok scan may resolve.
+# Ids are 16-hex and collide with no live finding.
+_STALE_OSV_ID = "f00d000000000001"
+_STALE_TRIVY_ID = "f00d000000000002"
+
+
+def _plant_prior_assessment(copy: Path) -> None:
+    """Write a minimal prior assessment into the copy's own
+    .vulnora/assessments/ — the fresh-checkout replacement for the
+    stale pile the fixture's inherited assessments used to backfill.
+    The entries carry explicit ``sources`` (verbatim per
+    reconstruct_sources) and a pre-Phase-7-era created_at; nothing
+    else in the assessment is load-bearing for the backfill."""
+    adir = copy / ".vulnora" / "assessments"
+    adir.mkdir(parents=True, exist_ok=True)
+    assessment = {
+        "id": "f00df00df00d",
+        "project_id": "synthetic-prior-assessment",
+        "created_at": "2026-12-01T06:39:24.399781+00:00",
+        "target": str(copy),
+        "scanner_status": {
+            "gitleaks": "ok", "semgrep": "ok", "trivy": "ok",
+            "osv-scanner": "ok", "vulnora-check": "ok"},
+        "incomplete_scanners": [],
+        "findings": [
+            {
+                "id": _STALE_OSV_ID,
+                "source_scanner": "osv-scanner",
+                "sources": ["osv-scanner"],
+                "rule_id": "CVE-2020-00001",
+                "asset": "package-lock.json",
+                "severity": "high",
+                "title": "Synthetic stale OSV finding (test-constructed)",
+                "disposition": "open",
+                "status": "open",
+            },
+            {
+                "id": _STALE_TRIVY_ID,
+                "source_scanner": "trivy",
+                "sources": ["trivy"],
+                "rule_id": "CVE-2020-00002",
+                "asset": "package-lock.json",
+                "severity": "medium",
+                "title": "Synthetic stale Trivy finding (test-constructed)",
+                "disposition": "open",
+                "status": "open",
+            },
+        ],
+        "resolved": [],
+    }
+    (adir / "synthetic-prior-assessment.json").write_text(
+        json.dumps(assessment, sort_keys=True))
+
+
 # --- §6.1: cold vs warm vs --no-cache ---------------------------------------
 
 def test_cold_warm_no_cache_equivalence(tmp_path, monkeypatch):
     """Cold (--no-cache), warm (cache populated) and a second --no-cache
     run of the same fixture copy produce identical substantive findings
     AND identical risk content. Warm == --no-cache is the cache
-    correctness bar: the cache must never change what a scan reports."""
+    correctness bar: the cache must never change what a scan reports.
+
+    Fresh-checkout note: the copy's inherited .vulnora/cache/ is
+    stripped first, so the warm run's hits come from THIS test's own
+    populating scan (B), not from residue; the expired OSV entry the
+    original relied on is planted by the test itself
+    (_plant_expired_osv_entry)."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     monkeypatch.setenv("VULNORA_REGISTRY_CHECK", "0")
     with fixture_copy(tmp_path) as copy:
+        _strip_inherited_state(copy)
         # A: true cold — --no-cache disables reads AND writes.
         rc = main_mod.main(["scan", str(copy), "--no-cache"])
         _assert_real_scan_exit(rc, copy)
         cold = _latest_assessment(copy)
         assert cold["cache"]["disabled"] is True
         assert cold["summary"]["total"] == 51
-        # B: warm — populates the cache from the real scanners.
+        # The expired OSV entry the warm runs must invalidate (the
+        # fixture's own expired entry is gone with the strip).
+        _plant_expired_osv_entry(copy)
+        # B: populating scan — fills the cache from the real scanners.
+        # Every ok scanner misses (nothing cached yet); OSV's planted
+        # entry is already past its TTL, so it invalidates.
+        rc = main_mod.main(["scan", str(copy)])
+        _assert_real_scan_exit(rc, copy)
+        populate = _latest_assessment(copy)
+        assert populate["cache"]["disabled"] is False
+        assert sorted(populate["cache"]["miss"]) == [
+            "gitleaks", "semgrep", "trivy", "vulnora-check"]
+        assert populate["cache"]["invalidated"] == ["osv-scanner"]
+        assert populate["summary"]["total"] == 51
+        # C: warm — the cache B populated now serves hits.
         rc = main_mod.main(["scan", str(copy)])
         _assert_real_scan_exit(rc, copy)
         warm = _latest_assessment(copy)
@@ -159,15 +282,16 @@ def test_cold_warm_no_cache_equivalence(tmp_path, monkeypatch):
             "gitleaks", "semgrep", "trivy", "vulnora-check"]
         assert warm["cache"]["invalidated"] == ["osv-scanner"]
         assert warm["summary"]["total"] == 51
-        # C: cold again — must agree with both previous runs.
+        # D: cold again — must agree with every previous run.
         rc = main_mod.main(["scan", str(copy), "--no-cache"])
         _assert_real_scan_exit(rc, copy)
         cold2 = _latest_assessment(copy)
         assert cold2["cache"]["disabled"] is True
         assert cold2["summary"]["total"] == 51
-        assert _substantive_findings(cold) == _substantive_findings(warm) \
-            == _substantive_findings(cold2)
+        assert _substantive_findings(cold) == _substantive_findings(populate) \
+            == _substantive_findings(warm) == _substantive_findings(cold2)
         assert cold["summary"]["by_risk_band"] == \
+            populate["summary"]["by_risk_band"] == \
             warm["summary"]["by_risk_band"] == \
             cold2["summary"]["by_risk_band"] == {
                 "critical": 8, "high": 17, "medium": 22, "low": 4,
@@ -185,7 +309,7 @@ def test_cache_info_and_clear_cache(tmp_path, monkeypatch, capsys):
         capsys.readouterr()
         assert main_mod.main(["scan", str(copy), "--cache-info"]) == 0
         info = capsys.readouterr().out
-        assert "Format version: 3" in info
+        assert "Format version: 4" in info
         assert "Entries:" in info
         assert "gitleaks" in info and "trivy" in info
         capsys.readouterr()
@@ -207,14 +331,32 @@ def test_cache_invalidation_on_tree_change(tmp_path, monkeypatch):
     runs scoped over the changed file (never cached). The Semgrep-only
     finding outside the scope becomes a coverage gap — history keeps it
     ``existing``, it is NOT resolved — and a following no-change run
-    (full Semgrep) re-observes it as ``existing`` with all 51 live."""
+    (full Semgrep) re-observes it as ``existing`` with all 51 live.
+
+    Fresh-checkout note: the copy's inherited .vulnora/cache/ is
+    stripped first, so the entries the tree change invalidates are
+    this test's own first scan's; the expired OSV entry is planted by
+    the test itself (_plant_expired_osv_entry) — a real scan never
+    stores one here because OSV is unavailable on this VM."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     monkeypatch.setenv("VULNORA_REGISTRY_CHECK", "0")
     with fixture_copy(tmp_path) as copy:
+        _strip_inherited_state(copy)
         rc = main_mod.main(["scan", str(copy)])
         _assert_real_scan_exit(rc, copy)
         base = _latest_assessment(copy)
         assert base["summary"]["total"] == 51
+        _plant_expired_osv_entry(copy)
+        # Second no-change scan: a first scan marks every finding
+        # ``new`` in history, so without this the scoped run below
+        # would leave the Semgrep-only record ``new`` — the original
+        # asserted ``existing`` because its history was backfilled
+        # (backfill starts every record as ``existing``). This scan
+        # establishes the ``existing`` state on the test's own
+        # history instead of borrowing it from residue.
+        rc = main_mod.main(["scan", str(copy)])
+        _assert_real_scan_exit(rc, copy)
+        assert _latest_assessment(copy)["summary"]["total"] == 51
         (copy / "lib" / "supabase-client.ts").write_text(
             (copy / "lib" / "supabase-client.ts").read_text()
             + "\n// phase-10 cache probe comment\n")
@@ -391,7 +533,7 @@ def test_cache_never_stores_unsuccessful_results(tmp_path, monkeypatch):
 def test_cache_format_version_mismatch_invalidates(tmp_path, monkeypatch):
     """An entry written with a stale format version is invalidated at
     lookup, never trusted: the format version is validated before the
-    findings are re-validated, so a v2 entry cannot be read as v3."""
+    findings are re-validated, so a v2 entry cannot be read as v4."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
         cache = Cache(copy)
@@ -401,12 +543,12 @@ def test_cache_format_version_mismatch_invalidates(tmp_path, monkeypatch):
         assert cache.lookup(key).status == "hit"
         entry_path = cache._entry_path(key)
         entry = json.loads(entry_path.read_text())
-        assert entry["format_version"] == CACHE_FORMAT_VERSION == 3
+        assert entry["format_version"] == CACHE_FORMAT_VERSION == 4
         entry["format_version"] = 2
         entry_path.write_text(json.dumps(entry))
         lookup = cache.lookup(key)
         assert lookup.status == "invalidated", lookup
-        assert "format version 2 != 3" in lookup.reason, lookup.reason
+        assert "format version 2 != 4" in lookup.reason, lookup.reason
 
 
 # --- §6.3: OSV TTL ------------------------------------------------------------
@@ -414,13 +556,15 @@ def test_cache_format_version_mismatch_invalidates(tmp_path, monkeypatch):
 def test_osv_cache_ttl(tmp_path, monkeypatch):
     """OSV entries are TTL-bound (default 24 h, configurable via
     VULNORA_OSV_CACHE_TTL_HOURS); a stale entry is invalidated at
-    lookup, never reused. Live half: on THIS VM the fixture's OSV
-    entry is past its TTL *and* the offline DBs cannot be provisioned
-    (the DB host returns 403), so every real scan reports OSV
-    ``invalidated`` and the scanner ``unavailable`` — the scan is
+    lookup, never reused. Live half: the test stores its own fresh OSV
+    entry, then a real scan invalidates it — the offline DBs cannot be
+    provisioned (the DB host returns 403), so every real scan reports
+    OSV ``invalidated`` and the scanner ``unavailable`` — the scan is
     partial with OSV the sole incomplete scanner, and the finding
-    totals are unaffected. A host with provisioned DBs would refresh
-    the entry and scan complete; that path cannot be verified here."""
+    totals are unaffected. The copy's inherited cache is stripped
+    first, so the only entries the scan can invalidate are the test's
+    own. A host with provisioned DBs would refresh the entry and scan
+    complete; that path cannot be verified here."""
     assert resolve_osv_cache_ttl_hours() == 24.0
     monkeypatch.setenv("VULNORA_OSV_CACHE_TTL_HOURS", "48")
     assert resolve_osv_cache_ttl_hours() == 48.0
@@ -428,6 +572,7 @@ def test_osv_cache_ttl(tmp_path, monkeypatch):
 
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
+        _strip_inherited_state(copy)
         # TTL 0: even a just-stored OSV entry is immediately stale.
         cache0 = Cache(copy, osv_ttl_hours=0)
         keys0 = build_cache_keys(copy, RULES, discover(copy), cache0)
@@ -540,9 +685,17 @@ def test_partial_coverage_never_resolves_unobserved(tmp_path, monkeypatch):
     records touching an incomplete scanner. No record with OSV in its
     sources is ever marked resolved by a scan that could not observe
     it — the D6 partial-coverage guarantee, checked against history
-    rather than a fixed count (the pile evolves as scans accumulate)."""
+    rather than a fixed count (the pile evolves as scans accumulate).
+
+    Fresh-checkout note: the copy's inherited .vulnora/assessments/
+    are stripped first, so the stale pile is this test's own
+    (_plant_prior_assessment): one OSV-sourced record that must land
+    in coverage_gap, and one Trivy-only record that a full ok scan
+    may resolve. The reconciliation assertions are unchanged."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
+        _strip_inherited_state(copy)
+        _plant_prior_assessment(copy)
         rc = main_mod.main(["scan", str(copy)])
         _assert_real_scan_exit(rc, copy)
         h1 = _history(copy)

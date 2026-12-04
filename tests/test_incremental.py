@@ -440,6 +440,67 @@ def test_warm_scan_all_existing_first_seen_preserved(tmp_path, monkeypatch):
                 assert h2["findings"][fid]["first_seen"] == seen
 
 
+# --- Constructed prior state (PR #10 round 4) -------------------------------
+# test_delete_secret_file_resolves_its_findings used to rely on the
+# git-ignored residue the source fixture accumulates on a dev VM: the
+# inherited snapshots contained the Semgrep service-role member
+# b479de10d5e4965c as a STANDALONE finding, so backfill already had its
+# history record and the member read `existing` when it survived the
+# .env.local deletion as a standalone finding. A scan only ever
+# observes that member as a canonical MEMBER, which creates no
+# standalone history record — so on a fresh checkout (no residue) the
+# member reads `new` on the second scan instead. The seeder below
+# constructs that one standalone record from the committed golden
+# assessment, in the copy's own assessments/; nothing else is needed.
+# (The 003 client member 05059aa80e1ae932 stays `new` on purpose: its
+# scan-1 id is the old line-None id, which is not in history under the
+# new id — see the test docstring.)
+
+_GOLDEN_ASSESSMENT = REPO / "tests" / "fixtures" / "stored-vulnerable-assessment.json"
+
+# Finding key set of the Nov 29 legacy snapshots: pre-Stage-5 entries
+# carry no canonical_id, merged_from, lifecycle or disposition fields.
+_LEGACY_FINDING_KEYS = frozenset({
+    "asset", "category", "confidence", "cve", "cvss_score",
+    "cvss_source", "cwe", "description", "evidence", "first_seen",
+    "fixed_version", "id", "impact", "installed_version", "last_seen",
+    "nvd_score", "owasp", "package", "provenance", "remediation",
+    "rule_id", "severity", "source_scanner", "status", "title",
+})
+
+
+def _seed_semgrep_member_standalone(copy: Path) -> None:
+    """Clear any inherited assessments from the copy, then write one
+    legacy snapshot holding the Semgrep service-role member
+    b479de10d5e4965c as a standalone finding (taken from the golden
+    file's merged_from, re-shaped to the legacy format), so backfill
+    creates its standalone history record before the first scan."""
+    golden = json.loads(_GOLDEN_ASSESSMENT.read_text())
+    member = next(
+        m for f in golden["findings"] for m in f.get("merged_from") or []
+        if m["id"] == "b479de10d5e4965c")
+    adir = copy / ".vulnora" / "assessments"
+    shutil.rmtree(adir, ignore_errors=True)
+    adir.mkdir(parents=True)
+    created = "2026-11-29T18:23:25.586031+00:00"
+    entry = {k: v for k, v in member.items() if k in _LEGACY_FINDING_KEYS}
+    entry["first_seen"] = created
+    entry["last_seen"] = created
+    legacy = {
+        "id": "ddef8612d703", "project": str(copy),
+        "project_name": copy.name, "target": str(copy),
+        "created_at": created, "discovery": {"root": str(copy)},
+        "scanner_status": {s: "ok" for s in
+                           ("gitleaks", "semgrep", "trivy", "osv-scanner",
+                            "vulnora-check")},
+        "findings": [entry],
+        "summary": {"total": 1,
+                    "by_severity": {entry["severity"]: 1},
+                    "by_scanner": {entry["source_scanner"]: 1}},
+    }
+    (adir / "ddef8612d703.json").write_text(json.dumps(legacy))
+
+
 def test_delete_secret_file_resolves_its_findings(tmp_path, monkeypatch):
     """Deleting .env.local from a COPY of the fixture resolves the
     anon canonical secret finding (both its members lived in
@@ -454,9 +515,16 @@ def test_delete_secret_file_resolves_its_findings(tmp_path, monkeypatch):
     resolved-with-coverage, and its lib members are still observed,
     so its record survives with member_coverage recording the env
     members "resolved" and the lib members "observed". So the total
-    stays 51: -2 canonicals +2 survivors — not 54 - len(env_ids)."""
+    stays 51: -2 canonicals +2 survivors — not 54 - len(env_ids).
+
+    Fresh-checkout note: the Semgrep member's standalone history
+    record is constructed by the test itself
+    (_seed_semgrep_member_standalone) — a scan only observes that
+    member inside the canonical, which creates no standalone record,
+    so without the seed it would read `new` instead of `existing`."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
+        _seed_semgrep_member_standalone(copy)
         _assert_real_scan_exit(main_mod.main(["scan", str(copy)]), copy)
         data1 = _latest_assessment(copy)
         env_ids = {f["id"] for f in data1["findings"] if f["asset"] == ".env.local"}
