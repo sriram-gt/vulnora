@@ -1245,6 +1245,34 @@ def run_gitleaks(root: Path, tmpdir: Path | None = None,
                          report_bytes=att.report_bytes, retries=retries)
 
 
+def _normalize_semgrep_check_id(check_id: str) -> str:
+    """Normalize a Semgrep check_id to the repo-relative ``rules.<rule-id>`` form.
+
+    Semgrep builds check_id from the --config path, relativized against
+    its own cwd when the config dir sits under it, otherwise the full
+    absolute path dot-joined — so the same rule reports as
+    ``rules.vulnora-...`` when invoked from the repo root but as
+    ``home.hatch.workspace.vulnora.rules.vulnora-...`` from anywhere
+    else. Vulnora passes an absolute RULES_DIR and never sets the
+    scanner's cwd, so without this the finding id (sha256 of
+    rule_id|asset|line) depends on where the user invoked the scan
+    from — a real determinism bug, not just a CI artifact: real users
+    always invoke ``vulnora scan`` from their own repo, never from the
+    install root.
+
+    Vulnora rule ids contain no dots, so the rule id is always the
+    last dot-segment; ``rules.`` + that segment reproduces the pinned
+    form exactly (and changes no pinned member id). A check_id already
+    in that form is a no-op; a bare rule id gets the ``rules.`` prefix;
+    an empty check_id is returned unchanged.
+    """
+    if not check_id:
+        return check_id
+    if check_id.startswith("rules."):
+        return check_id
+    return f"rules.{check_id.rsplit('.', 1)[-1]}"
+
+
 @_sandboxed_runner
 def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
                 deadline: float | None = None,
@@ -1295,6 +1323,32 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
             if err is not None:
                 return _Attempt(error=err, stderr=se, returncode=rc)
             data, verr, size = _validate_report(out, "semgrep")
+            if verr is None:
+                # FAIL-CLOSED (Phase 10 §5/§7): Semgrep writes a
+                # structurally valid report even when the run itself
+                # failed — e.g. exit 7 with a missing/invalid --config
+                # yields "results": [] and "errors" naming the missing
+                # config, with nothing scanned. _classify_returncode
+                # treats positive exit codes as the scanner's own
+                # business, so without this check that run reads as a
+                # clean ok run with 0 findings. A non-empty errors
+                # array means the run did not complete: record it as
+                # invalid_output (never ok), preserving the report's
+                # own error messages in the detail. A genuine clean
+                # run has an empty errors array and is unaffected.
+                errors = data.get("errors") if isinstance(data, dict) else None
+                if isinstance(errors, list) and errors:
+                    messages = []
+                    for entry in errors[:3]:
+                        msg = (entry.get("message") if isinstance(entry, dict)
+                               else str(entry))
+                        if msg:
+                            messages.append(redact_text(str(msg))[:200])
+                    detail = ("semgrep reported errors: " +
+                              ("; ".join(messages) if messages
+                               else "see semgrep report errors array"))
+                    return _Attempt(data=data, error=detail, stderr=se,
+                                    report_bytes=size, returncode=rc)
             return _Attempt(data=data, error=verr, stderr=se,
                             report_bytes=size, returncode=rc)
 
@@ -1312,11 +1366,17 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
             continue
         extra = res.get("extra", {})
         meta = extra.get("metadata", {})
+        # PR #10 round 4: normalize the check_id BEFORE it is stored
+        # anywhere — rule_id, evidence scanner_rule_id and the
+        # canonical rule all derive from it, and contributing_rule_ids
+        # are built from member rule_ids at merge time, so normalizing
+        # here normalizes all three together.
+        check_id = _normalize_semgrep_check_id(str(res.get("check_id", "")))
         # A service-role key bypasses RLS entirely: align with the
         # Vulnora-check for the same secret (critical), not the generic
         # ERROR->high mapping. Other ERROR rules stay high.
         sev = sev_map.get(extra.get("severity", "WARNING"), Severity.medium)
-        if "service-role" in str(res.get("check_id", "")):
+        if "service-role" in check_id:
             sev = Severity.critical
         # Phase 5 Stage 2 (PD-11): a service-role finding sees only a
         # key *name* in code, never a value — resolve the name via the
@@ -1324,28 +1384,28 @@ def run_semgrep(root: Path, rules_dir: Path, tmpdir: Path | None = None,
         # (no name, or ambiguous/absent definition) -> token None.
         token = None
         key_name = None
-        if "service-role" in str(res.get("check_id", "")) and identity_key is not None:
+        if "service-role" in check_id and identity_key is not None:
             excerpt_text = res.get("extra", {}).get("lines", "") or ""
             key_name = extract_env_var_name(excerpt_text)
             if key_name:
                 token = resolve_env_credential(key_name, root, identity_key)
         findings.append(Finding.new(
-            title=extra.get("message", res.get("check_id", "Semgrep finding"))[:200],
-            description=extra.get("message", "") or res.get("check_id", ""),
+            title=extra.get("message", check_id or "Semgrep finding")[:200],
+            description=extra.get("message", "") or check_id,
             category=meta.get("category", "sast"),
             severity=sev,
             confidence=Confidence.single_source,
             cwe=meta.get("cwe"), owasp=meta.get("owasp"),
             asset=rel, source_scanner="semgrep",
-            rule_id=res.get("check_id", ""),
+            rule_id=check_id,
             evidence=[Evidence(file=rel, line=res.get("start", {}).get("line"),
                                excerpt=redact_text(res.get("extra", {}).get("lines", "")[:300]),
-                               scanner_rule_id=res.get("check_id", ""))],
+                               scanner_rule_id=check_id)],
             impact=meta.get("impact", ""),
             remediation=meta.get("remediation", "Review the flagged code and apply the safer pattern described in the rule."),
             provenance=Provenance.deterministic,
             credential_token=token, key_name=key_name,
-            canonical_rule=canonical_rule_for("semgrep", res.get("check_id", ""))))
+            canonical_rule=canonical_rule_for("semgrep", check_id)))
     return ScannerResult(findings=findings, status=STATUS_OK,
                          duration_s=time.monotonic() - t0,
                          report_bytes=att.report_bytes, retries=retries,

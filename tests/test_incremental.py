@@ -46,6 +46,23 @@ def fixture_copy(tmp_path: Path):
         shutil.rmtree(copy, ignore_errors=True)
 
 
+def _assert_real_scan_exit(rc: int, copy: Path) -> None:
+    """A real CLI scan exits 0 when every scanner is ok, or 3 (partial)
+    when OSV is the only incomplete scanner. On this VM the OSV offline
+    DBs cannot be provisioned (the DB host returns 403 Forbidden), so a
+    live OSV run is unavailable and any scan whose OSV cache entry has
+    expired (24 h TTL) is partial — the finding totals the tests assert
+    are unaffected. Anything else is a real failure."""
+    if rc == 0:
+        return
+    assert rc == 3, rc
+    adir = copy / ".vulnora" / "assessments"
+    data = json.loads(sorted(adir.glob("*.json"),
+                             key=lambda p: p.stat().st_mtime)[-1].read_text())
+    assert data["incomplete_scanners"] == ["osv-scanner"], \
+        data.get("incomplete_scanners")
+
+
 def make_project(tmp_path: Path, name: str = "proj") -> Path:
     root = tmp_path / name
     (root / "app").mkdir(parents=True)
@@ -376,23 +393,39 @@ def test_warm_scan_all_existing_first_seen_preserved(tmp_path, monkeypatch):
     Phase 8 main (2014b4d) against the current fixture state.)"""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
-        assert main_mod.main(["scan", str(copy)]) == 0
+        _assert_real_scan_exit(main_mod.main(["scan", str(copy)]), copy)
         with history_mod.acquire_history_lock(copy):
             h1, _ = history_mod.load_history(copy)
         first_seen = {fid: rec["first_seen"] for fid, rec in h1["findings"].items()}
-        assert main_mod.main(["scan", str(copy)]) == 0
+        _assert_real_scan_exit(main_mod.main(["scan", str(copy)]), copy)
         data = _latest_assessment(copy)
         assert data["summary"]["total"] == 51
         ls = data["lifecycle_summary"]
         assert ls["new"] == 0 and ls["existing"] == 51
         live_ids = {f["id"] for f in data["findings"]}
-        expected_resolved = {
+        # Coverage-aware expectation (Phase 10): a stale record is
+        # resolved only when every scanner in its sources ran ok. On
+        # this VM OSV is unavailable, so the 41 stale records whose
+        # sources include osv-scanner are coverage gaps, not
+        # resolutions — a partial scan must never resolve findings it
+        # could not observe (D6). On a host with OSV available the
+        # incomplete set is empty and this reduces to the original
+        # expectation: all 54 stale records resolved, 0 gaps.
+        incomplete = set(data.get("incomplete_scanners") or [])
+        stale = {
             fid for fid, rec in h1["findings"].items()
             if fid not in live_ids
             and rec.get("lifecycle") != "resolved"
             and not rec.get("superseded_by")
         }
+        expected_resolved = {
+            fid for fid in stale
+            if not (set(h1["findings"][fid].get("sources") or [])
+                    & incomplete)
+        }
+        expected_gaps = stale - expected_resolved
         assert ls["resolved"] == len(expected_resolved)
+        assert ls["coverage_gap"] == len(expected_gaps)
         assert ls["reappeared"] == 0
         resolved_ids = {f["id"] for f in data.get("resolved", [])}
         assert resolved_ids == expected_resolved
@@ -405,6 +438,67 @@ def test_warm_scan_all_existing_first_seen_preserved(tmp_path, monkeypatch):
         for fid, seen in first_seen.items():
             if fid in {f["id"] for f in data["findings"]}:
                 assert h2["findings"][fid]["first_seen"] == seen
+
+
+# --- Constructed prior state (PR #10 round 4) -------------------------------
+# test_delete_secret_file_resolves_its_findings used to rely on the
+# git-ignored residue the source fixture accumulates on a dev VM: the
+# inherited snapshots contained the Semgrep service-role member
+# b479de10d5e4965c as a STANDALONE finding, so backfill already had its
+# history record and the member read `existing` when it survived the
+# .env.local deletion as a standalone finding. A scan only ever
+# observes that member as a canonical MEMBER, which creates no
+# standalone history record — so on a fresh checkout (no residue) the
+# member reads `new` on the second scan instead. The seeder below
+# constructs that one standalone record from the committed golden
+# assessment, in the copy's own assessments/; nothing else is needed.
+# (The 003 client member 05059aa80e1ae932 stays `new` on purpose: its
+# scan-1 id is the old line-None id, which is not in history under the
+# new id — see the test docstring.)
+
+_GOLDEN_ASSESSMENT = REPO / "tests" / "fixtures" / "stored-vulnerable-assessment.json"
+
+# Finding key set of the Nov 29 legacy snapshots: pre-Stage-5 entries
+# carry no canonical_id, merged_from, lifecycle or disposition fields.
+_LEGACY_FINDING_KEYS = frozenset({
+    "asset", "category", "confidence", "cve", "cvss_score",
+    "cvss_source", "cwe", "description", "evidence", "first_seen",
+    "fixed_version", "id", "impact", "installed_version", "last_seen",
+    "nvd_score", "owasp", "package", "provenance", "remediation",
+    "rule_id", "severity", "source_scanner", "status", "title",
+})
+
+
+def _seed_semgrep_member_standalone(copy: Path) -> None:
+    """Clear any inherited assessments from the copy, then write one
+    legacy snapshot holding the Semgrep service-role member
+    b479de10d5e4965c as a standalone finding (taken from the golden
+    file's merged_from, re-shaped to the legacy format), so backfill
+    creates its standalone history record before the first scan."""
+    golden = json.loads(_GOLDEN_ASSESSMENT.read_text())
+    member = next(
+        m for f in golden["findings"] for m in f.get("merged_from") or []
+        if m["id"] == "b479de10d5e4965c")
+    adir = copy / ".vulnora" / "assessments"
+    shutil.rmtree(adir, ignore_errors=True)
+    adir.mkdir(parents=True)
+    created = "2026-11-29T18:23:25.586031+00:00"
+    entry = {k: v for k, v in member.items() if k in _LEGACY_FINDING_KEYS}
+    entry["first_seen"] = created
+    entry["last_seen"] = created
+    legacy = {
+        "id": "ddef8612d703", "project": str(copy),
+        "project_name": copy.name, "target": str(copy),
+        "created_at": created, "discovery": {"root": str(copy)},
+        "scanner_status": {s: "ok" for s in
+                           ("gitleaks", "semgrep", "trivy", "osv-scanner",
+                            "vulnora-check")},
+        "findings": [entry],
+        "summary": {"total": 1,
+                    "by_severity": {entry["severity"]: 1},
+                    "by_scanner": {entry["source_scanner"]: 1}},
+    }
+    (adir / "ddef8612d703.json").write_text(json.dumps(legacy))
 
 
 def test_delete_secret_file_resolves_its_findings(tmp_path, monkeypatch):
@@ -421,10 +515,17 @@ def test_delete_secret_file_resolves_its_findings(tmp_path, monkeypatch):
     resolved-with-coverage, and its lib members are still observed,
     so its record survives with member_coverage recording the env
     members "resolved" and the lib members "observed". So the total
-    stays 51: -2 canonicals +2 survivors — not 54 - len(env_ids)."""
+    stays 51: -2 canonicals +2 survivors — not 54 - len(env_ids).
+
+    Fresh-checkout note: the Semgrep member's standalone history
+    record is constructed by the test itself
+    (_seed_semgrep_member_standalone) — a scan only observes that
+    member inside the canonical, which creates no standalone record,
+    so without the seed it would read `new` instead of `existing`."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
     with fixture_copy(tmp_path) as copy:
-        assert main_mod.main(["scan", str(copy)]) == 0
+        _seed_semgrep_member_standalone(copy)
+        _assert_real_scan_exit(main_mod.main(["scan", str(copy)]), copy)
         data1 = _latest_assessment(copy)
         env_ids = {f["id"] for f in data1["findings"] if f["asset"] == ".env.local"}
         assert len(env_ids) == 2  # the two canonical secret findings
@@ -432,7 +533,7 @@ def test_delete_secret_file_resolves_its_findings(tmp_path, monkeypatch):
         anon_canon = "4cb89a29aea32ec6"
         assert env_ids == {service_canon, anon_canon}
         (copy / ".env.local").unlink()
-        assert main_mod.main(["scan", str(copy)]) == 0
+        _assert_real_scan_exit(main_mod.main(["scan", str(copy)]), copy)
         data2 = _latest_assessment(copy)
         assert data2["summary"]["total"] == 51  # -2 canonicals, +2 survivors
         resolved_ids = {f["id"] for f in data2.get("resolved", [])}

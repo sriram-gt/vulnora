@@ -198,7 +198,7 @@ export function reachabilityFor(f: Finding): { applicability: string; reachabili
   return {
     applicability: inAppCode ? "Application applicability: evidenced in scanned code." : "Application applicability: evidenced by scanner output.",
     reachability: inAppCode
-      ? "Reachability: code path present in source; exploitability not proven (no dynamic test in this prototype)."
+      ? "Reachability: code path present in source; exploitability not proven (no dynamic testing is performed)."
       : "Reachability: unproven — no call-graph or runtime evidence.",
     reachabilityShort: inAppCode ? "Code evidenced" : "Unproven",
   };

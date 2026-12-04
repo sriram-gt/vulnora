@@ -42,7 +42,6 @@ export default function AppHeader({ onLogout }: { onLogout?: () => void }) {
         <Link to="/" className="vn-wordmark" onClick={() => setOpen(false)} aria-label="Vulnora — Overview">
           <LogoMark />
           <span className="vn-wordmark-text">VULNORA</span>
-          <span className="font-mono text-xs font-normal text-ink-muted">prototype</span>
         </Link>
         <nav className="hidden items-center gap-x-1 md:flex" aria-label="Main">
           {NAV.map((item) => (

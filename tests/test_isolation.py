@@ -28,8 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
 from vulnora_cli import scanners
 from vulnora_cli.sandbox import (
     Sandbox, SandboxStatus, probe_sandbox, reset_probe_cache,
-    sandbox_summary, trivy_db_present, unsafe_mode_enabled,
-    osv_offline_db_present,
+    sandbox_summary, semgrep_python_prefix, trivy_db_present,
+    unsafe_mode_enabled, osv_offline_db_present,
 )
 from vulnora_cli.scanners import (
     STATUS_OK, STATUS_UNAVAILABLE, _validate_report, run_all_scanners,
@@ -363,6 +363,49 @@ def test_sandboxed_semgrep_runs(fixture_copy):
         result = run_semgrep(project, RULES, tmpdir=project.parent)
     assert result.status == STATUS_OK, result.detail
     assert len(result.findings) == 2
+
+
+def _fake_python_prefix(tmp_path: Path, with_semgrep: bool) -> Path:
+    """A fake <prefix>/bin/{python, semgrep} tree (executable files)."""
+    prefix = tmp_path / "fake-python"
+    bindir = prefix / "bin"
+    bindir.mkdir(parents=True)
+    python = bindir / "python"
+    python.write_text("#!/bin/sh\nexec true \"$@\"\n")
+    python.chmod(0o755)
+    if with_semgrep:
+        semgrep = bindir / "semgrep"
+        semgrep.write_text("#!/bin/sh\nexec true \"$@\"\n")
+        semgrep.chmod(0o755)
+    return prefix
+
+
+def test_sandbox_binds_semgrep_python_prefix(tmp_path, monkeypatch):
+    """PR #10, second CI failure: on a GitHub runner semgrep lives in
+    the hostedtoolcache Python under /opt (hidden by HIDDEN_DIRS), not
+    in the repo .venv, so the sandbox must bind that environment's
+    install prefix or semgrep fails with 'No such file or directory'
+    inside the sandbox. The live proof is the runner's E2E job; this
+    test pins the argv construction with a fake prefix."""
+    prefix = _fake_python_prefix(tmp_path, with_semgrep=True)
+    monkeypatch.setattr(sys, "executable", str(prefix / "bin" / "python"))
+    assert semgrep_python_prefix() == prefix
+    project = tmp_path / "project"
+    project.mkdir()
+    sb = Sandbox.for_root(project)
+    argv, fds = sb._bwrap_argv(["true"], use_seccomp=False)
+    for fd in fds:
+        os.close(fd)
+    pairs = list(zip(argv, argv[1:]))
+    assert ("--ro-bind-try", str(prefix)) in pairs, argv
+
+
+def test_semgrep_python_prefix_none_when_semgrep_absent(tmp_path, monkeypatch):
+    """No semgrep next to the running interpreter: no prefix bind (the
+    sandbox must not guess a wider prefix)."""
+    prefix = _fake_python_prefix(tmp_path, with_semgrep=False)
+    monkeypatch.setattr(sys, "executable", str(prefix / "bin" / "python"))
+    assert semgrep_python_prefix() is None
 
 
 def test_sandboxed_trivy_runs_with_cached_db(fixture_copy):

@@ -16,8 +16,11 @@ function na(value: string | number | null | undefined): string {
   return value === null || value === undefined || value === "" ? "not available" : String(value);
 }
 
+/** Section heading: a hairline above it separates the sections —
+ * no card, no tinted panel. The rhythm is the same on every
+ * section of the page. */
 function SectionTitle({ children }: { children: React.ReactNode }) {
-  return <h2 className="vn-section-title !text-lg mt-8 mb-3 first:mt-0">{children}</h2>;
+  return <h2 className="vn-section-title !text-lg mt-8 pt-5 border-t border-line mb-3">{children}</h2>;
 }
 
 export default function FindingDetail() {
@@ -83,11 +86,16 @@ export default function FindingDetail() {
         </div>
       </header>
 
-      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-6 mt-6 items-start">
+      {/* Two columns on desktop (main + supporting column); one
+       * column on mobile, ordered title → risk → evidence →
+       * remediation: the aside uses display:contents below the lg
+       * breakpoint so its two panels become flex items of this
+       * container and take their mobile order explicitly. */}
+      <div className="flex flex-col gap-8 mt-6 lg:grid lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-6 items-start">
         {/* ---- Main column ---- */}
-        <div className="min-w-0 vn-anim-in">
+        <div className="min-w-0 order-2 lg:order-1 vn-anim-in">
           {(isCanonical || f.resolved_from || (f.merged_from?.length ?? 0) > 0) && (
-            <section className="vn-card text-sm" aria-label="Canonical finding">
+            <section className="border-t border-line pt-5 text-sm" aria-label="Canonical finding">
               <p className="font-semibold text-ink">Canonical finding</p>
               {f.canonical_id && <p className="text-ink-body mt-1">Canonical id: <code className="vn-code">{f.canonical_id}</code></p>}
               {f.resolved_from && (
@@ -109,24 +117,31 @@ export default function FindingDetail() {
             </section>
           )}
 
-          <div className="vn-banner-warn mt-4 text-sm">
-            <p className="font-semibold text-warn">How to read this finding</p>
-            <ul className="text-ink-body mt-2 space-y-1 list-disc list-inside">
-              <li><b>Dependency vulnerability:</b> {f.category === "dependency" ? "yes — the installed version is in the affected range." : "no — this is an application-code finding, not a dependency version."}</li>
-              <li><b>Application applicability:</b> {how.applicability}</li>
-              <li><b>Reachability:</b> {how.reachability}</li>
-              <li><b>Confidence:</b> {f.confidence} — confidence is about the evidence for the finding, not about exploitability.</li>
-            </ul>
-            <p className="text-ink-body mt-2">Severity is the vulnerability&rsquo;s severity (GHSA/CVSS where available), not proof it is exploitable in this application.</p>
+          {/* How to read this finding — plain text, not a coloured
+           * box. Applicability / reachability / confidence live in
+           * the risk assessment panel; repeating them here (the old
+           * box even printed "Application applicability:
+           * Applicability: …") added noise, not information. They
+           * are shown here only when there is no risk assessment
+           * to carry them (pre-Phase-7 records). */}
+          <div className="mt-5 text-sm">
+            <p className="text-ink-body">Severity is the vulnerability&rsquo;s severity (GHSA/CVSS where available), not proof it is exploitable in this application.</p>
             {f.category === "dependency" && (
-              <p className="font-semibold text-warn mt-2">This is a dependency vulnerability with unproven reachability — not a confirmed exploitable vulnerability in this application.</p>
+              <p className="text-ink-body mt-2">This is a dependency vulnerability with unproven reachability — not a confirmed exploitable vulnerability in this application.</p>
+            )}
+            {!f.risk && (
+              <>
+                <p className="text-ink-body mt-2">{how.applicability}</p>
+                <p className="text-ink-body mt-1">{how.reachability}</p>
+                <p className="text-ink-body mt-1">Confidence: {f.confidence} — confidence is about the evidence for the finding, not about exploitability.</p>
+              </>
             )}
           </div>
 
           <p className="text-ink-body mt-5 text-[0.9375rem] leading-relaxed">{f.description || "not available"}</p>
 
           <SectionTitle>Lifecycle &amp; disposition</SectionTitle>
-          <dl className="vn-dl grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm vn-card">
+          <dl className="vn-dl grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
             <div><dt>Lifecycle</dt><dd>{na(f.lifecycle)}</dd></div>
             <div><dt>Disposition</dt><dd>{na(f.disposition ?? f.status)}</dd></div>
             <div><dt>First seen</dt><dd>{na(f.first_seen)}</dd></div>
@@ -134,7 +149,7 @@ export default function FindingDetail() {
           </dl>
 
           <SectionTitle>Affected asset &amp; location</SectionTitle>
-          <dl className="vn-dl grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm vn-card">
+          <dl className="vn-dl grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
             <div><dt>Asset</dt><dd className="break-all">{na(f.asset)}</dd></div>
             <div><dt>Location</dt><dd className="break-all">{f.evidence.length > 0 ? f.evidence.map((e) => `${e.file}${e.line ? `:${e.line}` : ""}`).join(", ") : "not available"}</dd></div>
             <div><dt>Package</dt><dd>{f.package ? `${f.package}${f.installed_version ? ` ${f.installed_version}` : ""}` : "not available"}</dd></div>
@@ -142,11 +157,14 @@ export default function FindingDetail() {
           </dl>
 
           <SectionTitle>Scanner provenance</SectionTitle>
-          <dl className="vn-dl grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm vn-card">
+          <dl className="vn-dl grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
             <div><dt>Source scanner</dt><dd>{na(f.source_scanner)}</dd></div>
             <div><dt>Rule</dt><dd>{na(f.rule_id)}</dd></div>
             <div><dt>Provenance</dt><dd>{na(f.provenance)}</dd></div>
             <div><dt>Sources</dt><dd>{f.sources?.length ? f.sources.join(", ") : "not available"}</dd></div>
+            <div><dt>Category</dt><dd>{f.category}</dd></div>
+            <div><dt>CWE / CVE</dt><dd>{f.cwe ?? f.cve ?? "—"}</dd></div>
+            <div><dt>OWASP</dt><dd>{f.owasp ?? "—"}</dd></div>
             {f.severity_disagreement && (
               <div className="col-span-2"><dt>Severity by source</dt><dd>{Object.entries(f.severities_by_source ?? {}).map(([s, v]) => `${s}: ${v}`).join(" · ") || "not available"} — sources disagree; the row shows the canonical severity.</dd></div>
             )}
@@ -154,7 +172,7 @@ export default function FindingDetail() {
 
           <SectionTitle>CVSS provenance</SectionTitle>
           {f.cvss_score != null || f.cvss_vector || Object.keys(f.cvss_by_authority ?? {}).length > 0 ? (
-            <div className="vn-card text-sm space-y-1">
+            <div className="text-sm space-y-1">
               {Object.keys(f.cvss_by_authority ?? {}).length > 0 ? (
                 Object.entries(f.cvss_by_authority!).sort(([a], [b]) => a.localeCompare(b)).map(([auth, e]) => (
                   <p key={auth} className="text-ink-body">
@@ -175,15 +193,6 @@ export default function FindingDetail() {
             <p className="text-ink-muted text-sm">No CVSS score recorded for this finding.</p>
           )}
 
-          <dl className="vn-dl grid grid-cols-1 sm:grid-cols-2 gap-3 mt-8 text-sm vn-card">
-            <div><dt>Category</dt><dd>{f.category}</dd></div>
-            <div><dt>Source</dt><dd>{f.source_scanner} / {f.rule_id}</dd></div>
-            <div><dt>CWE / CVE</dt><dd>{f.cwe ?? f.cve ?? "—"}</dd></div>
-            <div><dt>OWASP</dt><dd>{f.owasp ?? "—"}</dd></div>
-            <div><dt>Asset</dt><dd className="break-all">{f.asset}</dd></div>
-            <div><dt>First / last seen</dt><dd>{f.first_seen} / {f.last_seen}</dd></div>
-          </dl>
-
           <SectionTitle>Evidence</SectionTitle>
           <EvidenceViewer evidence={f.evidence} />
 
@@ -191,8 +200,11 @@ export default function FindingDetail() {
           <p className="text-ink-body text-sm">{f.impact || "—"}</p>
         </div>
 
-        {/* ---- Secondary column: sticky on desktop ---- */}
-        <aside className="min-w-0 space-y-6 lg:sticky lg:top-24 self-start vn-anim-in">
+        {/* ---- Supporting column: sticky on desktop. On mobile
+         * this wrapper is display:contents, so the risk panel
+         * (order 1) reads right after the title and the
+         * remediation panel (order 3) after the main column. ---- */}
+        <aside className="contents lg:block lg:order-2 min-w-0 lg:sticky lg:top-24 lg:self-start lg:space-y-8 vn-anim-in">
           <RiskAssessmentPanel f={f} />
           <RemediationPanel
             f={f}

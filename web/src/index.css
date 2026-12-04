@@ -1,14 +1,21 @@
 @import "tailwindcss";
 
 /* ================================================================
- * VULNORA design system — complete visual redesign (Apple × Netflix).
+ * VULNORA design system — Phase 10 quality correction.
  *
- * A distinct product identity, not a restyled admin template:
- * cinematic dark environments, deliberate typography, spacious
- * composition, restrained colour. Every token below is the spec
- * §2 palette; contrast verified against the new surfaces
- * (see web/src/test/Accessibility.test.tsx — all text tokens
- * ≥ 4.5:1 on #050609 / #101725 / #141C2B).
+ * The Phase 8 redesign (Apple × Netflix) was functionally strong
+ * but read as a generic AI-generated dashboard: nested rounded
+ * cards, tinted panels behind ordinary text, decorative glows and
+ * gradients, uppercase micro-headings everywhere. This revision
+ * keeps the spec §2 palette, the typography scale and the
+ * severity/risk colour separation, and removes the decoration:
+ * flat #050609 background (no atmospheric glows), hairline
+ * separators instead of card nesting, plain text labels instead
+ * of uppercase micro-headings, colour only where it communicates
+ * meaning (severity, risk band, status). Containers survive only
+ * where they serve a function — the login form, a live scan job's
+ * stage list, a code excerpt. Everything else is type, spacing
+ * and a 1px line.
  *
  * Surfaces step #050609 → #090D16 → #101725 → #141C2B.
  * Severity keeps restrained warm hues (red/orange/amber/blue/grey).
@@ -96,13 +103,9 @@
 
   body {
     background-color: var(--color-void);
-    /* Atmospheric lighting (spec §2): very subtle radial blue and
-     * violet glows, fixed so long pages keep the same ambience.
-     * Alphas are low by design — readability first. */
-    background-image:
-      radial-gradient(1100px 520px at 75% -10%, rgb(66 185 255 / 0.07), transparent 60%),
-      radial-gradient(820px 480px at 8% -5%, rgb(146 112 255 / 0.05), transparent 55%);
-    background-attachment: fixed;
+    /* Flat void background. The Phase 8 atmospheric glows
+     * (radial blue/violet washes) were decoration, not
+     * information — removed in the Phase 10 quality correction. */
     color: var(--color-ink-body);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
@@ -164,13 +167,15 @@
   }
 
   /* --- Typography scale (spec §2). Desktop sizes; mobile scales
-   * down via clamp. Tracking is tight on display type, loose on
-   * eyebrows. --- */
+   * down via clamp. Tracking is tight on display type.
+   * The hero title was cut from the Phase 8 cinematic
+   * clamp(2.75rem, 5vw, 3.5rem): a dashboard is not a landing
+   * page, and the hero was crowding out the data. --- */
   .vn-hero-title {
-    font-size: clamp(2.75rem, 5vw, 3.5rem);
-    line-height: 1.05;
+    font-size: clamp(1.75rem, 3vw, 2.25rem);
+    line-height: 1.1;
     font-weight: 700;
-    letter-spacing: -0.03em;
+    letter-spacing: -0.02em;
     color: var(--color-ink);
   }
   .vn-page-title {
@@ -192,14 +197,6 @@
     line-height: 1.4;
     font-weight: 600;
     color: var(--color-ink);
-  }
-  .vn-eyebrow {
-    font-size: 0.6875rem;
-    line-height: 1rem;
-    font-weight: 600;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: var(--color-ink-muted);
   }
   .vn-lede {
     font-size: 0.9375rem;
@@ -323,30 +320,18 @@
     font-weight: 600;
   }
 
-  /* --- Hero: spacious, atmospheric, content-first. The glow is
-   * a faint radial wash behind the headline, never behind body
-   * copy at full strength. --- */
+  /* --- Hero: compact, content-first. The Phase 8 decorative
+   * glow (::before radial wash) is removed — the hero is a
+   * heading and a sentence, not a backdrop. --- */
   .vn-hero {
-    position: relative;
-    padding: 1.5rem 0 2.5rem;
-    /* Clip the decorative glow: the ::before extends past the
-     * hero's sides (negative insets), and without this the page
-     * measured 406px wide at a 390px viewport. */
-    overflow-x: clip;
-  }
-  .vn-hero::before {
-    content: "";
-    position: absolute;
-    inset: -6rem -2rem auto;
-    height: 22rem;
-    pointer-events: none;
-    background: radial-gradient(560px 260px at 30% 0%, rgb(66 185 255 / 0.1), transparent 70%);
-  }
-  .vn-hero > * {
-    position: relative;
+    padding: 0.5rem 0 1.5rem;
   }
 
-  /* --- Surfaces: layered, hairline borders, soft shadow. --- */
+  /* --- Surfaces: one functional container remains. .vn-card is
+   * for a form that needs a boundary (the login form) — it is
+   * no longer the default wrapper for every section of every
+   * page. Sections are separated by hairlines and spacing
+   * instead (see .vn-section below). --- */
   .vn-card {
     border: 1px solid var(--color-line);
     border-radius: var(--radius-card);
@@ -354,42 +339,26 @@
     padding: 1.25rem;
     box-shadow: var(--shadow-card);
   }
-  .vn-card-inset {
-    border: 1px solid var(--color-line);
-    border-radius: var(--radius-card);
-    background: var(--color-abyss);
-    padding: 0.75rem;
-  }
-  /* Elevated panel: one step above .vn-card, for the hero-adjacent
-   * posture block and the sticky risk panel. */
-  .vn-panel {
-    border: 1px solid var(--color-line);
-    border-radius: var(--radius-card);
-    background: var(--color-surface-2);
-    padding: 1.25rem;
-    box-shadow: var(--shadow-card);
+
+  /* --- Section: the replacement for card nesting. A flat block
+   * separated from its neighbour by a hairline above it — no
+   * fill, no radius, no shadow. --- */
+  .vn-section {
+    border-top: 1px solid var(--color-line);
+    padding-top: 1.5rem;
   }
 
   /* --- Banners: warning (amber) and danger (red). Wording is
-   * never changed by a redesign; only the surface is tokenised. --- */
+   * never changed by a redesign; only the surface is tokenised.
+   * A banner is a flat note with a 3px coloured left edge —
+   * the colour carries the meaning, not a tinted box. --- */
   .vn-banner-warn {
-    border: 1px solid rgb(180 83 9 / 0.5);
-    border-radius: var(--radius-card);
-    background: rgb(69 26 3 / 0.35);
-    padding: 1rem 1.25rem;
+    border-left: 3px solid var(--color-warn);
+    padding: 0.125rem 0 0.125rem 0.875rem;
   }
   .vn-banner-danger {
-    border: 1px solid rgb(127 29 29 / 0.6);
-    border-radius: var(--radius-card);
-    background: rgb(69 10 10 / 0.35);
-    padding: 1rem 1.25rem;
-  }
-  /* Risk panel: violet tint, distinct from severity surfaces. */
-  .vn-panel-risk {
-    border: 1px solid rgb(146 112 255 / 0.35);
-    border-radius: var(--radius-card);
-    background: rgb(146 112 255 / 0.08);
-    padding: 1.25rem;
+    border-left: 3px solid var(--color-danger);
+    padding: 0.125rem 0 0.125rem 0.875rem;
   }
 
   /* --- Buttons: primary = filled electric blue with near-black
@@ -480,20 +449,18 @@
     white-space: nowrap;
   }
 
-  /* --- Finding rows (spec §5): a hybrid list, not a default
-   * table. Each row is a composed block with a severity rail on
-   * the left, a hover wash, and a clear detail affordance. --- */
+  /* --- Finding rows: a flat list, not a stack of cards. Each
+   * row is separated from the next by a single hairline; the
+   * hover state is a faint wash, never a new background. The
+   * list container carries the closing hairline. --- */
   .vn-finding-row {
     display: block;
-    border: 1px solid var(--color-line);
-    border-radius: var(--radius-card);
-    background: var(--color-surface);
-    padding: 1rem 1.25rem;
-    transition: border-color 150ms ease, background-color 150ms ease;
+    border-top: 1px solid var(--color-line);
+    padding: 1rem 0;
+    transition: background-color 150ms ease;
   }
   .vn-finding-row:hover {
-    border-color: var(--color-line-strong);
-    background: var(--color-surface-2);
+    background: rgb(255 255 255 / 0.02);
   }
 
   /* --- Tables: kept for the pages that still present tabular
@@ -566,7 +533,8 @@
     transition: width 400ms ease;
   }
 
-  /* --- Stat: a large editorial number with a muted label. --- */
+  /* --- Stat: a large editorial number with a muted label.
+   * Labels are plain small text, not uppercase micro-headings. --- */
   .vn-stat-value {
     font-size: 2.25rem;
     line-height: 1.1;
@@ -575,22 +543,15 @@
     color: var(--color-ink);
     font-variant-numeric: tabular-nums;
   }
-  .vn-stat-label {
-    font-size: 0.75rem;
-    line-height: 1.35;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--color-ink-muted);
-  }
 
-  /* --- Definition lists used for finding metadata: term in
-   * muted small caps, value in body ink. --- */
+  /* --- Definition lists used for finding metadata: the term is
+   * a plain small label in muted ink — normal case, no
+   * letterspacing, no uppercase. Small-caps micro-labels were
+   * part of the generic-dashboard look; a metadata list reads
+   * as technical documentation, not a marketing page. --- */
   .vn-dl dt {
-    font-size: 0.75rem;
+    font-size: 0.8125rem;
     font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
     color: var(--color-ink-muted);
   }
   .vn-dl dd {
