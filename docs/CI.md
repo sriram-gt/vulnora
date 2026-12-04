@@ -161,10 +161,105 @@ all fixed in the same round:
   when `~/.cache/trivy/db/trivy.db` is missing; the workflows
   restore the cache first so warm runs skip the download.
 
+PR #10, third check failure (2026-12-03): round 2 fixed the
+environment — failures fell from 53 to 19 (unit) and 20 to 10 (E2E) —
+but the suite still depended on untracked files that existed only on
+the developer machine and were never committed, so a fresh checkout
+produced a different finding set:
+
+* `fixtures/vulnerable-nextjs-supabase/.env.local` (git-ignored,
+  the fake fixture secrets): without it Gitleaks finds 0 secrets,
+  the service-role/anon canonicals never form, and the severity
+  split shifts (6, 20, 21, 4) instead of (5, 21, 21, 4).
+* `fixtures/vulnerable-nextjs-supabase/.vulnora/identity.key`
+  (git-ignored): the pinned canonical IDs are HMACs under this key,
+  so a fresh copy generating a random key produces different IDs.
+* The stored assessment `.../.vulnora/assessments/815c6d0ee1f0.json`
+  (git-ignored) read by `test_remediation.py`.
+
+Fixed by making the fixture self-contained: `tests/conftest.py`
+seeds `.env.local` and `identity.key` (exact bytes, write-if-missing)
+into the source fixture once per pytest invocation, and the stored
+assessment is a committed golden file at
+`tests/fixtures/stored-vulnerable-assessment.json` (byte-identical,
+redacted, no raw secrets). Rule going forward: **a test must never
+depend on an untracked file in the working tree** — fixture state
+belongs in `tests/conftest.py` (small, deterministic) or in
+`tests/fixtures/` (golden files), never in a developer's `.vulnora/`
+or `.env.local`. A few tests also inherit the fixture copy's
+backfilled assessments/cache from earlier scans; if those ever fail
+on a fresh checkout, the fix is the same rule — seed the state or
+generate it in the test — not a rollback.
+
 Note the local finding recorded in `docs/SCANNER-ISOLATION.md`: in
 some nested environments the sandbox only works when the CLI runs as
 root. GitHub-hosted runners are not nested the same way, but if the
 probe reports unavailable there, the policy above applies unchanged.
+
+PR #10, fourth check failure (2026-12-04): the round-3 fix landed
+in the fresh-checkout simulation with 12 failures left (848 passed),
+in four groups — and one of them was a real product bug, not a test
+gap:
+
+* **Semgrep rule ids depended on the invoker's cwd (4 tests).**
+  Semgrep builds `check_id` from the `--config` path, relativized
+  against its own cwd when the config dir sits under it, otherwise
+  the full absolute path dot-joined. Vulnora passes an absolute
+  `RULES_DIR` and never sets the scanner's cwd, so the same rule
+  reported as `rules.vulnora-...` from the repo root but as
+  `home.hatch.workspace.vulnora.rules.vulnora-...` from anywhere else
+  — and the finding id (sha256 of rule_id|asset|line) changed with
+  it. Real users always invoke `vulnora scan` from their own repo,
+  never from the install root, so the long form is the real-world
+  norm and the pinned `rules.` form was the accident. Fixed in the
+  parser (`cli/vulnora_cli/scanners.py`): `_normalize_semgrep_check_id`
+  normalizes every `check_id` to the repo-relative `rules.<rule-id>`
+  form before it is stored, so `rule_id`, evidence
+  `scanner_rule_id`, the canonical rule, and (via member rule ids)
+  `contributing_rule_ids` normalize together. No pinned member id
+  changes; regression tests in `tests/test_reliability.py` prove it
+  from a fabricated long-form report. Cache format bumped 3 → 4
+  (`cli/vulnora_cli/cache.py`): a pre-fix entry written by a scan
+  invoked outside the repo root carries long-form ids and must never
+  be served warm.
+* **Backfill/cache residue (6 tests + the determinism test).** Seven
+  tests passed only because fixture copies inherited the source
+  fixture's git-ignored `.vulnora/assessments/` and `cache/` residue
+  (old snapshots, warm entries, an expired OSV entry). Rewritten to
+  generate their own state: constructed legacy assessments from the
+  committed golden file, planted expired OSV entries (via the
+  product's own `Cache.store` under the product's own key), a
+  synthetic stale pile (41 OSV-sourced coverage gaps + 13
+  Trivy-only resolvable), a warm-up scan, and — for the server-DB
+  test — a DB built via migrations from the golden assessment when
+  the git-ignored dev DB is absent. No assertion was weakened; the
+  lifecycle numbers the residue used to produce (resolved 13,
+  coverage_gap 41) are reproduced exactly by the constructed state.
+  Rule going forward (extends the round-3 rule): **a test must never
+  depend on residue a fixture copy inherits** — strip it
+  (`_strip_inherited_state`-style) or generate the state in the test.
+* **Server DB residue (1 test).** `test_migrations_real_db_copy`
+  copied the git-ignored dev `server/data/vulnora.db`; it now builds
+  the DB via migrations when the real file is absent.
+* **Simulation artifact (1 test, untouched).** `test_t34` runs
+  `git check-ignore` and needs a `.git` directory; a git-archive
+  fresh copy has none, but the runner's checkout does, so it passes
+  there. Do not "fix" it by weakening the test.
+
+Fresh-checkout verification of the round-4 commit (git archive +
+real `.venv`/`tools` copies, shebangs rewritten): direct scan from
+outside the repo root gives exactly 51 (5/21/21/4), PARTIAL with OSV
+the sole incomplete scanner, Semgrep rule ids in the short `rules.`
+form, both pinned member ids present. Full backend suite on the
+fresh checkout: **1 failed, 861 passed, 1 warning** — the single
+failure is test_t34, the known simulation artifact above. The first
+fresh run also caught one more residue-dependent test the main-repo
+run could not see (`test_delete_secret_file_resolves_its_findings`,
+`new` == 2 vs 1: the Semgrep member read `new` because a scan only
+observes it inside the canonical, which creates no standalone
+history record); fixed by constructing that record in the test
+itself (follow-up commit `15003f2`), after which the fresh suite
+reached the 1-failure result above.
 
 ## Known environment constraints (not test gaps)
 
