@@ -45,13 +45,21 @@ from .normalize import Finding
 from .privacy import redact_finding_dict, redact_text
 from .scanners import STATUS_OK, ScannerResult, resolve_tool
 
-CACHE_FORMAT_VERSION = 3  # Phase 7: Finding gained parse-time CVSS provenance
+CACHE_FORMAT_VERSION = 4  # Phase 7: Finding gained parse-time CVSS provenance
 # fields (cvss_vector / cvss_version / cvss_by_authority / cve_aliases /
 # cwes) that a stale v2 entry cannot recompute — a v2 entry served warm
 # would report "no CVSS vector" while a fresh parse reports one, so v2
 # entries are invalidated and re-parsed once. Risk itself needs no bump:
 # it is computed post-merge (Phase 6 precedent) and never enters the
 # cache, so warm and --no-cache scans agree on risk either way.
+# PR #10 round 4: Semgrep rule_ids are now normalized to the
+# repo-relative `rules.<rule-id>` form at parse time, so a stale v3
+# entry written by a scan invoked outside the repo root carries
+# cwd-dependent long-form ids (e.g.
+# `home.hatch.workspace.vulnora.rules.vulnora-...`) — serving it warm
+# would reintroduce the exact cwd-dependence the parser fix removes.
+# v3 entries are invalidated once; the next scan re-parses and stores
+# the normalized form.
 CACHE_DIRNAME = "cache"
 
 # OSV is network-backed: an unchanged lockfile does NOT mean the
