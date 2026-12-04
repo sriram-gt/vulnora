@@ -7,6 +7,7 @@ Maps to the freeze pass in VALIDATION.md:
 - Loopback-only binding (no 0.0.0.0 anywhere; serve has no --host option)
 No test uses a real secret.
 """
+import json
 import re
 import sys
 from pathlib import Path
@@ -175,3 +176,43 @@ def test_vite_binds_loopback_only():
     assert 'host: "127.0.0.1"' in src
     assert "0.0.0.0" not in src
 
+
+
+# --- 6. Fixture hermeticity (PR #10, round 3) ------------------------------
+# The backend suite must pass on a fresh checkout. Until round 3 it
+# silently depended on untracked files under the vulnerable fixture
+# (.env.local with the fake secrets, .vulnora/identity.key) that
+# existed only on the developer machine, so the runner's checkout
+# produced a different finding set. tests/conftest.py now seeds both
+# from exact constants, and the stored assessment the remediation
+# tests read is a committed golden file. These pins catch any drift
+# in that mechanism with a clear message instead of 19 downstream
+# failures.
+def test_fixture_env_local_seeded_with_pinned_secrets():
+    from conftest import FIXTURE_ENV_LOCAL
+
+    env = REPO / "fixtures" / "vulnerable-nextjs-supabase" / ".env.local"
+    assert env.is_file(), "conftest did not seed the fixture .env.local"
+    assert env.read_bytes() == FIXTURE_ENV_LOCAL.encode(), (
+        "fixture .env.local drifted from the pinned fake secrets; "
+        "the pinned canonical IDs depend on these exact values")
+
+
+def test_fixture_identity_key_seeded_with_pinned_key():
+    from conftest import FIXTURE_IDENTITY_KEY
+
+    key = (REPO / "fixtures" / "vulnerable-nextjs-supabase"
+           / ".vulnora" / "identity.key")
+    assert key.is_file(), "conftest did not seed the fixture identity key"
+    assert key.read_bytes() == FIXTURE_IDENTITY_KEY.encode()
+    assert (key.stat().st_mode & 0o777) == 0o600
+
+
+def test_stored_assessment_golden_file_is_pinned():
+    data = json.loads(
+        (REPO / "tests" / "fixtures"
+         / "stored-vulnerable-assessment.json").read_text())
+    assert len(data["findings"]) == 51
+    ids = {f["id"] for f in data["findings"]}
+    assert "814ff0f2385d19cd" in ids  # service-role canonical
+    assert "4cb89a29aea32ec6" in ids  # anon-key canonical
