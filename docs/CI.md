@@ -261,6 +261,54 @@ history record); fixed by constructing that record in the test
 itself (follow-up commit `15003f2`), after which the fresh suite
 reached the 1-failure result above.
 
+PR #10, fifth check failure (2026-12-06): the round-4 fix landed
+and the backend unit tests went green, but integration (180 failed
+of 299) and security (5 of its 7 failures) still failed — every API
+request returned an empty 500, including /api/health. The cause was
+not Vulnora code and not the sandbox:
+
+* **FastAPI 0.165.1 + opentelemetry-api 1.46.0 incompatibility.**
+  FastAPI 0.165.1's built-in telemetry (enabled by default) calls
+  `opentelemetry.logs.get_logger()` with three positional arguments,
+  but opentelemetry-api 1.46.0 accepts only `name` positionally (the
+  rest are keyword-only) → `TypeError: get_logger() takes 1
+  positional argument but 3 positional arguments` on EVERY request,
+  inside `FastAPI.__call__` before any route or middleware runs.
+  Reproduced locally with the runner's exact versions (fastapi
+  0.165.1 + otel 1.46.0); fastapi 0.165.2 returns 200 with the same
+  otel 1.46.0 (0.165.2 drops the get_logger call). The runner
+  installed 0.165.1 because the pin was open-ended
+  (`fastapi>=0.110`). Fixed by pinning `fastapi>=0.165.2` in BOTH
+  places the pin lives — `requirements.txt` and `pyproject.toml`
+  (the pin is duplicated; changing one without the other leaves the
+  other install path on the open floor). No opentelemetry pin.
+* **E2E timeout test assumed a 1 s Semgrep budget is slow enough.**
+  `test_failure_scanner_timeout_real` ran a cold Semgrep scan with
+  `--scan-timeout 1` and expected rc == 3; on the runner Semgrep
+  finishes in ~0.8 s, so rc == 0. The CLI floor is 1 s by design
+  (clamped to [1, MAX_SCAN_TIMEOUT]), so the budget is now driven
+  through the resolution seam (`resolve_scan_timeout` monkeypatched
+  to 0.2 s in the test) — four poll cycles of the 0.05 s drain loop,
+  4x below the fastest observed Semgrep runtime — while the CLI path
+  stays fully real and every timeout assertion is unchanged.
+* **Denied-path tests assumed ~/.ssh exists.** `~/.ssh` does not
+  exist on the GitHub runner (/home/runner/.ssh), so the "not a
+  directory" check fired before the denied-dir refusal in
+  `test_real_cli_scan_refuses_each_denied_directory`,
+  `test_home_ssh_denied`, and
+  `test_real_authenticated_scan_of_denied_path_is_400` (the last
+  passed for the wrong reason there — a 400 either way). All three
+  now use a fake home containing .ssh, patched via both Path.home
+  and $HOME, following
+  `test_scan_home_is_rejected_when_it_contains_denied_dirs`. The
+  product's denied-path check order is unchanged — test fix only.
+* **Docker-socket test asserted host state.**
+  `test_container_socket_invisible` asserted `/run/docker.sock`
+  does not exist on the host; it does exist on the GitHub runner
+  host. The host-side assertions are deleted; the
+  sandbox-invisibility loop (no socket visible inside the sandbox)
+  is the assertion and is unchanged.
+
 ## Known environment constraints (not test gaps)
 
 * **OSV offline DBs cannot be provisioned.** There is no checked-in
