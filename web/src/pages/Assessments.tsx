@@ -6,15 +6,17 @@ import PageHeader from "../components/PageHeader";
 import AssessmentTimeline from "../components/AssessmentTimeline";
 
 /** Assessment history (Phase 8 Milestone 2, extended Milestone 7,
- * restyled in the redesign §7). Every assessment the server knows
- * about, newest first, grouped by project identity so the same
- * project scanned repeatedly reads as a timeline, not a flat list.
- * Each timeline entry shows the overall status (completed /
- * PARTIAL with the failed scanners named), scanner coverage, risk
- * distribution, lifecycle counts (new/existing/resolved/reappeared/
- * coverage-gap) and remediation-state changes — all from GET
- * /api/assessments, real backend data only. A project with two or
- * more scans offers a comparison picker that links to /compare. */
+ * restyled in the Phase 10 quality correction). Every assessment
+ * the server knows about, newest first, grouped by project
+ * identity so the same project scanned repeatedly reads as a
+ * timeline, not a flat list. Each project group is a flat section
+ * separated by a hairline — not a card. Each timeline entry shows
+ * the overall status (completed / PARTIAL with the failed scanners
+ * named), scanner coverage, risk distribution, lifecycle counts
+ * (new/existing/resolved/reappeared/ coverage-gap) and
+ * remediation-state changes — all from GET /api/assessments, real
+ * backend data only. A project with two or more scans offers a
+ * comparison picker that links to /compare. */
 export default function Assessments() {
   const [items, setItems] = useState<AssessmentSummary[] | null>(null);
   const [error, setError] = useState("");
@@ -44,7 +46,6 @@ export default function Assessments() {
   return (
     <div className="vn-page">
       <PageHeader
-        eyebrow="History"
         title="Assessments"
         description="Every stored scan, newest first. Each entry is one scan of one project; re-scanning the same project adds a new entry — nothing is overwritten."
       />
@@ -57,12 +58,12 @@ export default function Assessments() {
           <p>Run a scan from the <Link to="/scans" className="vn-link">Scans page</Link>.</p>
         </EmptyState>
       ) : (
-        <div className="grid gap-6">
+        <div className="grid gap-10">
           {byProject.map(([key, list]) => {
             const name = list[0].project_name;
             const pick = comparePick[key] ?? { a: list[0]?.id ?? "", b: list[1]?.id ?? "" };
             return (
-              <section key={key} className="vn-card vn-anim-in" aria-label={`Assessments for ${name}`}>
+              <section key={key} className="vn-section vn-anim-in" aria-label={`Assessments for ${name}`}>
                 <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
                   <h2 className="vn-section-title !text-xl">{name}</h2>
                   <p className="text-sm text-ink-muted">

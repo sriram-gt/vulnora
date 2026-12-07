@@ -15,9 +15,9 @@ export function LoadingState({ label = "Loading…" }: { label?: string }) {
 
 export function EmptyState({ title, children }: { title: string; children?: React.ReactNode }) {
   return (
-    <div className="vn-card">
-      <p className="vn-card-title">{title}</p>
-      {children && <div className="mt-2 text-sm text-ink-muted">{children}</div>}
+    <div className="border-t border-line pt-4">
+      <p className="font-semibold text-ink">{title}</p>
+      {children && <div className="mt-1 text-sm text-ink-muted">{children}</div>}
     </div>
   );
 }

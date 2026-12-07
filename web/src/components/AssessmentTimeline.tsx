@@ -1,12 +1,14 @@
 import { Link } from "react-router-dom";
 import type { AssessmentSummary } from "../api";
 
-/** One assessment in a project's history timeline (redesign §7):
- * a composed entry carrying the same data the old history table
- * did — date, totals and severity breakdown, PARTIAL status naming
- * the failed scanners, scanner coverage, risk bands, lifecycle
- * counts and remediation changes — plus a View link. Grouping is
- * by project identity (project_id), never by name; that grouping
+/** One assessment in a project's history timeline (Phase 10
+ * quality correction): a flat entry carrying the same data the
+ * old history table did — date, totals and severity breakdown,
+ * PARTIAL status naming the failed scanners, scanner coverage,
+ * risk bands, lifecycle counts and remediation changes — plus a
+ * View link. The timeline rail (dot + vertical line) stays: it is
+ * the timeline's structure, not decoration. Grouping is by
+ * project identity (project_id), never by name; that grouping
  * lives in the Assessments page. */
 
 function coverage(a: AssessmentSummary): string {
@@ -39,7 +41,7 @@ export function AssessmentTimelineEntry({ a, latest }: { a: AssessmentSummary; l
         }`}
       />
       <span aria-hidden="true" className="absolute left-[4px] top-5 bottom-0 w-px bg-line" />
-      <div className="vn-finding-row !p-4">
+      <div>
         <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
           <p className="text-sm font-semibold text-ink">
             {new Date(a.created_at).toLocaleString()}

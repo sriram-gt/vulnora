@@ -45,7 +45,6 @@ export default function AssessmentDetail() {
     <div className="vn-page">
       <Link to="/assessments" className="vn-link text-sm">← Assessments</Link>
       <PageHeader
-        eyebrow="Assessment"
         title={a.project_name}
         description={
           <span className="break-all">
@@ -64,10 +63,10 @@ export default function AssessmentDetail() {
       <PartialBanner incompleteScanners={failed} context="this assessment" />
 
       {/* Posture strip: totals, severity + risk distributions, coverage */}
-      <section className="vn-panel mt-6 vn-anim-in" aria-label="Assessment posture">
+      <section className="mt-6 border-y border-line py-6 vn-anim-in" aria-label="Assessment posture">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           <div>
-            <p className="vn-stat-label">Findings</p>
+            <p className="text-sm text-ink-muted">Findings</p>
             <p className="vn-stat-value mt-1">{total}</p>
             <p className="text-sm text-ink-muted mt-2">
               Status: {failed.length > 0 ? <span className="text-warn">PARTIAL — {failed.join(", ")} incomplete</span> : "Completed"}
@@ -84,13 +83,13 @@ export default function AssessmentDetail() {
         </div>
       </section>
 
-      <section className="vn-card mt-6" aria-label="Scanner coverage">
+      <section className="vn-section mt-8" aria-label="Scanner coverage">
         <h2 className="vn-card-title mb-3">Scanner coverage</h2>
         <ScannerCoverage details={a.scanner_details} status={a.scanner_status} />
       </section>
 
       {hasLifecycle && (
-        <section className="vn-card mt-6 text-sm" aria-label="Finding lifecycle">
+        <section className="vn-section mt-8 text-sm" aria-label="Finding lifecycle">
           <p className="font-semibold text-ink">Finding lifecycle — this scan</p>
           <p className="text-ink-muted mt-1">New: {ls!.new} · Existing: {ls!.existing} · Resolved: {ls!.resolved} · Reappeared: {ls!.reappeared} · Coverage gap: {ls!.coverage_gap}</p>
           <p className="text-ink-muted mt-1">“Resolved” means the finding was seen before and this scan had coverage of its source and did not observe it. A finding absent under incomplete coverage is a coverage gap, not a resolution.</p>
@@ -98,7 +97,7 @@ export default function AssessmentDetail() {
       )}
 
       {remChanges.length > 0 && (
-        <section className="vn-card mt-6 text-sm" aria-label="Remediation changes">
+        <section className="vn-section mt-8 text-sm" aria-label="Remediation changes">
           <p className="font-semibold text-ink">Remediation-state changes in this assessment ({remChanges.length})</p>
           <ul className="mt-1">
             {remChanges.map((c, i) => (
@@ -129,10 +128,10 @@ export default function AssessmentDetail() {
       {findings.length === 0 ? (
         <p className="text-ink-muted mt-6">No findings match these filters.</p>
       ) : (
-        <ul className="mt-4 space-y-3">
+        <ul className="mt-4 border-b border-line">
           {findings.map((f) => (
             <li key={f.id}>
-              <Link to={`/assessments/${a.id}/findings/${f.id}`} className="vn-finding-row block no-underline">
+              <Link to={`/assessments/${a.id}/findings/${f.id}`} className="vn-finding-row block no-underline !py-4">
                 <span className="flex flex-wrap items-start gap-x-4 gap-y-2">
                   <span className="w-2 shrink-0 self-stretch rounded-full" aria-hidden="true" style={{ background: `var(--color-sev-${f.severity})` }} />
                   <span className="min-w-0 flex-1">

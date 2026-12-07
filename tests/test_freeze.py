@@ -7,6 +7,7 @@ Maps to the freeze pass in VALIDATION.md:
 - Loopback-only binding (no 0.0.0.0 anywhere; serve has no --host option)
 No test uses a real secret.
 """
+import json
 import re
 import sys
 from pathlib import Path
@@ -55,9 +56,25 @@ def test_all_three_criticals_say_reachability_unproven_and_not_confirmed():
 # --- 2/3. Reachability labelling in UI and reports ------------------------
 def test_finding_detail_labels_reachability():
     src = (REPO / "web" / "src" / "pages" / "FindingDetail.tsx").read_text()
-    assert "Reachability:" in src
+    # Phase 10 UI correction moved the risk-factor rendering out of
+    # FindingDetail.tsx into RiskAssessmentPanel.tsx: the label is now
+    # the panel's <dt>Reachability</dt> and the "Reachability: <status>"
+    # prefix returned by reachabilityFor() in api.ts (rendered by the
+    # page in the pre-Phase-7 fallback and by the panel). The label was
+    # NOT removed from the rendered page — only relocated by the
+    # refactor — so this test now asserts it where the page renders it,
+    # instead of grepping a file that no longer contains the literal.
+    # The explainer sentences are still asserted in FindingDetail.tsx.
+    # ("Dependency vulnerability" was the capital-D label of the removed
+    # "How to read" list; the page still states it in sentence form —
+    # "This is a dependency vulnerability with unproven reachability" —
+    # so the assertion follows the surviving wording, same substance.)
+    panel = (REPO / "web" / "src" / "components" / "RiskAssessmentPanel.tsx").read_text()
+    assert "Reachability" in panel
+    api = (REPO / "web" / "src" / "api.ts").read_text()
+    assert "Reachability:" in api
     assert "not a confirmed exploitable vulnerability" in src
-    assert "Dependency vulnerability" in src
+    assert "dependency vulnerability" in src
 
 
 def test_assessment_detail_has_reachability_column_and_explainer():
@@ -159,3 +176,43 @@ def test_vite_binds_loopback_only():
     assert 'host: "127.0.0.1"' in src
     assert "0.0.0.0" not in src
 
+
+
+# --- 6. Fixture hermeticity (PR #10, round 3) ------------------------------
+# The backend suite must pass on a fresh checkout. Until round 3 it
+# silently depended on untracked files under the vulnerable fixture
+# (.env.local with the fake secrets, .vulnora/identity.key) that
+# existed only on the developer machine, so the runner's checkout
+# produced a different finding set. tests/conftest.py now seeds both
+# from exact constants, and the stored assessment the remediation
+# tests read is a committed golden file. These pins catch any drift
+# in that mechanism with a clear message instead of 19 downstream
+# failures.
+def test_fixture_env_local_seeded_with_pinned_secrets():
+    from conftest import FIXTURE_ENV_LOCAL
+
+    env = REPO / "fixtures" / "vulnerable-nextjs-supabase" / ".env.local"
+    assert env.is_file(), "conftest did not seed the fixture .env.local"
+    assert env.read_bytes() == FIXTURE_ENV_LOCAL.encode(), (
+        "fixture .env.local drifted from the pinned fake secrets; "
+        "the pinned canonical IDs depend on these exact values")
+
+
+def test_fixture_identity_key_seeded_with_pinned_key():
+    from conftest import FIXTURE_IDENTITY_KEY
+
+    key = (REPO / "fixtures" / "vulnerable-nextjs-supabase"
+           / ".vulnora" / "identity.key")
+    assert key.is_file(), "conftest did not seed the fixture identity key"
+    assert key.read_bytes() == FIXTURE_IDENTITY_KEY.encode()
+    assert (key.stat().st_mode & 0o777) == 0o600
+
+
+def test_stored_assessment_golden_file_is_pinned():
+    data = json.loads(
+        (REPO / "tests" / "fixtures"
+         / "stored-vulnerable-assessment.json").read_text())
+    assert len(data["findings"]) == 51
+    ids = {f["id"] for f in data["findings"]}
+    assert "814ff0f2385d19cd" in ids  # service-role canonical
+    assert "4cb89a29aea32ec6" in ids  # anon-key canonical
