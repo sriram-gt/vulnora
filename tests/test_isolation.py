@@ -196,10 +196,11 @@ def test_container_socket_invisible(tmp_path):
                  "/run/podman/podman.sock"):
         rc, _out, _err = _run_in(sb, ["test", "-e", sock])
         assert rc != 0, f"{sock} is visible inside the sandbox"
-    # No container socket exists on this host either (verified by the
-    # coordinator); the sandbox must not invent one.
-    assert not Path("/run/docker.sock").exists()
-    assert not Path("/var/run/docker.sock").exists()
+    # No host-side assertion: whether a socket exists on the host is
+    # the host's business, not the sandbox's (PR #10, fifth check
+    # failure: /run/docker.sock exists on the GitHub runner host).
+    # The loop above is the assertion — no socket is visible inside
+    # the sandbox, whether or not one exists outside it.
 
 
 def test_seccomp_denies_ptrace(tmp_path):

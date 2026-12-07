@@ -415,11 +415,25 @@ def test_real_sandbox_argv_never_binds_sensitive_paths(workdir):
 
 # --- §4 Allowed scan roots respected: server + CLI (REAL) -------------------
 
-def test_real_cli_scan_refuses_each_denied_directory(capsys):
+def test_real_cli_scan_refuses_each_denied_directory(capsys, monkeypatch,
+                                                       tmp_path):
     """REAL: the CLI refuses every denied directory — system dirs and
     the operator's ~/.ssh, plus a path inside a denied dir — with
-    exit 2 and 'refusing to scan', before any scan work happens."""
+    exit 2 and 'refusing to scan', before any scan work happens.
+
+    PR #10, fifth check failure: the operator's ~/.ssh does not exist
+    on the GitHub runner (/home/runner/.ssh), so cmd_scan's is_dir()
+    check fires ("not a directory") before the denied-dir refusal.
+    The test therefore uses a fake home containing .ssh — patched via
+    both Path.home and $HOME, the two ways the denied list resolves
+    the home — so it tests the refusal on any machine, not the
+    operator's real home."""
     from vulnora_cli import __main__ as main_mod
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
     denied = ["/etc", "/proc", "/sys", "/dev", "/root",
               str(Path.home() / ".ssh"), "/etc/ssl"]
@@ -448,9 +462,24 @@ def test_real_unauthenticated_scan_of_denied_path_is_401_not_400(client):
 
 
 def test_real_authenticated_scan_of_denied_path_is_400(client, headers,
-                                                       fake_cli):
+                                                       fake_cli, workdir,
+                                                       monkeypatch):
     """REAL: with a valid bearer, a denied directory is 400 and no
-    job is created — the CLI is never invoked for it."""
+    job is created — the CLI is never invoked for it.
+
+    PR #10, fifth check failure: the operator's ~/.ssh does not exist
+    on the GitHub runner (/home/runner/.ssh), so _check_target's
+    is_dir() check fires ("not a directory") before the denied-dir
+    refusal — a 400 either way, so this test passed for the wrong
+    reason there. It therefore uses a fake home containing .ssh
+    (patched via both Path.home and $HOME) with the scan roots set to
+    the fake home, so the 400 genuinely comes from the denied
+    refusal."""
+    fake_home = workdir / "home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("VULNORA_SCAN_ROOTS", str(fake_home))
     for denied in ("/etc", "/proc", "/sys", "/dev",
                    str(Path.home() / ".ssh")):
         resp = client.post("/api/scans", json={"path": denied},

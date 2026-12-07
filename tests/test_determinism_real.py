@@ -464,12 +464,26 @@ def test_failure_semgrep_invalid_rules_is_invalid_output_not_clean(
 
 
 def test_failure_scanner_timeout_real(tmp_path, monkeypatch, capsys):
-    """REAL timeout: a cold Semgrep run against a 1-second cumulative
+    """REAL timeout: a cold Semgrep run against a sub-second cumulative
     budget. The real semgrep process is started and then terminated
     at the deadline (process-group kill); the scanner is recorded
     ``timeout``, the scan is partial (exit 3), vulnora-check still
-    completes, and no finding claims Semgrep coverage."""
+    completes, and no finding claims Semgrep coverage.
+
+    The budget is driven through the resolution seam
+    (``resolve_scan_timeout``) rather than the CLI flag: the CLI floor
+    is 1 s by design (clamped to [1, MAX_SCAN_TIMEOUT]), but Semgrep
+    finishes a cold run in ~0.8 s on the faster GitHub runner, so a
+    1 s budget never fires there (PR #10, fifth check failure). The
+    deadline machinery itself takes a float: 0.2 s is four poll cycles
+    of the 0.05 s drain loop (so the kill lands deterministically,
+    not on a knife's edge), long enough for the process to be spawned
+    and running when the deadline fires, and 4x below the fastest
+    observed Semgrep runtime. The CLI path stays fully real — only the
+    budget value is test-controlled."""
     monkeypatch.setenv("VULNORA_MIN_TMP_MB", "10")
+    monkeypatch.setattr(main_mod, "resolve_scan_timeout",
+                        lambda explicit: 0.2)
     with fixture_copy(tmp_path) as copy:
         capsys.readouterr()
         rc = main_mod.main(["scan", str(copy), "--scanners", "semgrep",
