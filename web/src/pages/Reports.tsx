@@ -32,7 +32,6 @@ export default function Reports() {
   return (
     <div className="vn-page">
       <PageHeader
-        eyebrow="Exports"
         title="Reports"
         description="Exports are generated from the same stored assessment the dashboard shows — same finding counts, same risk bands, same scanner coverage."
       />
@@ -49,11 +48,11 @@ export default function Reports() {
           <p>Run a scan from the <Link to="/scans" className="vn-link">Scans page</Link>.</p>
         </EmptyState>
       ) : (
-        <ul className="space-y-4">
+        <ul className="border-b border-line">
           {items.map((a) => {
             const partial = (a.incomplete_scanners ?? []).length > 0;
             return (
-              <li key={a.id} className="vn-card vn-anim-in">
+              <li key={a.id} className="border-t border-line py-5 vn-anim-in">
                 <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-2">
                   <div className="min-w-0">
                     <p className="vn-card-title">{a.project_name}</p>
@@ -66,7 +65,7 @@ export default function Reports() {
                 <div className="mt-4 flex flex-wrap items-baseline gap-x-6 gap-y-2 border-t border-line pt-4">
                   <span>
                     <span className="vn-stat-value">{a.total}</span>{" "}
-                    <span className="vn-stat-label">finding{a.total === 1 ? "" : "s"}</span>
+                    <span className="text-sm text-ink-muted">finding{a.total === 1 ? "" : "s"}</span>
                   </span>
                   <span className="flex flex-wrap items-center gap-x-4 gap-y-2">
                     {SEVERITIES.map((sev) => (
@@ -79,7 +78,7 @@ export default function Reports() {
                 </div>
 
                 <p className="mt-3 text-sm text-ink-muted">
-                  <span className="vn-stat-label mr-2">Risk bands</span>
+                  <span className="text-sm text-ink-muted mr-2">Risk bands</span>
                   {Object.entries(a.by_risk_band ?? {}).map(([k, v]) => `${k}: ${v}`).join(" · ") || "not assessed"}
                 </p>
 

@@ -69,6 +69,8 @@ the frozen prototype plan; this file is the forward plan.
   - Cache format **2 → 3** (parse-time CVSS provenance fields only; risk is post-merge and never cached). Server migration step 11 (fresh + hand-built v10 DBs verified on temp DBs only; live `server/data/vulnora.db` still at schema v8).
   - Known limitations: no call-graph (dependency reachability always unproven); no deployment/hosting/network metadata (dependency exposure always unknown); dashboard list views do not yet show risk bands (Phase 8).
 - **Corrected baselines going forward:** vulnerable **51 (5/21/21/4)**, clean **0**, tests **540 passed** (was 437 before Phase 7).
+- **Phase 9 — COMPLETE, MERGED 2026-12-02.** PR #9 merged (`merged_at` 2026-12-02T17:31:52Z; GitHub `main` head `addda107`). Local `main` synced via merge commit `754f45d`. Implementation record: §Phase 9 below.
+- **Phase 10 — IN PROGRESS (started 2026-12-02, branch `feature/testing-benchmarking-release`, base `754f45d` = GitHub `main` after PR #9 merged).** Scope: real-scanner E2E tests, fixture baselines, determinism, cache/incremental regressions, benchmark harness + `BENCHMARKS.md`, CI, docs, release checklist, independent review, plus the UI quality correction addendum (remove card-everything AI-dashboard patterns, Finding Detail restructure, drop the visible `prototype` header label — removed by workstream 7, V logo/wordmark kept; user's screenshot did not arrive — before-shots captured live). **True baseline on the merged tree (assistant-verified 2026-12-02): backend 806 passed, 6 FAILED — NOT the Phase 9 feature-branch 812/0.** All 6 are the OSV-cache-expiry class (tests asserting exit 0 / full coverage whose OSV cache aged past its 24 h TTL; live OSV impossible on this VM, DB host 403); fixing them is §6 work via the existing OSV-only-partial helpers (done by workstream 3 — coordinator's final full-suite run on the finished tree: **855 passed, 0 failed**, 941.52 s). Frontend 68 passed (13 files), production build clean (JS 265.64 kB / 78.82 kB gzip, Phase 10 verified). Independent fixture scans: vulnerable **51 canonical (5/21/21/4)** — layered raw 97 warm / 56 cold → post-per-scanner-dedup 54 (8/21/21/4, the §0.1 count) → canonical 51; clean **0**; risk bands 8/18/21/4 with a valid OSV cache, 8/17/22/4 when OSV is unavailable (CVE-2026-75604 45.0 medium via the documented D6 mechanism). The Phase 9 "812 passed" figure in §Phase 9 below is the feature-branch record and stands as history; the merged-tree figure is 806/6. `BENCHMARKS.md` exists with measured results (workstream 4; cold medians: vulnerable 15.9 s, clean 8.4 s, shadcn-ui/taxonomy 67.7 s); CI workflows exist as untracked files (`.github/workflows/ci.yml`, `real-scanners.yml`, `benchmarks.yml`, workstream 5) with no green run recorded yet — a real GitHub run is required to verify them. No git operations without separate authorization; do not begin any other phase.
 
 ## Phase 0 baselines (measured 2026-11-30, this audit)
 
@@ -1110,30 +1112,64 @@ Phase 8 — not started now):**
 **Depends on:** Phases 1–2 (process management), Phase 8 (dashboard). **Blocks:** Phase 10 (no release without it). **Do not begin Phase 10.**
 
 
-## Phase 10 — Testing / benchmarking / release
+## Phase 10 — Testing / benchmarking / release — IN PROGRESS (started 2026-12-02; not complete)
 
 **Goal:** the baselines in §0 are enforced by tests, not by memory;
 a release checklist exists and is followed.
 
 **Files:** `tests/*` (new: end-to-end scanner tests, fixture-count
 tests, benchmark harness), `README.md` / `VALIDATION.md` (updated
-baselines), new `BENCHMARKS.md`.
+baselines), new `BENCHMARKS.md` (workstream 4 — pending at time of
+writing), new `docs/RELEASE-CHECKLIST.md` (workstream 6, this phase),
+CI config (workstream 5 — pending at time of writing; referenced as
+`docs/CI.md` if created).
 
 **Work:**
 - **End-to-end tests that run the real scanners** against both
-  fixtures and assert the §0.1 counts (54 / 0) and per-scanner
-  breakdowns — closes the Phase 0 debt item 1. Tests must fail if
-  a scanner upgrade changes counts, so the change is reviewed
-  deliberately, not absorbed silently.
+  fixtures and assert the **layered** counts for the vulnerable
+  fixture — raw 97 (OSV present) / 56 (OSV unavailable) →
+  post-per-scanner-dedup 54 (8/21/21/4, the §0.1 count) →
+  canonical **51** (5/21/21/4) — and 0 for the clean fixture, plus
+  the per-scanner breakdowns. This corrects the earlier wording
+  here, which said to "assert the §0.1 counts (54 / 0)": §0.1's 54
+  is the post-per-scanner-dedup layer, not the raw layer (raw is 97
+  = 2 gitleaks + 2 semgrep + 43 trivy + 41 osv + 9 vulnora-check;
+  OSV's 41 rule_ids are all Trivy duplicates and Trivy's 2 secrets
+  duplicate Gitleaks, hence 54; the 54 → 51 step is the Phase 5
+  canonical merge, dominated by the service-role canonical absorbing
+  4 counted members into 1). Risk bands are environment-aware:
+  8/18/21/4 with a valid OSV cache, 8/17/22/4 without (CVE-2026-75604
+  50.0 high → 45.0 medium via the documented D6 confidence
+  mechanism). Enforced by `tests/test_e2e_real_scanners.py` (real
+  cold scans, no mocks). Tests must fail if a scanner upgrade
+  changes counts, so the change is reviewed deliberately, not
+  absorbed silently. — closes the Phase 0 debt item 1.
 - Determinism tests for parallel scans (Phase 1 criterion).
 - Benchmark harness: per-scanner and full-scan timings on fixtures
   plus a larger real-world repo; record Trivy DB warm/cold
   separately; publish results in `BENCHMARKS.md` per release.
 - Update `README.md` "Verified results" and `PLAN.md` counts to the
-  corrected baselines (54/0) and record the `bc7b244` explanation.
+  corrected baselines — **layered: raw 97/56, post-dedup 54,
+  canonical 51, clean 0** — and record the `bc7b244` explanation
+  (done for README/VALIDATION in the docs workstream; see
+  `VALIDATION.md` §11).
 - Release checklist: tests green, fixtures at expected counts,
   docs current, no secrets in repo or reports, isolation warning
-  state matches reality, `npm run build` passes.
+  state matches reality, `npm run build` passes — now
+  `docs/RELEASE-CHECKLIST.md` (§11).
+
+**True baseline (assistant-verified on the merged tree, 2026-12-02):**
+backend **806 passed, 6 failed** (OSV-cache-expiry class — see the
+Status entry above); frontend **68 passed (13 files)**; production
+build clean (JS 266.92 kB / 79.19 kB gzip). **Phase 10 final
+verification (coordinator run on the finished branch tree,
+2026-12-02): backend 855 passed, 0 failed, 1 warning in 941.52 s;
+frontend 68 passed (13 files); production build clean (JS 265.64 kB /
+78.82 kB gzip, 1.93 s).** Benchmark medians (workstream 4, cold):
+vulnerable 15.9 s, clean 8.4 s, shadcn-ui/taxonomy 67.7 s; see
+`BENCHMARKS.md`. CI workflows exist (`.github/workflows/`) with no
+green run recorded yet — a real GitHub run is required to verify
+them.
 
 **Depends on:** all prior phases. **Blocks:** any release claim.
 
@@ -1165,5 +1201,11 @@ transformation is scoped to Phase 8 and later milestones only.
   approval, bound to the exact patch and project state.
 - No implementation without user approval per phase; a freeze
   means only what was specified.
-- Scanner isolation is NOT implemented and the API is loopback-only
-  — preserve both statements until Phase 9 actually closes them.
+- Scanner isolation is implemented (Phase 9, Bubblewrap sandbox where
+  the probe passes, fail-closed otherwise) and the API is
+  token-authenticated on loopback-only binding — the freeze-era
+  statements "isolation NOT implemented" and "loopback-only is not
+  authentication" are closed; preserve the Phase 9 guarantees
+  (sandbox probe as arbiter, fail-closed scans, token auth, default-
+  deny scan roots) and never weaken a warning until the gap it names
+  is actually closed.

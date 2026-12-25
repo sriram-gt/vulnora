@@ -33,9 +33,8 @@ export default function Settings() {
   return (
     <div className="vn-page">
       <PageHeader
-        eyebrow="Settings"
         title="Settings"
-        description="Server status and the controls that actually exist. There are no user accounts, no cloud settings, and no scan defaults in this prototype — the server is loopback-only by construction."
+        description="Server status and the controls that actually exist. There are no user accounts, no cloud settings, and no scan defaults — the server is loopback-only by construction."
       />
 
       <section className="vn-anim-in" aria-label="Server">
@@ -45,7 +44,7 @@ export default function Settings() {
         ) : !health ? (
           <LoadingState label="Checking server…" />
         ) : (
-          <div className="vn-card">
+          <div className="border-t border-line pt-4">
             <dl className="vn-dl grid gap-4 sm:grid-cols-3">
               <div>
                 <dt>Status</dt>
@@ -76,7 +75,7 @@ export default function Settings() {
             <p>No assessments are in the server database.</p>
           </EmptyState>
         ) : (
-          <div className="vn-card">
+          <div className="border-t border-line pt-4">
             <p className="text-sm text-ink-body">{items.length} assessment{items.length === 1 ? "" : "s"} stored across {projects} project{projects === 1 ? "" : "s"}.</p>
             <p className="text-sm text-ink-muted mt-2">Assessment records live in the CLI&rsquo;s per-project <code className="vn-code">.vulnora/assessments/</code> files; the server SQLite database is a projection of them (see docs/STORE-RECONCILIATION.md).</p>
           </div>
@@ -85,9 +84,9 @@ export default function Settings() {
 
       <section className="mt-10" aria-label="Scanner cache">
         <h2 className="vn-section-title mb-3">Scanner cache (CLI)</h2>
-        <div className="vn-card">
+        <div className="border-t border-line pt-4">
           <p className="text-sm text-ink-body">The scanner cache lives per project under <code className="vn-code">.vulnora/cache/</code> and is managed by the CLI, not the dashboard — there is no server endpoint for it. Run these on the machine hosting the project:</p>
-          <pre className="rounded-xl bg-abyss p-3 mt-3 text-xs overflow-x-auto text-ink-body border border-line">
+          <pre className="rounded-md bg-abyss p-3 mt-3 text-xs overflow-x-auto text-ink-body">
 {`python -m vulnora_cli scan --cache-info /path/to/project
 python -m vulnora_cli scan --clear-cache /path/to/project`}
           </pre>

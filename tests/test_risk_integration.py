@@ -436,9 +436,9 @@ def test_partial_scan_d6_corroboration_loss(tmp_path, monkeypatch):
 
 # --- cache semantics ---------------------------------------------------------
 
-def test_cache_format_is_3_and_risk_never_cached(tmp_path):
+def test_cache_format_is_4_and_risk_never_cached(tmp_path):
     from vulnora_cli.cache import Cache, build_cache_keys
-    assert CACHE_FORMAT_VERSION == 3
+    assert CACHE_FORMAT_VERSION == 4
     root = tmp_path / "proj"
     (root / "app").mkdir(parents=True)
     (root / "package.json").write_text('{"name": "proj", "dependencies": {"next": "14.0.0"}}')

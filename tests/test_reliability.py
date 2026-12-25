@@ -26,9 +26,9 @@ from vulnora_cli.sandbox import Sandbox
 from vulnora_cli.normalize import Confidence, Finding, Provenance, Severity
 from vulnora_cli.scanners import (
     ScannerResult, _Attempt, _backoff_delay, _is_transient_network,
-    _retry_loop, _validate_report, choose_temp_dir,
-    resolve_min_tmp_mb, resolve_scan_timeout, run_all_scanners,
-    terminate_tracked_processes,
+    _normalize_semgrep_check_id, _retry_loop, _validate_report,
+    choose_temp_dir, resolve_min_tmp_mb, resolve_scan_timeout,
+    run_all_scanners, terminate_tracked_processes,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -239,6 +239,70 @@ def test_malformed_json_retried_once_then_invalid_output(monkeypatch):
     assert r.status == "invalid_output"
     assert r.detail.startswith("malformed JSON report")
     assert len(calls) == 2, f"persistent malformed JSON must be retried once only, got {len(calls)}"
+
+
+def test_normalize_semgrep_check_id():
+    """PR #10 round 4: Semgrep builds check_id from the --config path,
+    relativized against its own cwd — the same rule reports as
+    `rules.<id>` from the repo root but as
+    `<abs-path-dot-joined>.rules.<id>` from anywhere else. The parser
+    must normalize to the repo-relative `rules.<rule-id>` form so
+    finding ids do not depend on the invoker's cwd."""
+    norm = _normalize_semgrep_check_id
+    # Already the pinned form: no-op.
+    assert norm("rules.vulnora-supabase-service-role-in-code") == \
+        "rules.vulnora-supabase-service-role-in-code"
+    # Absolute-path forms observed on fresh checkouts: last segment wins.
+    assert norm("home.hatch.workspace.vulnora.rules.vulnora-supabase-service-role-in-code") == \
+        "rules.vulnora-supabase-service-role-in-code"
+    assert norm("home.hatch.workspace.vulnora-fresh.rules.vulnora-nextjs-dangerously-set-inner-html") == \
+        "rules.vulnora-nextjs-dangerously-set-inner-html"
+    # Bare rule id: gets the `rules.` prefix.
+    assert norm("vulnora-supabase-service-role-in-code") == \
+        "rules.vulnora-supabase-service-role-in-code"
+    # Empty stays empty (never fabricate a rule id).
+    assert norm("") == ""
+
+
+def _semgrep_result(check_id, path, severity="WARNING", message="m", line=None):
+    result = {"path": path, "check_id": check_id,
+              "extra": {"severity": severity, "message": message,
+                        "metadata": {}, "lines": ""}}
+    if line is not None:
+        result["start"] = {"line": line}
+    return result
+
+
+def test_semgrep_parser_normalizes_long_form_check_id(monkeypatch):
+    """PR #10 round 4: a report whose check_ids carry the absolute
+    checkout path must yield the same rule_id, evidence
+    scanner_rule_id and finding id as the short `rules.` form — and
+    the pinned member ids must be reproduced exactly, not re-derived."""
+    long_service = ("home.hatch.workspace.vulnora.rules."
+                    "vulnora-supabase-service-role-in-code")
+    long_html = ("home.hatch.workspace.vulnora-fresh.rules."
+                 "vulnora-nextjs-dangerously-set-inner-html")
+    report = json.dumps({"results": [
+        _semgrep_result(long_service, "lib/supabase-client.ts",
+                        severity="ERROR", line=5),
+        _semgrep_result(long_html, "app/page.tsx", line=4)], "errors": []})
+    monkeypatch.setattr(scanners, "_run", _fake_run(write=report, rc=0))
+    r = scanners.run_semgrep(ROOT, RULES)
+    assert r.status == "ok"
+    by_id = {f.id: f for f in r.findings}
+    # Pinned member ids reproduced exactly from the long form.
+    assert "b479de10d5e4965c" in by_id
+    assert "ce3cbb0fb27fc838" in by_id
+    service = by_id["b479de10d5e4965c"]
+    assert service.rule_id == "rules.vulnora-supabase-service-role-in-code"
+    assert service.severity == Severity.critical
+    assert service.evidence[0].scanner_rule_id == \
+        "rules.vulnora-supabase-service-role-in-code"
+    assert service.canonical_rule == "vulnora-supabase-service-role-in-code"
+    html = by_id["ce3cbb0fb27fc838"]
+    assert html.rule_id == "rules.vulnora-nextjs-dangerously-set-inner-html"
+    assert html.evidence[0].scanner_rule_id == \
+        "rules.vulnora-nextjs-dangerously-set-inner-html"
 
 
 def test_invalid_structure_retried_once(monkeypatch):

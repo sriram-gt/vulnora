@@ -121,7 +121,7 @@ export function SecurityStatusBanner() {
     );
   }
   return (
-    <div className="vn-card-inset text-sm">
+    <div className="border-t border-line pt-4 text-sm">
       <p className="font-semibold text-ok">Scanner isolation active</p>
       <p className="text-ink-body mt-1">
         Bubblewrap sandbox: scanners run as nobody (uid 65534), no network, read-only project
@@ -162,7 +162,7 @@ export function SecurityConfiguration() {
   }
   const { sandbox, integrity, osv, trivy } = status;
   return (
-    <div className="vn-card">
+    <div>
       <dl className="vn-dl grid gap-4 sm:grid-cols-2">
         <div>
           <dt>Authentication</dt>

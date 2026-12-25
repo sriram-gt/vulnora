@@ -16,9 +16,10 @@ import { RiskBadge } from "../components/ScannerBadge";
  * version; when they differ the page says so and shows no score
  * comparison. Everything here is server data.
  *
- * Each outcome category is a distinct composed block with its own
- * accent, so introduced / resolved / not-observed / changed can
- * never be confused at a glance. */
+ * Each outcome category is a flat section separated by a
+ * hairline; the count keeps its tone colour, so introduced /
+ * resolved / not-observed / changed stay distinguishable at a
+ * glance without a coloured card border per section. */
 
 function FindingList({ items, empty }: { items: ComparisonFinding[]; empty: string }) {
   if (items.length === 0) return <p className="text-ink-muted text-sm">{empty}</p>;
@@ -49,15 +50,6 @@ function FindingList({ items, empty }: { items: ComparisonFinding[]; empty: stri
 }
 
 type Tone = "danger" | "ok" | "warn" | "severity" | "risk" | "neutral" | "primary";
-const TONE_STYLES: Record<Tone, string> = {
-  danger: "border-danger/40",
-  ok: "border-ok/40",
-  warn: "border-warn/40",
-  severity: "border-sev-high/40",
-  risk: "border-secondary/50",
-  neutral: "border-line",
-  primary: "border-primary/40",
-};
 const TONE_COUNT: Record<Tone, string> = {
   danger: "text-danger",
   ok: "text-ok",
@@ -70,7 +62,7 @@ const TONE_COUNT: Record<Tone, string> = {
 
 function Section({ title, count, tone, children }: { title: string; count: number; tone: Tone; children: React.ReactNode }) {
   return (
-    <section className={`vn-card mt-4 border ${TONE_STYLES[tone]}`}>
+    <section className="vn-section mt-8">
       <h2 className="vn-card-title">
         {title}{" "}
         <span className={`font-semibold tabular-nums ${TONE_COUNT[tone]}`}>({count})</span>
@@ -118,7 +110,6 @@ export default function Comparison() {
       <div className="vn-page">
         <Link to="/assessments" className="vn-link text-sm">← Assessments</Link>
         <PageHeader
-          eyebrow="Comparison"
           title="Assessment comparison"
           description={
             <span>
@@ -136,7 +127,7 @@ export default function Comparison() {
             <p className="mt-1">{result.risk_model_warning}</p>
           </div>
         )}
-        <section className="vn-card mt-4 text-sm">
+        <section className="vn-section mt-8 text-sm">
           <p className="font-semibold text-ink">Scanner coverage</p>
           <p className="text-ink-muted mt-1">
             Baseline incomplete: {result.scanner_coverage.incomplete_scanners_baseline.join(", ") || "none"} ·{" "}
@@ -153,19 +144,20 @@ export default function Comparison() {
           )}
         </section>
 
-        {/* Headline deltas: introduced / resolved / not observed */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-6">
-          <div className="vn-card border border-danger/40 text-center">
+        {/* Headline deltas: introduced / resolved / not observed —
+         * one flat strip, numbers coloured by tone, labels plain. */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 mt-8 border-y border-line py-5">
+          <div>
             <p className="vn-stat-value text-danger">{result.introduced.length}</p>
-            <p className="vn-stat-label mt-1">Introduced</p>
+            <p className="text-sm text-ink-muted mt-1">Introduced</p>
           </div>
-          <div className="vn-card border border-ok/40 text-center">
+          <div>
             <p className="vn-stat-value text-ok">{result.resolved.length}</p>
-            <p className="vn-stat-label mt-1">Resolved</p>
+            <p className="text-sm text-ink-muted mt-1">Resolved</p>
           </div>
-          <div className="vn-card border border-warn/40 text-center">
+          <div>
             <p className="vn-stat-value text-warn">{result.not_observed.length}</p>
-            <p className="vn-stat-label mt-1">Not observed</p>
+            <p className="text-sm text-ink-muted mt-1">Not observed</p>
           </div>
         </div>
 
@@ -244,7 +236,6 @@ export default function Comparison() {
     <div className="vn-page">
       <Link to="/assessments" className="vn-link text-sm">← Assessments</Link>
       <PageHeader
-        eyebrow="Comparison"
         title="Compare assessments"
         description="Pick two scans of the same project. The earlier scan is the baseline."
       />
@@ -257,12 +248,12 @@ export default function Comparison() {
           <p>Run at least two scans of the same project first.</p>
         </EmptyState>
       ) : (
-        <div className="flex gap-2 items-center flex-wrap">
-          <select value={pickA} onChange={(e) => setPickA(e.target.value)} className="vn-field" aria-label="Baseline assessment">
+        <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+          <select value={pickA} onChange={(e) => setPickA(e.target.value)} className="vn-field min-w-0 flex-1" aria-label="Baseline assessment">
             <option value="">Baseline…</option>
             {items.map((x) => <option key={x.id} value={x.id}>{x.project_name} · {x.id} · {new Date(x.created_at).toLocaleString()}</option>)}
           </select>
-          <select value={pickB} onChange={(e) => setPickB(e.target.value)} className="vn-field" aria-label="Later assessment">
+          <select value={pickB} onChange={(e) => setPickB(e.target.value)} className="vn-field min-w-0 flex-1" aria-label="Later assessment">
             <option value="">Later…</option>
             {items.map((x) => <option key={x.id} value={x.id}>{x.project_name} · {x.id} · {new Date(x.created_at).toLocaleString()}</option>)}
           </select>

@@ -17,12 +17,13 @@ function stageIndex(stage: string): number {
   }
 }
 
-/** Live scan progress (redesign §8): a stage checklist with a
- * subtly animated current step (no percentages), the honest status
- * sentence, the failed / partial banners, the assessment-result
- * card, and per-scanner states as composed rows in the
- * ScannerCoverage layout — never a default table. A pending
- * scanner is labelled as waiting for a result, never as running. */
+/** Live scan progress: a stage checklist with a subtly animated
+ * current step (no percentages), the honest status sentence, the
+ * failed / partial banners, the assessment-result line, and
+ * per-scanner states as flat rows in the ScannerCoverage layout
+ * — never a default table. A pending scanner is labelled as
+ * waiting for a result, never as running. The stage pills keep
+ * their border + text colour (the state) but no tinted fill. */
 export default function ScanProgress({ job }: { job: ScanJob }) {
   const idx = stageIndex(job.stage);
   const terminal = job.status === "completed" || job.status === "partial" || job.status === "failed";
@@ -36,7 +37,7 @@ export default function ScanProgress({ job }: { job: ScanJob }) {
             <li
               key={label}
               aria-current={current ? "step" : undefined}
-              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-semibold ${done ? "border-ok/40 bg-ok/15 text-ok" : current ? "border-primary/60 bg-primary/15 text-primary-bright" : "border-line-strong text-ink-muted"}`}
+              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-semibold ${done ? "border-ok/40 text-ok" : current ? "border-primary/60 text-primary-bright" : "border-line-strong text-ink-muted"}`}
             >
               {current && (
                 <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-primary" aria-hidden="true" />
@@ -61,7 +62,7 @@ export default function ScanProgress({ job }: { job: ScanJob }) {
         <div className="mt-4"><PartialBanner incompleteScanners={job.incomplete_scanners} context={`scan job ${job.id}`} osvUnavailable={job.scanners.some((s) => s.name === "osv-scanner" && /OSV offline|offline vulnerability DBs/i.test(s.detail ?? ""))} /></div>
       )}
       {(job.status === "completed" || job.status === "partial") && job.assessment_id && (
-        <div className="vn-card-inset mt-4">
+        <div className="mt-4 border-t border-line pt-3">
           <p className="text-sm">
             Assessment <Link to={`/assessments/${job.assessment_id}`} className="vn-link font-semibold">{job.assessment_id} →</Link>
             {" "}· {job.summary?.total ?? 0} findings
@@ -77,7 +78,7 @@ export default function ScanProgress({ job }: { job: ScanJob }) {
       {job.scanners.length === 0 ? (
         <p className="text-sm text-ink-muted">No scanner has reported yet — the CLI is still in discovery / pre-flight. Scanners appear here as the CLI announces them.</p>
       ) : (
-        <ul className="divide-y divide-line rounded-2xl border border-line bg-surface px-4 py-1 sm:px-5">
+        <ul className="divide-y divide-line border-y border-line">
           {job.scanners.map((s) => (
             <li key={s.name} className="py-3 first:pt-3 last:pb-3">
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1">

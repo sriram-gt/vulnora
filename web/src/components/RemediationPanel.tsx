@@ -54,15 +54,15 @@ function RemediationDetailView({ rem }: { rem: RemediationDetail }) {
         <div>
           <p className="text-ink-muted text-xs">Suggested patch</p>
           <p className="text-warn text-xs mt-1">{rem.suggested_patch_note || UNTESTED_PATCH_NOTE}</p>
-          <pre className="whitespace-pre-wrap break-all vn-card-inset p-3 text-ink-body mt-2 text-xs overflow-x-auto">{rem.suggested_patch}</pre>
+          <pre className="whitespace-pre-wrap break-all rounded-md bg-abyss px-3 py-2 text-ink-body mt-2 text-xs overflow-x-auto">{rem.suggested_patch}</pre>
         </div>
       )}
       {(rem.provenance?.length ?? 0) > 0 && (
         <div>
           <p className="text-ink-muted text-xs">Provenance</p>
-          <ul className="mt-1 space-y-2">
+          <ul className="mt-1 divide-y divide-line border-b border-line">
             {rem.provenance!.map((p, i) => (
-              <li key={i} className="vn-card-inset p-3">
+              <li key={i} className="py-3 first:pt-1">
                 <p><b>{p.source}</b>{p.advisory_id ? ` — ${p.advisory_id}` : ""}</p>
                 {p.reference && <p className="text-ink-muted">{p.reference}</p>}
                 {p.version_info && <p className="text-ink-muted">{p.version_info}</p>}
@@ -100,10 +100,16 @@ function RemediationDetailView({ rem }: { rem: RemediationDetail }) {
   );
 }
 
-/** Remediation panel (redesign §6): the recommended fix plus the
- * remediation lifecycle controls. The save flow (PATCH + server
- * re-fetch) is owned by the FindingDetail page; this panel only
- * renders the controls it is given. */
+/** Remediation panel (Phase 10 quality correction): a flat
+ * section in the supporting column — no card, no nested inset
+ * card per provenance entry, no coloured box per property. The
+ * hierarchy is the engineering workflow: recommended fix,
+ * verification status, version info, constraints, suggested
+ * patch, provenance, then the remediation-state controls. The
+ * save flow (PATCH + server re-fetch) is owned by the FindingDetail
+ * page; this panel only renders the controls it is given. On
+ * mobile this panel reads after the main column (order 3 in the
+ * FindingDetail flex layout). */
 export default function RemediationPanel({
   f,
   target,
@@ -127,8 +133,8 @@ export default function RemediationPanel({
   const currentState = f.remediation_state ?? "not_started";
   const allowed = allowedRemediationTransitions(currentState);
   return (
-    <section className="vn-card" aria-label="Remediation">
-      <h2 className="vn-card-title">Recommended remediation</h2>
+    <section className="order-3 lg:order-none border-t border-line pt-6 lg:border-t-0 lg:pt-0" aria-label="Remediation">
+      <h2 className="vn-section-title !text-lg">Recommended remediation</h2>
       <div className="mt-3">
         {rem ? (
           <RemediationDetailView rem={rem} />

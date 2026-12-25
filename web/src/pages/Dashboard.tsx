@@ -10,12 +10,13 @@ import { EmptyState, ErrorState, LoadingState } from "../components/States";
 const SEVERITIES = ["critical", "high", "medium", "low", "info"] as const;
 const RISK_BANDS = ["critical", "high", "medium", "low", "minimal"] as const;
 
-/** Overview (redesign §4): a cinematic command centre, not a grid
- * of identical stat cards. A hero opens the page, a large editorial
- * posture panel carries the headline numbers, and the severity and
- * risk distributions are kept SEPARATE — risk is a ranking, never a
- * severity. Every number comes from api.assessments() /
- * api.assessment() only; nothing here is invented. */
+/** Overview (Phase 10 quality correction): an editorial page,
+ * not a grid of identical cards. A compact heading opens the
+ * page, a flat posture strip carries the headline numbers, and
+ * the severity and risk distributions are kept SEPARATE — risk
+ * is a ranking, never a severity. Every number comes from
+ * api.assessments() / api.assessment() only; nothing here is
+ * invented. */
 export default function Dashboard() {
   const [items, setItems] = useState<AssessmentSummary[] | null>(null);
   const [itemsError, setItemsError] = useState("");
@@ -52,13 +53,12 @@ export default function Dashboard() {
   return (
     <div className="vn-page">
       <header className="vn-hero vn-anim-in">
-        <p className="vn-eyebrow mb-3">Vulnora — local security auditing</p>
         <h1 className="vn-hero-title max-w-3xl">Your application&rsquo;s security, understood.</h1>
-        <p className="vn-lede mt-4 max-w-2xl">
+        <p className="vn-lede mt-3 max-w-2xl">
           Local project scanning only. No source uploads, no DAST, no cloud AI. Findings come from
           real scanner runs or labelled Vulnora checks — audited on this machine, under your control.
         </p>
-        <div className="mt-6 flex flex-wrap gap-2">
+        <div className="mt-5 flex flex-wrap gap-2">
           <Link to="/scans" className="vn-btn vn-btn-primary">Start a scan</Link>
           {latestId && (
             <Link to={`/assessments/${latestId}`} className="vn-btn vn-btn-ghost">View latest assessment</Link>
@@ -93,33 +93,34 @@ export default function Dashboard() {
                 <div className="mt-6"><PartialBanner incompleteScanners={latest.incomplete_scanners ?? []} context="latest assessment" osvUnavailable={osvUnavailable(latest.scanner_details, latest.scanner_status)} /></div>
               )}
 
-              {/* Posture: one editorial panel with the headline numbers. */}
-              <section aria-label="Security posture" className="vn-panel vn-anim-in mt-6">
-                <p className="vn-eyebrow mb-4">Latest assessment</p>
+              {/* Posture: a flat strip with the headline numbers,
+               * separated from the hero and the distributions by
+               * hairlines — not a panel. */}
+              <section aria-label="Security posture" className="vn-anim-in mt-6 border-y border-line py-5">
                 <p className="text-sm text-ink-body">
                   {items[0].project_name} · <span className="break-all">{items[0].target}</span> ·{" "}
                   {new Date(items[0].created_at).toLocaleString()}
                   {" · "}
                   <Link to={`/assessments/${items[0].id}`} className="vn-link">View →</Link>
                 </p>
-                <dl className="mt-6 grid grid-cols-3 gap-4">
+                <dl className="mt-4 grid grid-cols-3 gap-4">
                   <div>
-                    <dt className="vn-stat-label">Total findings</dt>
+                    <dt className="text-sm text-ink-muted">Total findings</dt>
                     <dd className="vn-stat-value mt-1">{total}</dd>
                   </div>
                   <div>
-                    <dt className="vn-stat-label">Critical</dt>
+                    <dt className="text-sm text-ink-muted">Critical</dt>
                     <dd className="vn-stat-value mt-1 text-sev-critical">{bySeverity.critical ?? 0}</dd>
                   </div>
                   <div>
-                    <dt className="vn-stat-label">High</dt>
+                    <dt className="text-sm text-ink-muted">High</dt>
                     <dd className="vn-stat-value mt-1 text-sev-high">{bySeverity.high ?? 0}</dd>
                   </div>
                 </dl>
               </section>
 
-              <div className="mt-4 grid gap-4 md:grid-cols-2">
-                <div className="vn-card">
+              <div className="mt-6 grid gap-8 md:grid-cols-2">
+                <div>
                   <SeverityDistribution
                     title={`Severity distribution — ${total} findings`}
                     counts={bySeverity}
@@ -128,7 +129,7 @@ export default function Dashboard() {
                     }
                   />
                 </div>
-                <div className="vn-card">
+                <div>
                   {riskCounts.total > 0 && riskCounts.withRisk === 0 ? (
                     <>
                       <h3 className="vn-card-title mb-3">Risk-band distribution (risk-model-v1)</h3>
@@ -156,7 +157,7 @@ export default function Dashboard() {
                 </div>
               </div>
 
-              <div className="vn-card mt-4">
+              <div className="vn-section mt-8">
                 <h3 className="vn-card-title mb-3">Scanner coverage — latest assessment</h3>
                 <ScannerCoverage details={latest.scanner_details} status={latest.scanner_status} />
               </div>

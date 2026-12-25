@@ -16,7 +16,7 @@ Vulnora is a local-first application security auditor for individual developers 
 > unsafe mode** (`VULNORA_UNSAFE_NO_SANDBOX=1`, never the default).
 > Full detail: [docs/SCANNER-ISOLATION.md](docs/SCANNER-ISOLATION.md).
 
-**Status:** under active development — Phases 0–8 complete, Phase 9 (security hardening) in progress (see [PLAN-PHASES.md](PLAN-PHASES.md)). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md). This is not a production-security claim.
+**Status:** under active development — Phases 0–9 complete (Phase 9 security hardening merged 2026-12-02, PR #9, GitHub `main` head `addda107`); **Phase 10 (testing, benchmarking & release) in progress** on branch `feature/testing-benchmarking-release` (see [PLAN-PHASES.md](PLAN-PHASES.md)). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md) §§1–10; the Phase 10 update is §11. This is not a production-security claim.
 
 ---
 
@@ -128,8 +128,9 @@ cd web && npm install && npm run dev
 # Frontend tests: cd web && npm run test   # Vitest + Testing Library
 
 # 6. Tests
-.venv/bin/python -m pytest tests/ -q   # 812 passed (Phase 9, 2026-12-01: 766 pre-review + 46 review-fix regressions)
-cd web && npm run build
+.venv/bin/python -m pytest tests/ -q   # Phase 10 true baseline on the merged tree (2026-12-02): 806 passed, 6 failed — the 6 are the OSV-cache-expiry class (OSV cache older than its 24 h TTL, OSV unprovisional on this VM); being fixed in Phase 10 §6, not a product defect. The 812/0 figure in the Phase 9 record was the feature-branch count; see "Verified results" and VALIDATION.md §11.
+cd web && npm run build   # production build clean; JS 266.92 kB / 79.19 kB gzip, CSS 32.15 kB / 7.08 kB gzip (build wall time varies with machine load — 1.88 s to 7.28 s observed — so only the sizes are pinned here)
+cd web && npm run test   # frontend: 68 passed (13 files)
 ```
 
 ## Scan reliability
@@ -563,7 +564,29 @@ Scanned 2026-12-01, after Phase 7 (fixture copies in /tmp, `VULNORA_MIN_TMP_MB=1
 
 The clean fixture now scans clean (0 findings) because its dependencies were upgraded in the 2026-11-30 baseline (Next 15.5.29). The freeze-era numbers (vulnerable 53, clean 30 with 3 critical dependency findings in `next` 14.2.32) are recorded in [VALIDATION.md](VALIDATION.md) §1–§2. No scan result is a claim that an application is secure — see [VALIDATION.md](VALIDATION.md) and [PLAN-PHASES.md](PLAN-PHASES.md).
 
-**Phase 9 final verification (2026-12-01, fixture copies, `VULNORA_MIN_TMP_MB=10`):** vulnerable warm — **51** (5/21/21/4), bands 8/18/21/4, exit 0, assessment `dd32d03f676c`; vulnerable cold (`--no-cache`) — **51** (5/21/21/4), bands 8/17/22/4, exit 3 (partial, OSV only), assessment `a6750765fd03`; clean warm — **0**, exit 0, assessment `b464175d44c9`; clean cold — **0**, exit 3 (OSV only), assessment `bc09a73d9805`. Warm == cold finding IDs (51). CVE-2026-75604: severity critical, risk 50.0 (high) warm / 45.0 (medium) cold — the cold drop is the D6 confidence mechanism (corroborated → single-source, OSV unavailable), disclosed on the record. Backend full suite 812 passed, frontend 68 passed (13 files), production build 1.88 s. Independent security review: 0 Critical, 4 High + 3 Medium + 5 Low, all fixed with regression tests — see [PLAN-PHASES.md](PLAN-PHASES.md) §Phase 9.
+**Phase 9 final verification (2026-12-01, fixture copies, `VULNORA_MIN_TMP_MB=10`, feature branch — historical record):** vulnerable warm — **51** (5/21/21/4), bands 8/18/21/4, exit 0, assessment `dd32d03f676c`; vulnerable cold (`--no-cache`) — **51** (5/21/21/4), bands 8/17/22/4, exit 3 (partial, OSV only), assessment `a6750765fd03`; clean warm — **0**, exit 0, assessment `b464175d44c9`; clean cold — **0**, exit 3 (OSV only), assessment `bc09a73d9805`. Warm == cold finding IDs (51). CVE-2026-75604: severity critical, risk 50.0 (high) warm / 45.0 (medium) cold — the cold drop is the D6 confidence mechanism (corroborated → single-source, OSV unavailable), disclosed on the record. Backend full suite on that branch: 812 passed, frontend 68 passed (13 files), production build 1.88 s. Independent security review: 0 Critical, 4 High + 3 Medium + 5 Low, all fixed with regression tests — see [PLAN-PHASES.md](PLAN-PHASES.md) §Phase 9.
+
+**Phase 10 true baseline (2026-12-02, merged tree `754f45d`, fresh fixture copies in `/tmp`, `VULNORA_MIN_TMP_MB=10`):** backend full suite **806 passed, 6 failed** — NOT 812/0. All 6 failures are the OSV-cache-expiry class (tests asserting exit 0 / full coverage whose OSV cache aged past its 24-hour TTL; live OSV is impossible on this VM because the offline-DB host returns 403). Fixing them is Phase 10 §6 work (workstream 3) via the existing OSV-only-partial helpers; no fixture, finding, or product behaviour is implicated. Frontend: **68 passed (13 files)**; production build clean (JS 266.92 kB / 79.19 kB gzip, CSS 32.15 kB / 7.08 kB gzip; build time varies, see §Quick start step 6). Independent cold (`--no-cache`) scans run for this update confirm the fixture baselines exactly: vulnerable **51** (5/21/21/4), risk bands **8/17/22/4** (the OSV-unavailable variant), assessment `fd5317ff86f4`, exit 3 (partial, OSV only); clean **0**, assessment `62992c651382`, exit 3 (partial, OSV only). CVE-2026-75604 on the cold run: severity critical, risk **45.0 (medium)** via the documented D6 mechanism — not a model defect, do not "fix" it. **Phase 10 final verification (coordinator run on the finished branch tree, 2026-12-02): backend 855 passed, 0 failed (941.52 s); frontend 68 passed (13 files); production build clean (JS 265.64 kB / 78.82 kB gzip, 1.93 s).**
+
+### Current baselines at a glance (Phase 10)
+
+Two layers, both enforced — do not collapse them into one number:
+
+| Layer | Vulnerable | Clean | Source |
+|---|---|---|---|
+| **Raw scanner findings** | **97** warm (2 gitleaks + 2 semgrep + 43 trivy + 41 osv + 9 vulnora-check) / **56** cold (OSV unavailable: 2+2+43+0+9) | 0 | Real cold `--no-cache` scans; `scanner_details` in the assessment JSON |
+| **Post-per-scanner-dedup (Phase 0 frozen baseline)** | **54** (8 critical / 21 high / 21 medium / 4 low) | 0 | Phase 0 audit, `PLAN-PHASES.md` §0.1. OSV's 41 findings are all Trivy duplicates (same CVEs, same lockfile); Trivy's 2 secret findings duplicate Gitleaks' 2 JWTs in `.env.local` |
+| **Canonical (Phase 5+, what the dashboard and reports show)** | **51** (5 / 21 / 21 / 4) | 0 | Phase 5 canonical merge; per-scanner canonical: gitleaks 2, semgrep 2, trivy 43, vulnora-check 8 (OSV corroborates into Trivy findings) |
+
+The 54 → 51 difference is exactly the Phase 5 service-role collapse: 4 counted findings on one credential (Gitleaks `jwt` in `.env.local`, Semgrep service-role-in-code in `lib/supabase-client.ts`, Vulnora `VULNORA-NEXTJS-003` in `.env.local` and in `lib/supabase-client.ts`) → 1 canonical finding. The raw 97/56 must remain explainable and traceable; the canonical 51 is the enforced count.
+
+| | With a valid OSV cache (warm) | OSV unavailable (cold on this VM) |
+|---|---|---|
+| Risk bands, vulnerable 51 | 8 critical / 18 high / 21 medium / 4 low | **8 / 17 / 22 / 4** |
+| CVE-2026-75604 | 50.0 (high) | 45.0 (medium) — D6 confidence drop only |
+| Exit code | 0 | 3 (partial, OSV only) |
+
+**Scanner versions (verified on this VM):** Gitleaks 8.30.1, Semgrep 1.79.0 (pip), Trivy 0.76.2, OSV-Scanner 2.7.1, Bubblewrap 0.9.0. **Verification environment:** this VM cannot provision OSV offline databases (DB host returns 403), so every cold scan is partial with OSV missing; warm scans keep the cached OSV results. `/tmp` is a 512 MB tmpfs against the 500 MB pre-flight floor — set `VULNORA_MIN_TMP_MB=10` for fixture scans/tests. Full detail, commands, and limitations: [VALIDATION.md](VALIDATION.md) §11. Benchmarks: [BENCHMARKS.md](BENCHMARKS.md) — cold full-scan medians on this VM (sandbox on): vulnerable **15.9 s** (12.9–20.7, n=3, 51 findings), clean **8.4 s** (8.2–8.6, n=2 recheck, 0 findings), larger repo (shadcn-ui/taxonomy, MIT) **67.7 s** (51.7–83.7, n=2, 180 findings); warm: vulnerable 5.2 s, clean 1.9 s. Trivy dominates cold scans (7.64 s of the vulnerable run); Trivy DB provisioning measured at 29.99 s.
 
 Full audit tables, the per-critical deep dives, and the before/after results are in [VALIDATION.md](VALIDATION.md).
 
@@ -600,15 +623,24 @@ vulnora/
   rules/             Vulnora-owned Semgrep rules only
                      (never Semgrep registry rules — see VALIDATION.md)
   fixtures/          Seeded vulnerable and clean Next.js + Supabase samples
-  tests/             pytest — Phase 9 count in PLAN-PHASES.md §Phase 9
+  tests/             pytest — Phase 10 true baseline: 806 passed, 6 failed
+                     (OSV-cache-expiry class, Phase 10 §6 fix in progress);
+                     see VALIDATION.md §11
   PLAN.md            Plan, acceptance criteria, and deferred list
-  VALIDATION.md      Validation & hardening report (§1–§10)
+  VALIDATION.md      Validation & hardening report (§1–§10 freeze-era;
+                     §11 Phase 10 update)
   PLAN-PHASES.md     Phased plan (Phases 0–10) with measured results
   PLAN-PHASE4-AUDIT.md  Phase 4 architecture audit + final spec (§14 governs)
+  BENCHMARKS.md      Benchmark results (Phase 10, workstream 4 — harness
+                     `scripts/benchmark.py` exists, no numbers published yet;
+                     see VALIDATION.md §11)
+  docs/RELEASE-CHECKLIST.md  Release checklist (Phase 10 §11)
 ```
 
 ## Documentation
 
 - [PLAN.md](PLAN.md) — scope, architecture decisions, and what was deferred
-- [VALIDATION.md](VALIDATION.md) — the full validation report: clean-fixture audit table, critical-finding deep dives, redaction and subprocess hardening, and the freeze corrections
+- [VALIDATION.md](VALIDATION.md) — the full validation report: clean-fixture audit table, critical-finding deep dives, redaction and subprocess hardening, and the freeze corrections (§1–§10); Phase 10 update in §11
+- [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md) — the release checklist (Phase 10 §11): functionality, security, testing, documentation, and release-integrity checks with concrete commands
+- [BENCHMARKS.md](BENCHMARKS.md) — benchmark results (Phase 10, pending at time of writing)
 

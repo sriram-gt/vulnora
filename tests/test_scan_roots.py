@@ -218,8 +218,19 @@ def test_system_directories_denied(client, headers, tmp_path, fake_cli):
 
 
 def test_home_ssh_denied(client, headers, tmp_path, monkeypatch, fake_cli):
-    monkeypatch.setenv("VULNORA_SCAN_ROOTS", str(Path.home()))
-    resp = _post_scan(client, headers, Path.home() / ".ssh")
+    """PR #10, fifth check failure: the operator's ~/.ssh does not
+    exist on the GitHub runner (/home/runner/.ssh), so _check_target's
+    is_dir() check fires ("not a directory") before the denied-dir
+    refusal. The test therefore uses a fake home containing .ssh —
+    patched via both Path.home and $HOME, following
+    test_scan_home_is_rejected_when_it_contains_denied_dirs — so it
+    tests the refusal on any machine."""
+    fake_home = tmp_path / "home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("VULNORA_SCAN_ROOTS", str(fake_home))
+    resp = _post_scan(client, headers, fake_home / ".ssh")
     assert resp.status_code == 400, resp.text
     assert fake_cli == []
 

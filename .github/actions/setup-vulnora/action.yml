@@ -1,0 +1,188 @@
+# Shared setup for every Vulnora CI job (Phase 10 §9).
+#
+# What it does, in order:
+#   1. Installs Python 3.12 (pinned — see docs/CI.md "Pinned versions").
+#   2. Installs the Python dependencies: requirements.txt WITHOUT the
+#      semgrep line (requirements.txt says semgrep>=1.100, which
+#      contradicts the Phase 9 pin), then Semgrep hash-pinned via
+#      `pip install --require-hashes -r requirements-semgrep-hashed.txt`
+#      (semgrep==1.79.0). The hashed install is the authority.
+#   3. Installs the pinned scanner binaries via
+#      .github/scripts/install_scanners.py — versions and SHA-256 hashes
+#      from tools/checksums.json, verified before use, fail-closed.
+#      (Skipped when install-scanners is 'false', e.g. the frontend job
+#      does not use this action at all.)
+#   4. Optionally installs bubblewrap (install-bwrap 'true'), grants
+#      it user-namespace use on Ubuntu 24.04 via a narrow AppArmor
+#      profile for /usr/bin/bwrap only, and probes for a WORKING
+#      sandbox with a real bwrap run (--unshare-user --unshare-net).
+#      The probe is the arbiter: bwrap merely being present is not
+#      enough. If bwrap is absent or unhealthy the output
+#      bwrap_available is 'false' and the calling workflow decides —
+#      the sandbox-dependent jobs FAIL rather than running unsandboxed
+#      (see docs/CI.md "Supported runner").
+#
+# What it never does:
+#   * Never installs a scanner from an unpinned "latest" URL.
+#   * Never prints a secret. No step here takes a credential, and the
+#     workflows pass no tokens into test commands. (The repo's own
+#     redaction tests cover secret-free output; CI adds nothing that
+#     could leak one.)
+#   * Never falls back to unsandboxed execution. This action only
+#     reports bwrap availability; the fail-closed behaviour lives in
+#     cli/vulnora_cli/sandbox.py and in the workflow gates.
+name: setup-vulnora
+description: Install Python deps and pinned, hash-verified scanner binaries
+
+inputs:
+  python-version:
+    description: Pinned Python version (must match docs/CI.md).
+    required: false
+    default: "3.12"
+  install-scanners:
+    description: "Download and hash-verify Gitleaks/Trivy/OSV-Scanner ('true'/'false')."
+    required: false
+    default: "true"
+  install-bwrap:
+    description: "Attempt to install bubblewrap via apt ('true'/'false'). The probe, not the install, decides availability."
+    required: false
+    default: "false"
+
+outputs:
+  bwrap_available:
+    description: "'true' if the bwrap binary was found, else 'false'."
+    value: ${{ steps.probe-bwrap.outputs.available }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python ${{ inputs.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: pip
+        cache-dependency-path: |
+          requirements.txt
+          requirements-semgrep-hashed.txt
+
+    - name: Install Python dependencies (Semgrep hash-pinned)
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m pip install --upgrade pip
+        # requirements.txt carries `semgrep>=1.100`, which contradicts the
+        # Phase 9 pin (semgrep==1.79.0). Install everything except Semgrep
+        # from requirements.txt, then install Semgrep hash-pinned — the
+        # hashed file is the authority for that package.
+        grep -v '^semgrep' requirements.txt > /tmp/requirements-no-semgrep.txt
+        python -m pip install -r /tmp/requirements-no-semgrep.txt
+        python -m pip install --require-hashes -r requirements-semgrep-hashed.txt
+        python -c "import importlib.metadata as m; print('semgrep', m.version('semgrep'))"
+
+    - name: Restore cached scanner binaries
+      if: inputs.install-scanners == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          tools/gitleaks
+          tools/trivy
+          tools/osv-scanner
+        # Keyed on the manifest: a pinned-version bump invalidates the cache.
+        key: ${{ runner.os }}-scanners-${{ hashFiles('tools/checksums.json') }}
+
+    - name: Install pinned scanner binaries (hash-verified)
+      if: inputs.install-scanners == 'true'
+      shell: bash
+      run: python3 .github/scripts/install_scanners.py
+
+    - name: Provision Trivy vulnerability DB (if missing)
+      # The sandboxed Trivy run uses --skip-db-update and reads the
+      # cached DB read-only, so the DB must exist on the host before
+      # any scan. The workflow restores ~/.cache/trivy from the
+      # actions/cache step before this action; on a cold cache this
+      # downloads it from Trivy's upstream (~20 s, ~140 MB). PR #10:
+      # no step ever downloaded it, so the first run on every fresh
+      # runner reported Trivy unavailable and the real-scanner tests
+      # failed. Runs on the host (the sandbox has no network), never
+      # inside the sandbox.
+      if: inputs.install-scanners == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        DB_DIR="${TRIVY_CACHE_DIR:-$HOME/.cache/trivy}"
+        if [ -s "$DB_DIR/db/trivy.db" ]; then
+          echo "Trivy DB already cached at $DB_DIR/db/trivy.db; skipping download."
+          exit 0
+        fi
+        echo "Trivy DB not cached; downloading (first run on this runner)..."
+        ./tools/trivy image --download-db-only
+
+    - name: Install bubblewrap (best effort — the probe is the arbiter)
+      if: inputs.install-bwrap == 'true'
+      shell: bash
+      continue-on-error: true
+      run: |
+        if command -v bwrap >/dev/null 2>&1; then
+          echo "bwrap already present: $(bwrap --version)"
+        else
+          echo "bwrap not present; attempting apt install (may fail — the probe below decides)"
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+        fi
+
+    - name: Allow bwrap user namespaces (Ubuntu 24.04 AppArmor)
+      # Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1,
+      # so an unprivileged user (the GitHub runner user) gets a user
+      # namespace with no capabilities inside it and bwrap fails with
+      # "setting up uid map: Permission denied" / "loopback: Failed
+      # RTM_NEWADDR". The binary being present is NOT enough — see the
+      # probe below. Narrow fix: an AppArmor profile granting `userns`
+      # to /usr/bin/bwrap only (Anthropic's documented bwrap profile);
+      # the system-wide sysctl=0 fallback runs only if the profile
+      # cannot be loaded, on this ephemeral runner only.
+      if: inputs.install-bwrap == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v bwrap >/dev/null 2>&1; then
+          echo "::warning::bwrap not installed; skipping AppArmor step (probe below will report unavailable)."
+          exit 0
+        fi
+        if [ "$(command -v bwrap)" != "/usr/bin/bwrap" ]; then
+          echo "::warning::bwrap is at $(command -v bwrap), not /usr/bin/bwrap; profile attaches by path, using sysctl fallback."
+          echo 'kernel.apparmor_restrict_unprivileged_userns=0' | sudo tee /etc/sysctl.d/60-vulnora-bwrap-userns.conf >/dev/null
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          exit 0
+        fi
+        {
+          echo 'abi <abi/4.0>,'
+          echo 'include <tunables/global>'
+          echo 'profile bwrap /usr/bin/bwrap flags=(unconfined) {'
+          echo '  userns,'
+          echo '  include if exists <local/bwrap>'
+          echo '}'
+        } | sudo tee /etc/apparmor.d/bwrap >/dev/null
+        if command -v apparmor_parser >/dev/null 2>&1 && sudo apparmor_parser -r /etc/apparmor.d/bwrap; then
+          echo "AppArmor profile for /usr/bin/bwrap loaded."
+        else
+          echo "::warning::AppArmor profile load failed; falling back to sysctl=0 on this ephemeral runner only."
+          echo 'kernel.apparmor_restrict_unprivileged_userns=0' | sudo tee /etc/sysctl.d/60-vulnora-bwrap-userns.conf >/dev/null
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+        fi
+
+    - name: Probe for bwrap
+      id: probe-bwrap
+      shell: bash
+      run: |
+        # Presence is NOT enough: the probe must run a REAL bwrap with
+        # the namespaces Vulnora needs (--unshare-user + --unshare-net),
+        # as the unprivileged runner user. On Ubuntu 24.04 without the
+        # AppArmor step above this fails with "setting up uid map:
+        # Permission denied" / "loopback: Failed RTM_NEWADDR".
+        if command -v bwrap >/dev/null 2>&1 && bwrap --unshare-user --unshare-net --ro-bind / / true 2> /tmp/bwrap-probe.err; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "bwrap available and working: $(bwrap --version)"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+          echo "::error::bwrap is present but cannot create a working sandbox on this runner (see probe error below). Sandbox-dependent tests must not run unsandboxed; the calling workflow decides (fail, never silent-pass)."
+          cat /tmp/bwrap-probe.err 2>/dev/null || true
+        fi

@@ -3,12 +3,14 @@ import { Finding, remediationStateLabel } from "../api";
 import { ConfidenceBadge, SeverityBadge } from "./SeverityBadge";
 import { RiskBadge } from "./ScannerBadge";
 
-/** One canonical finding as a composed block (redesign §5) — not a
- * default table row. Severity badge, title, category · asset, risk
- * badge + score (displayed from f.risk only, never recomputed),
- * source scanner/rule, remediation state, confidence, Detail link,
- * and an Evidence toggle for grouped findings that expands to the
- * same contributing-scanner member evidence as before. */
+/** One canonical finding as a flat row (Phase 10 quality
+ * correction) — not a boxed card. Severity badge, title,
+ * category · asset, risk badge + score (displayed from f.risk
+ * only, never recomputed), source scanner/rule, remediation
+ * state, confidence, Detail link, and an Evidence toggle for
+ * grouped findings that expands to the same contributing-scanner
+ * member evidence as before. Rows are separated by hairlines
+ * (see .vn-finding-row in index.css). */
 export default function FindingRow({ f, expanded, onToggle }: { f: Finding; expanded: boolean; onToggle: () => void }) {
   const members = f.merged_from ?? [];
   const sevBySource = f.severities_by_source ?? {};
@@ -58,7 +60,7 @@ export default function FindingRow({ f, expanded, onToggle }: { f: Finding; expa
       </div>
 
       {expanded && (
-        <div className="vn-card-inset mt-3">
+        <div className="mt-3 border-t border-line pt-3">
           <p className="mb-2 text-xs font-semibold text-ink-body">Contributing-scanner evidence — one entry per scanner finding grouped into this canonical finding</p>
           <ul className="space-y-1 text-sm">
             {members.map((m) => (

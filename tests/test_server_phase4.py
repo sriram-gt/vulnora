@@ -365,11 +365,53 @@ def test_migrations_pre_phase4_db(monkeypatch, tmp_path):
         conn.close()
 
 
+def _seed_real_db_shape(path: Path) -> None:
+    """Build a pre-migration DB with real scan data: the committed
+    golden assessment (tests/fixtures/stored-vulnerable-assessment.json
+    — 1 assessment, 51 findings) in the pre-Phase-4 base tables, the
+    same shape _old_schema_db builds by hand. Used when the accumulated
+    dev DB (server/data/vulnora.db, git-ignored) does not exist, e.g.
+    on a fresh checkout."""
+    golden = json.loads(
+        (REPO / "tests" / "fixtures" / "stored-vulnerable-assessment.json"
+         ).read_text())
+    c = sqlite3.connect(path)
+    c.executescript("""
+    CREATE TABLE assessments(
+      id TEXT PRIMARY KEY, project_name TEXT, target TEXT, created_at TEXT,
+      total INTEGER, by_severity_json TEXT, scanner_status_json TEXT, data_json TEXT);
+    CREATE TABLE findings(
+      assessment_id TEXT, finding_id TEXT, severity TEXT, confidence TEXT,
+      source_scanner TEXT, rule_id TEXT, title TEXT, category TEXT,
+      asset TEXT, status TEXT, data_json TEXT,
+      PRIMARY KEY (assessment_id, finding_id));
+    """)
+    c.execute("INSERT INTO assessments VALUES (?,?,?,?,?,?,?,?)",
+              (golden["id"], golden["project_name"], golden["project"],
+               golden["created_at"], golden["summary"]["total"],
+               json.dumps(golden["summary"]["by_severity"]),
+               json.dumps(golden["scanner_status"]), json.dumps(golden)))
+    for f in golden["findings"]:
+        c.execute("INSERT INTO findings VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                  (golden["id"], f["id"], f["severity"], f["confidence"],
+                   f["source_scanner"], f["rule_id"], f["title"],
+                   f["category"], f["asset"], f["status"], json.dumps(f)))
+    c.commit()
+    c.close()
+
+
 def test_migrations_real_db_copy(tmp_path):
     """Migrations run cleanly against a COPY of the real DB (never the
-    real file): counts preserved, versions 1-8, backfill present."""
+    real file): counts preserved, versions 1-11, backfill present.
+    The accumulated dev DB is git-ignored, so on a fresh checkout it
+    does not exist — then the copy is built from the committed golden
+    assessment instead (same pre-migration shape, real scan data) and
+    the same assertions apply."""
     copy = tmp_path / "real-copy.db"
-    shutil.copy(REAL_DB, copy)
+    if REAL_DB.exists():
+        shutil.copy(REAL_DB, copy)
+    else:
+        _seed_real_db_shape(copy)
     raw = sqlite3.connect(copy)
     n_assess = raw.execute("SELECT COUNT(*) FROM assessments").fetchone()[0]
     n_find = raw.execute("SELECT COUNT(*) FROM findings").fetchone()[0]

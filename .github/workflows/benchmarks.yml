@@ -1,0 +1,101 @@
+# Vulnora benchmarks — manual or scheduled only, NEVER on push/PR (Phase 10 §9).
+#
+# Benchmarks are slow (full cold + warm scans of both fixtures, Trivy DB
+# cold vs warm recorded separately) and environment-sensitive (timings
+# depend on runner load and cache state), so running them on every push
+# would add noise, not signal. They run:
+#   * on manual dispatch (workflow_dispatch), and
+#   * weekly, Sunday 04:00 UTC.
+#
+# The benchmark harness lives at scripts/benchmark.py (Phase 10 §7,
+# landed by the benchmark workstream). Its CLI: `python3
+# scripts/benchmark.py --out <results.json>`; defaults are 3 cold +
+# 2 warm full scans per fixture, 2 isolated runs per scanner, 2 cold
+# runs on a cloned large repo, plus a Trivy cold-DB section. This
+# workflow looks for it at the candidate paths below and FAILS LOUDLY
+# if none exists — a missing harness is never reported as "no
+# benchmarks to run". Results are uploaded as an artifact (90 days)
+# and summarized in the run summary; publishing them into
+# BENCHMARKS.md per release is a manual release step, not something CI
+# does by committing.
+#
+# Sandbox policy: benchmarks run real scans, so they use the same
+# setup as the real-scanner workflow — bubblewrap is installed
+# best-effort and probed, and the job FAILS if no working sandbox is
+# available rather than benchmarking unsandboxed runs.
+#
+# Secrets: no step here uses a secret or a token.
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks
+  cancel-in-progress: false
+
+env:
+  PYTHONPATH: cli
+  VULNORA_MIN_TMP_MB: "10"
+
+jobs:
+  benchmarks:
+    name: Benchmarks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore cached Trivy DB
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          key: ${{ runner.os }}-trivy-db-0.76.2
+      - id: setup
+        uses: ./.github/actions/setup-vulnora
+        with:
+          install-bwrap: "true"
+      - name: Require a working sandbox
+        if: steps.setup.outputs.bwrap_available != 'true'
+        run: |
+          echo "::error::No working bubblewrap sandbox on this runner. Benchmarks run real scans and must be measured under the same sandbox production uses; an unsandboxed benchmark would measure the wrong thing. See docs/CI.md 'Supported runner'."
+          exit 1
+      - name: Locate the benchmark harness
+        id: locate
+        run: |
+          for candidate in scripts/benchmark.py benchmarks/run.py; do
+            if [ -f "$candidate" ]; then
+              echo "harness=$candidate" >> "$GITHUB_OUTPUT"
+              echo "Benchmark harness found: $candidate"
+              exit 0
+            fi
+          done
+          echo "::error::No benchmark harness found. Looked for scripts/benchmark.py, benchmarks/run.py. The Phase 10 benchmark harness is missing — this is a missing deliverable, NOT a successful (empty) benchmark run. See BENCHMARKS.md / docs/CI.md."
+          exit 1
+      - name: Run the benchmark harness
+        run: |
+          mkdir -p benchmark-results
+          python3 "${{ steps.locate.outputs.harness }}" --out benchmark-results/benchmark.json 2>&1 | tee benchmark-results/benchmark.log
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: benchmark-results/
+          retention-days: 90
+      - name: Summarize benchmark run
+        if: always()
+        run: |
+          {
+            echo "## Benchmark run"
+            echo ""
+            echo "Harness: \`${{ steps.locate.outputs.harness }}\`"
+            echo "Runner: \`ubuntu-24.04\` (GitHub-hosted; timings are indicative, not absolute)"
+            echo ""
+            echo "Results artifact: \`benchmark-results\` (retained 90 days)."
+            echo "Per-release publication into BENCHMARKS.md is a manual release step."
+          } >> "$GITHUB_STEP_SUMMARY"

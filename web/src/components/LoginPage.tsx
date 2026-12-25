@@ -63,7 +63,6 @@ export default function LoginPage({
   return (
     <div className="vn-page">
       <div className="vn-card mx-auto max-w-xl vn-anim-in" aria-label="Log in to Vulnora">
-        <p className="vn-eyebrow mb-3">Vulnora — local security auditing</p>
         <h1 className="vn-hero-title" style={{ fontSize: "1.75rem" }}>
           {sessionExpired ? "Your session expired" : "Log in to Vulnora"}
         </h1>
@@ -85,7 +84,7 @@ export default function LoginPage({
           }}
           className="mt-6"
         >
-          <label htmlFor="vn-server-token" className="vn-stat-label">
+          <label htmlFor="vn-server-token" className="text-sm font-semibold text-ink-muted">
             Server token
           </label>
           <input

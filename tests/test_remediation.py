@@ -33,6 +33,19 @@ VULN = REPO / "fixtures" / "vulnerable-nextjs-supabase"
 CLEAN = REPO / "fixtures" / "clean-nextjs-supabase"
 NOW = "2026-12-01T00:00:00+00:00"
 
+# Golden stored assessment (PR #10, round 3): the 51-finding assessment
+# the remediation tests attach to. It used to live at
+# fixtures/vulnerable-nextjs-supabase/.vulnora/assessments/815c6d0ee1f0.json
+# — git-ignored, present only on the developer machine — so the tests
+# failed with FileNotFoundError on a fresh checkout. It is now a
+# committed golden file, byte-identical to that assessment (generated
+# by a real scan of the vulnerable fixture on 2026-12-01; findings are
+# redacted, no raw secrets). Regenerate it by scanning the fixture if
+# the scanners change the finding set materially.
+GOLDEN_ASSESSMENT = (
+    REPO / "tests" / "fixtures" / "stored-vulnerable-assessment.json"
+)
+
 
 def _f(rule="R1", asset="a.ts", scanner="semgrep", **kw):
     title = kw.pop("title", "t")
@@ -148,11 +161,12 @@ def test_old_cache_entry_without_remediation_validates(tmp_path):
     (CACHE_FORMAT_VERSION stayed 2 through Phase 6). Phase 7 bumped it
     to 3 for the parse-time CVSS provenance fields — not for risk or
     remediation, which are both computed post-merge and never cached.
-    A true v3 entry — findings without remediation_detail — loads and
+    PR #10 round 4 bumped it to 4 for the normalized Semgrep rule_ids.
+    A true v4 entry — findings without remediation_detail — loads and
     re-validates; the field defaults to None."""
     from vulnora_cli.cache import CACHE_FORMAT_VERSION, Cache, CacheKey
     from vulnora_cli.scanners import STATUS_OK, ScannerResult
-    assert CACHE_FORMAT_VERSION == 3
+    assert CACHE_FORMAT_VERSION == 4
     root = tmp_path / "proj"
     root.mkdir()
     cache = Cache(root)
@@ -160,9 +174,9 @@ def test_old_cache_entry_without_remediation_validates(tmp_path):
     cache.store(key, ScannerResult(findings=[_f()], status=STATUS_OK))
     entry_path = cache.dir / f"trivy-{'a' * 24}.json"
     entry = json.loads(entry_path.read_text())
-    assert entry["format_version"] == 3
+    assert entry["format_version"] == 4
     for fd in entry["findings"]:
-        fd.pop("remediation_detail", None)  # simulate a true v3 entry
+        fd.pop("remediation_detail", None)  # simulate a true v4 entry
     entry_path.write_text(json.dumps(entry))
     lookup = cache.lookup(key)
     assert lookup.status == "hit", lookup.reason
@@ -878,7 +892,7 @@ def test_config_without_line_is_unverified(tmp_path):
 
 def test_config_verification_never_verified_on_fixture():
     """No config/app remediation on the real fixture may claim verified."""
-    data = json.loads((VULN / ".vulnora/assessments/815c6d0ee1f0.json").read_text())
+    data = json.loads(GOLDEN_ASSESSMENT.read_text())
     findings = [Finding.model_validate(f) for f in data["findings"]]
     eng = _eng(VULN)
     for f in findings:
@@ -890,7 +904,7 @@ def test_config_verification_never_verified_on_fixture():
 
 # --- Stage 5: canonical + integration ----------------------------------------
 def _stored_assessment():
-    data = json.loads((VULN / ".vulnora/assessments/815c6d0ee1f0.json").read_text())
+    data = json.loads(GOLDEN_ASSESSMENT.read_text())
     return [Finding.model_validate(f) for f in data["findings"]]
 
 

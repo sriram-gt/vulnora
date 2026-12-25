@@ -10,14 +10,16 @@ const RISK_BANDS = ["critical", "high", "medium", "low", "minimal", "unassessed"
 const PAGE_SIZE = 20;
 
 /** Cross-assessment findings list (Phase 8 Milestone 4), restyled
- * as a security-intelligence workspace (redesign §5): a PageHeader,
- * a compact toolbar with the search always visible and the grouped
- * filters behind a toggle, the server facet risk distribution, and
- * one composed .vn-finding-row block per canonical finding — not a
- * default HTML table. Filtering, sorting and pagination all still
- * happen server-side (GET /api/findings); the browser only ever
- * holds one page. Severity is the vulnerability's severity, not
- * proof it is exploitable in this application. */
+ * as a security-intelligence workspace (Phase 10 quality
+ * correction): a PageHeader, a compact toolbar with the search
+ * always visible and the grouped filters behind a toggle, the
+ * server facet risk distribution as a flat section, and one flat
+ * .vn-finding-row per canonical finding, separated by hairlines —
+ * not a default HTML table and not a stack of cards. Filtering,
+ * sorting and pagination all still happen server-side
+ * (GET /api/findings); the browser only ever holds one page.
+ * Severity is the vulnerability's severity, not proof it is
+ * exploitable in this application. */
 export default function Findings() {
   const [page, setPage] = useState<PagedFindings | null>(null);
   const [error, setError] = useState("");
@@ -71,7 +73,6 @@ export default function Findings() {
   return (
     <div className="vn-page">
       <PageHeader
-        eyebrow="Security intelligence"
         title="Findings"
         description={
           <>
@@ -160,7 +161,7 @@ export default function Findings() {
             </div>
           )}
 
-          <div className="vn-card mb-4">
+          <div className="vn-section mb-6">
             <RiskDistribution
               title="Risk distribution (this filter, all pages)"
               counts={page.by_risk_band}
@@ -184,7 +185,7 @@ export default function Findings() {
             <p className="mt-6 text-ink-muted">No findings match these filters.</p>
           ) : (
             <>
-              <div className="space-y-3">
+              <div className="border-b border-line">
                 {items.map((f) => <FindingRow key={`${f.assessment_id}:${f.id}`} f={f}
                   expanded={!!expanded[f.id]}
                   onToggle={() => setExpanded((prev) => ({ ...prev, [f.id]: !prev[f.id] }))} />)}

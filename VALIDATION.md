@@ -2,6 +2,8 @@
 
 **Date:** 2026-11-29 · **Scope:** the Vulnora codebase in `~/workspace/vulnora` only. No architecture redesign, no new major features, no cloud AI, no DAST, no multi-tenancy, no auto-remediation. This is **not** a production-security claim.
 
+**Phase 10 update:** §§1–10 are the freeze-era record (2026-11-29) plus the Phase 9 verification (§10.6) and are preserved as history. The current baselines, test commands, and limitations are in **§11 (2026-12-02)**. Where §11 and an earlier section disagree, §11 governs for the merged tree.
+
 **Before → after (rerun, see §8):**
 
 | Fixture | Before | After | Δ | Reason |
@@ -327,6 +329,9 @@ Security hardening, branch `feature/security-hardening` (base `2014b4d`, merged 
 
 ## Reproduction commands
 
+> Freeze-era commands (2026-11-29), preserved as history. For the
+> current tree use §11.8 instead.
+
 ```bash
 cd ~/workspace/vulnora
 .venv/bin/python -m pytest tests/ -q                                   # 41 passed
@@ -339,5 +344,258 @@ curl -s http://127.0.0.1:8000/api/assessments
 curl -s "http://127.0.0.1:8000/api/findings?assessment_id=3338c6437c37" | python3 -c "import json,sys;print(len(json.load(sys.stdin)))"
 ss -tlnp | grep 8000   # expect 127.0.0.1:8000 only
 cd web && npm run build
+```
+
+## 11. Phase 10 update (2026-12-02, merged tree `754f45d`)
+
+Phase 10 (testing, benchmarking & release) is in progress on branch
+`feature/testing-benchmarking-release`. This section records what was
+verified for Phase 10 and what is still pending at integration. It
+does not rewrite §§1–10: those are the freeze-era record plus the
+Phase 9 verification, and they stand as history. Where this section
+disagrees with an earlier one, this section governs for the merged
+tree.
+
+### 11.1 True baseline — the 812/0 figure is superseded
+
+The Phase 9 record (§10.6, `PLAN-PHASES.md` §Phase 9) says the
+backend suite was **812 passed, 0 failed** on the Phase 9 feature
+branch (2026-12-01). Re-running the suite on the **merged tree**
+gives a different result:
+
+| Suite | Merged tree, 2026-12-02 | Phase 9 feature branch, 2026-12-01 |
+|---|---|---|
+| Backend (`pytest tests/ -q`) | **806 passed, 6 failed** | 812 passed, 0 failed |
+| Frontend (`cd web && npm run test`) | **68 passed (13 files)** | 68 passed (13 files) |
+| Production build (`cd web && npm run build`) | **clean** — JS 266.92 kB / 79.19 kB gzip, CSS 32.15 kB / 7.08 kB gzip (re-verified by the docs workstream: build passed in 7.28 s; build wall time varies with machine load, 1.88–7.28 s observed, so only the sizes are pinned) | clean, 1.88 s, same sizes |
+
+All 6 backend failures are the **same class: OSV-cache expiry**.
+Each failing test asserts exit 0 / full coverage (or a warm-scan
+property) on a fixture whose OSV cache entry aged past its 24-hour
+TTL (`VULNORA_OSV_CACHE_TTL_HOURS`, default 24); the cache cannot
+refresh on this VM because live OSV is impossible here (the offline-
+DB host returns 403 — see §11.6). The failing tests are:
+
+- `test_stage5_state_fixture_migration`
+- `test_first_phase4_scan_on_vulnerable_fixture_is_existing_not_new`
+- `test_warm_scan_all_existing_first_seen_preserved`
+- `test_delete_secret_file_resolves_its_findings`
+- `test_recovery_warning_in_cli_output_and_assessment`
+- `test_live_tmp_copy_scan_html`
+
+Fixing them is Phase 10 §6 work (workstream 3) via the existing
+OSV-only-partial helpers. **No fixture, finding, severity, or
+product behaviour is implicated** — the product correctly reports
+these scans as partial (exit 3, OSV only); it is the tests that
+assert full coverage. The 812/0 figure must not be quoted as the
+current state anywhere; `README.md` and `PLAN-PHASES.md` now cite
+806/6. **Update (coordinator final run on the finished branch tree,
+2026-12-02): the 6 sites are fixed and the full suite is 855 passed,
+0 failed (941.52 s); frontend 68 passed; production build clean.**
+
+### 11.2 Fixture assertions — layered counts (raw 97/56 → post-dedup 54 → canonical 51)
+
+Do not quote a single fixture number. There are three layers:
+
+| Layer | Vulnerable | Clean | What it is |
+|---|---|---|---|
+| **Raw scanner findings** | **97** warm (2 gitleaks + 2 semgrep + 43 trivy + 41 osv + 9 vulnora-check) / **56** cold (OSV unavailable: 2+2+43+0+9) | **0** | `scanner_details` in the assessment JSON (verified on a fresh cold scan 2026-12-02, assessment `aa258d20dec4`). |
+| **Post-per-scanner-dedup (Phase 0 frozen baseline)** | **54** (8 critical / 21 high / 21 medium / 4 low) | **0** | The Phase 0 audit count (`PLAN-PHASES.md` §0.1). OSV's 41 findings are all Trivy duplicates (verified by set difference on the stored 2026-12-01 assessment `63bd981f4b88`); Trivy's 2 secret findings duplicate Gitleaks' 2 JWTs in `.env.local`. |
+| **Canonical (Phase 5+, enforced)** | **51** (5 / 21 / 21 / 4) | **0** | What the dashboard, reports, and API show. Canonical per-scanner (`summary.by_scanner`): gitleaks 2, semgrep 2, trivy 43, vulnora-check 8 — OSV's 41 corroborate into Trivy findings; the 2 Trivy secret findings merge into Gitleaks. |
+
+The 54 → 51 difference is exactly the Phase 5 service-role
+collapse (4 counted findings on one credential — Gitleaks `jwt` in
+`.env.local`, Semgrep service-role-in-code in
+`lib/supabase-client.ts`, Vulnora `VULNORA-NEXTJS-003` in `.env.local`
+and in `lib/supabase-client.ts` — → one canonical finding; the
+anon-key canonical was already a singleton after the dedup step, so
+it absorbs nothing). The raw 97/56 must remain explainable/traceable; the
+canonical 51 is the enforced count. `PLAN-PHASES.md` §Phase 10
+previously said E2E tests should "assert the §0.1 counts (54/0)";
+that wording was stale for the canonical layer and is corrected
+there to the layered assertion.
+
+**Independent cold scans run for this update** (fresh fixture
+copies in `/tmp`, `--no-cache`, `VULNORA_MIN_TMP_MB=10`, 2026-12-02):
+
+| Fixture | Result | Assessment | Exit | Scanner statuses |
+|---|---|---|---|---|
+| Vulnerable (`/tmp/ws6-vuln`) | **51** (5/21/21/4), risk bands **8/17/22/4** | `fd5317ff86f4` | 3 (partial, OSV only) | gitleaks ok 2, semgrep ok 2, trivy ok 43, osv-scanner **unavailable** 0, vulnora-check ok 9 |
+| Clean (`/tmp/ws6-clean`) | **0** | `62992c651382` | 3 (partial, OSV only) | osv-scanner unavailable; all other scanners ok, 0 findings |
+
+CVE-2026-75604 on the cold run: severity **critical**, risk **45.0
+(medium)**, applicability `not_applicable_in_config`, reachability
+`unproven`, confidence `single-source` — the D6 mechanism (OSV
+corroboration unavailable, so the finding scores single-source
+instead of corroborated). This is the documented behaviour, not a
+model defect; do not "fix" the risk model. With a valid OSV cache
+(warm scan) the same finding is 50.0 (high) and the bands are
+**8/18/21/4** (Phase 9 record, §10.6). Both variants are correct;
+which one a run shows depends only on OSV-cache validity.
+
+**Clean fixture history (for traceability):** freeze-era clean was
+30 findings (Next 14.2.32 / lodash 4.17.21, §§1–2 above); since the
+2026-11-30 dependency upgrades (Next 15.5.29) it scans **0**. The
+§§1–2 audit table describes the old dependency tree and is
+preserved as history; it does not describe the current clean
+fixture.
+
+### 11.3 Cache verification
+
+Verified in Phase 9 (§10.6) and unchanged since: warm == `--no-cache`
+finding IDs (51); remediation identical modulo OSV attribution;
+risk identical modulo the D6 confidence drop (41 findings −5 cold,
+disclosed via `coverage_limited` + the limitation text). Cache
+format is **v3** (Phase 7); OSV entries expire after a 24-hour TTL
+(`VULNORA_OSV_CACHE_TTL_HOURS`); Trivy entries invalidate exactly
+when the vulnerability DB updates (`UpdatedAt` is part of the key).
+**Re-verified in Phase 10** (`tests/test_cache_regression.py`,
+14 passed): cold (`--no-cache`) == warm == cold again on
+substantive findings + risk; `--cache-info` / `--clear-cache`;
+invalidation on tree change, Gitleaks config change, rules change,
+scanner version change, and Trivy DB change; `store()` refuses
+non-ok results; stale format version invalidated; OSV TTL 24 h
+default + env override + live expired-entry behaviour; full-scan
+fallback on missing and corrupt `state.json`; incremental
+new → resolve → reappear with a real Gitleaks JWT finding;
+partial-coverage never resolves unobserved findings;
+remediation state persists across rescans and flips
+completed → reopened exactly on reappearance.
+
+### 11.4 Determinism verification
+
+Determinism of parallel scans (identical finding-id sets across
+runs; parallel ids == sequential ids) was verified in Phase 1
+(`PLAN-PHASES.md` §Phase 1) and has not regressed in any later
+phase's fixture results (51/0 stable from Phase 5 through the §11.2
+runs). **Re-verified in Phase 10 as an automated test**
+(`tests/test_determinism_real.py`, 7 passed): 3 consecutive real
+scans byte-identical on substantive content (IDs, canonical IDs,
+severity, evidence, risk scores/bands, remediation, scanner
+statuses; raw 56 → 51 merged; bands 8/17/22/4 partial variant);
+`--max-workers 1` vs `5` produce identical merged assessments.
+Fields that legitimately vary (assessment id / `created_at` /
+`previous_assessment_id`, `first_seen` / `last_seen`, `lifecycle`,
+`remediation_state_updated_at`, risk `assessed_at` / `computed_at`,
+remediation `verified_at`, cache section, durations,
+`change_summary` / `lifecycle_summary`) are documented in the test
+module docstring and stripped in comparisons.
+
+### 11.5 Security boundary verification
+
+The security boundaries below were verified in Phase 9 (§10.6 and
+`PLAN-PHASES.md` §Phase 9) and are **not re-verified in this
+section** — the docs workstream ran no security tests and no full
+suite; the figures are cited from the Phase 9 record, which stands
+unless the Phase 10 independent review (workstream 8) finds
+otherwise:
+
+- Isolation adversarial tests: 29 passed (`tests/test_isolation.py`)
+  + 7 passed (`tests/test_vulnora_dir.py`) — sandbox as `nobody`
+  (uid/gid 65534), read-only project, no network, seccomp, fail-closed.
+- Auth / scan roots / endpoint hardening: 28 + 25 + 23 passed, plus
+  12 (`test_scan_jobs`) + 3 (`test_security_status`) — unauthenticated
+  401 on every protected route, rotation/revocation/CSRF/Origin,
+  traversal + nested-symlink escapes blocked, TOCTOU re-validation.
+- Redaction adversarial tests: 70 passed — nested JSON, URLs, PEM
+  blocks, encoded/escaped, remediation snippets, reports/exports.
+- Integrity: 21 passed (`tests/test_integrity.py`) + 45
+  (`tests/test_cache.py`) — all four binaries hash-verified against
+  vendor checksum files.
+- Independent security review (§13 in the Phase 9 record): 0
+  Critical, 4 High + 3 Medium + 5 Low, **all fixed with regression
+  tests**.
+- Live auth smoke (Phase 9): unauthenticated/wrong/query-token 401,
+  login 200 + HttpOnly cookie + 43-char CSRF, scan `/etc` 400 with
+  CSRF / 403 without, scan `$HOME` 400.
+
+Spot-checks performed for this update (code reading only, 2026-12-02):
+the six Phase 9 security docs were checked against the
+implementation and **no concrete inaccuracy was found** —
+`vulnora_` token prefix + 256-bit generation + SHA-256-only storage
+in `server/data/auth.json` (0600) + 12 h HttpOnly session cookie +
+in-memory CSRF (`server/auth.py`); denied dirs `/etc /proc /sys
+/dev /root` plus `$HOME/.ssh/.gnupg/.aws` (`server/app.py`
+`_DENIED`/`_denied_dirs`); sandbox uid/gid 65534, `--cap-drop ALL`,
+`--unshare-net` (`cli/vulnora_cli/sandbox.py`); `tools/checksums.json`
+manifest present; `requirements-semgrep-hashed.txt` pins exactly 31
+packages with hashes (Semgrep 1.79.0); threat model T1–T15 all
+present (`docs/THREAT-MODEL.md`); sandbox root-only limitation
+stated in `docs/SCANNER-ISOLATION.md`. If the Phase 10 independent
+review contradicts any of this, the review governs.
+
+### 11.6 Environment requirements
+
+- **Scanners (verified on this VM, 2026-12-02):** Gitleaks 8.30.1,
+  Semgrep 1.79.0 (pip), Trivy 0.76.2, OSV-Scanner 2.7.1,
+  Bubblewrap 0.9.0. Binaries are SHA-256-verified against
+  `tools/checksums.json` before execution; a mismatch makes the
+  scanner unavailable, never silently run.
+- **OSV is unavailable on this VM and cannot be provisioned here:**
+  sandboxed OSV runs offline-DB only and no offline DBs are cached;
+  the DB host returns 403. Every cold scan is therefore partial
+  (exit 3, OSV only). The finding total is still 51 because Trivy
+  corroborates the same CVEs, but cold scans lack OSV provenance
+  and OSV-attributed remediation detail; warm scans keep the cached
+  OSV results. Any host that provisions the OSV DBs gets full
+  coverage (exit 0) and the 8/18/21/4 band variant.
+- **Sandbox host dependence:** the Bubblewrap sandbox works as root
+  on this VM only; as an unprivileged user it fails and scans fail
+  closed (scanners unavailable, never unsandboxed). The CLI prints
+  the live probe result at the start of every scan; the probe is
+  the arbiter on any host. Docker/Podman/firejail are absent on
+  this VM. Do not scan arbitrary untrusted repositories when the
+  sandbox is unavailable or in the dev-only unsafe mode
+  (`VULNORA_UNSAFE_NO_SANDBOX=1`, never the default).
+- **Disk:** `/tmp` is a 512 MB tmpfs against the 500 MB pre-flight
+  floor (`VULNORA_MIN_TMP_MB`, default 500). Set
+  `VULNORA_MIN_TMP_MB=10` for fixture scans and tests on this VM;
+  leftover pytest scratch can otherwise spuriously fail real-scan
+  tests until cleaned.
+- **Server:** binds `127.0.0.1:8000` only (no `--host` option
+  exists); token-authenticated; scan roots default-deny
+  (`VULNORA_SCAN_ROOTS` unset → `$HOME` only).
+
+### 11.7 Known limitations (carried forward, unchanged)
+
+Sandbox as root on this VM only; OSV unavailable on this VM;
+Inter font file present locally but absent from GitHub `main` as
+last verified 2026-12-01 (dashboard falls back to system fonts on
+a fresh checkout — never substitute a fake font file; re-verify at
+release); in-memory scan jobs lost on restart; PDF is print-to-PDF
+only; `GET /api/assessments/{id}` has no top-level `total` (the
+frontend works around it with a tested fallback); no call-graph or
+runtime evidence (dependency reachability always unproven);
+credential liveness unknowable; redaction is structured, not a
+guarantee (see §4 and `docs/REDACTION.md` §8); dependency coverage
+is lockfile-bound; `BENCHMARKS.md` does not exist yet (workstream
+4 — the harness `scripts/benchmark.py` landed during this update,
+but no benchmark numbers are published yet); CI workflows exist as
+untracked files (`.github/workflows/ci.yml`,
+`.github/workflows/real-scanners.yml`, workstream 5) but no green
+run on the release commit has been recorded yet; the visible
+`prototype` header label in the
+dashboard is still present (`web/src/components/AppHeader.tsx`) —
+its removal is workstream 7's UI addendum, not yet landed at time
+of writing.
+
+### 11.8 Reproduction commands (Phase 10)
+
+```bash
+cd ~/workspace/vulnora
+git branch --show-current            # expect feature/testing-benchmarking-release; never main
+.venv/bin/python -m pytest tests/ -q   # true baseline 2026-12-02: 806 passed, 6 failed (OSV-cache-expiry class, §11.1)
+cd web && npm run test               # 68 passed (13 files)
+cd web && npm run build              # clean; JS 266.92 kB / 79.19 kB gzip
+
+# Fixture scans (fresh copies; never scan the fixtures in place — scans write .vulnora/ into the target)
+rm -rf /tmp/vuln-v /tmp/vuln-c && cp -r fixtures/vulnerable-nextjs-supabase /tmp/vuln-v && cp -r fixtures/clean-nextjs-supabase /tmp/vuln-c
+VULNORA_MIN_TMP_MB=10 PYTHONPATH=cli .venv/bin/python -m vulnora_cli scan /tmp/vuln-v --no-cache   # expect 51 (5/21/21/4), bands 8/17/22/4, exit 3 partial OSV-only
+VULNORA_MIN_TMP_MB=10 PYTHONPATH=cli .venv/bin/python -m vulnora_cli scan /tmp/vuln-c --no-cache   # expect 0, exit 3 partial OSV-only
+# Warm scan (second run on the same copy) reuses the cache; expect exit 0 only if the OSV cache is valid (≤24 h old)
+VULNORA_MIN_TMP_MB=10 PYTHONPATH=cli .venv/bin/python -m vulnora_cli scan /tmp/vuln-v              # expect 51, bands 8/18/21/4 if OSV cache valid
+
+# Scanner versions
+bwrap --version; tools/gitleaks --version; tools/trivy --version | head -1; tools/osv-scanner --version; .venv/bin/semgrep --version
 ```
 
