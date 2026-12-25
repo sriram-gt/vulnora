@@ -490,6 +490,18 @@ def test_real_authenticated_scan_of_denied_path_is_400(client, headers,
 
 # --- §5 Authentication enforced for API-driven scans (REAL) -----------------
 
+def _assert_scan_accepted(resp, project: Path, fake_cli):
+    assert resp.status_code == 202, resp.text
+    job_id = resp.json()["job_id"]
+    assert job_id
+    # A 202 can arrive before the worker calls the CLI. start_scan holds
+    # SCAN_LOCK from before dispatch until the worker exits.
+    if not scan_jobs_mod.SCAN_LOCK.acquire(timeout=10):
+        pytest.fail(f"Scan job {job_id} did not finish within 10 seconds")
+    scan_jobs_mod.SCAN_LOCK.release()
+    assert fake_cli == [(str(project.resolve()), job_id)]
+
+
 def test_real_api_scan_auth_matrix(client, headers, workdir, fake_cli):
     """REAL (TestClient, real app code): the auth matrix for
     POST /api/scans itself — no credential 401, token in the query
@@ -508,10 +520,9 @@ def test_real_api_scan_auth_matrix(client, headers, workdir, fake_cli):
     assert client.post("/api/scans", json=body,
                        headers={"Authorization": "Bearer"}
                        ).status_code == 401
+    assert scan_jobs_mod.JOBS.list() == []
     resp = client.post("/api/scans", json=body, headers=headers)
-    assert resp.status_code == 202, resp.text
-    assert resp.json()["job_id"]
-    assert len(fake_cli) == 1
+    _assert_scan_accepted(resp, project, fake_cli)
 
 
 def test_real_api_scan_session_cookie_requires_csrf(client, workdir,
@@ -534,10 +545,10 @@ def test_real_api_scan_session_cookie_requires_csrf(client, workdir,
     assert client.post("/api/scans", json=body,
                        headers={"X-Vulnora-CSRF": "wrong"}
                        ).status_code == 403
+    assert scan_jobs_mod.JOBS.list() == []
     resp = client.post("/api/scans", json=body,
                        headers={"X-Vulnora-CSRF": csrf})
-    assert resp.status_code == 202, resp.text
-    assert len(fake_cli) == 1
+    _assert_scan_accepted(resp, project, fake_cli)
 
 
 def test_real_api_scan_bearer_needs_no_csrf(client, headers, workdir,
@@ -548,8 +559,7 @@ def test_real_api_scan_bearer_needs_no_csrf(client, headers, workdir,
     project = _project(workdir)
     resp = client.post("/api/scans", json={"path": str(project)},
                        headers=headers)
-    assert resp.status_code == 202, resp.text
-    assert len(fake_cli) == 1
+    _assert_scan_accepted(resp, project, fake_cli)
 
 
 # --- §6 Binary integrity checks run: hash-first gating (REAL) ---------------
