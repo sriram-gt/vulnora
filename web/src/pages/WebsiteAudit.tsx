@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { ApiError, api } from "../api";
 import PageHeader from "../components/PageHeader";
 import { SeverityBadge } from "../components/SeverityBadge";
-import type { WebsiteReport } from "../websiteReport";
+import { websiteSeverities, type WebsiteReport, type WebsiteSeverity } from "../websiteReport";
 
 const urlHelp = "Use a public HTTP or HTTPS URL on its default port. Leave out credentials, query strings and fragments.";
 function isSupportedInput(raw: string): boolean {
@@ -30,6 +30,32 @@ const checkNames = new Map([
 const coverageNames = { observed: "Observed", partial: "Partial", not_checked: "Not checked", failed: "Failed" };
 
 function Results({ report }: { report: WebsiteReport }) {
+  const [severity, setSeverity] = useState<"all" | WebsiteSeverity>("all");
+  const [exportError, setExportError] = useState(false);
+  const observed = report.coverage.filter(c => c.status === "observed").length;
+  const visible = severity === "all" ? report.findings : report.findings.filter(f => f.severity === severity);
+  function downloadReport() {
+    setExportError(false);
+    // Use the validated, projected response, not form data or the filtered list.
+    // Nothing is uploaded or fetched; only a user click writes a local copy.
+    try {
+      const file = new Blob([JSON.stringify(report, null, 2) + "\n"], { type: "application/json;charset=utf-8" });
+      const href = URL.createObjectURL(file);
+      const link = document.createElement("a");
+      try {
+        link.href = href;
+        link.download = "vulnora-website-audit.json"; // do not put the origin or URL in a filename
+        document.body.appendChild(link);
+        link.click();
+      } finally {
+        link.remove();
+        // Let the browser consume its download before releasing the object URL.
+        window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+      }
+    } catch {
+      setExportError(true);
+    }
+  }
   const state = {
     complete: "Passive checks complete", partial: "Partial audit", failed: "Audit failed",
   }[report.status];
@@ -44,7 +70,13 @@ function Results({ report }: { report: WebsiteReport }) {
             "This result covers only the passive checks on one response, not the security of the whole website."}
       </p>
 
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <button className="vn-btn" type="button" onClick={downloadReport}>Download JSON report</button>
+        <p className="vn-meta">Includes the site origin, all observations, coverage and limits.</p>
+      </div>
+      {exportError && <p role="alert" className="text-danger mt-2">The report could not be downloaded. Your results are still shown below.</p>}
       <h3 className="vn-card-title mt-6">Coverage</h3>
+      <p className="vn-meta mt-1">{observed} of {report.coverage.length} reported check areas fully observed on this response.</p>
       <ul className="divide-y divide-line border-y border-line mt-2">
         {report.coverage.map((c, i) => <li key={i} className="py-3">
           <p className="text-ink">{checkNames.get(c.check) ?? c.check} · <span className={c.status === "observed" ? "text-ink-body" : "text-warn"}>{coverageNames[c.status]}</span></p>
@@ -54,7 +86,19 @@ function Results({ report }: { report: WebsiteReport }) {
       <h3 className="vn-card-title mt-6">Configuration observations</h3>
       {report.findings.length > 0 ? <>
         <p className="vn-meta mt-1">These observations are not proof of an exploitable vulnerability.</p>
-        <ul className="divide-y divide-line">{report.findings.map((f, i) => <li key={i} className="py-4">
+        <div className="my-3 flex flex-wrap items-center gap-3">
+          <label htmlFor="website-severity" className="text-sm font-semibold">Filter by severity</label>
+          <select id="website-severity" className="vn-field" value={severity}
+            onChange={event => setSeverity(event.target.value as typeof severity)}>
+            <option value="all">All severities</option>
+            {websiteSeverities.map(s => <option key={s} value={s}>{s[0].toUpperCase() + s.slice(1)}</option>)}
+          </select>
+          <span aria-live="polite" aria-atomic="true" className="vn-meta">
+            Showing {visible.length} of {report.findings.length} observations.
+          </span>
+        </div>
+        {visible.length === 0 && <p className="vn-meta">No observations match this filter. Select another severity or all severities.</p>}
+        <ul className="divide-y divide-line">{visible.map((f, i) => <li key={i} className="py-4">
           <h4 className="font-semibold text-ink">{f.title}</h4>
           <p className="mt-1 flex flex-wrap items-center gap-2 text-sm">
             Severity <SeverityBadge severity={f.severity} /> · Confidence: {f.confidence} · <code>{f.rule_id}</code>
@@ -88,7 +132,11 @@ export default function WebsiteAudit() {
     running.current = true;
     setBusy(true);
     setError("");
-    try { setReport(await api.auditWebsite(target, authorized)); }
+    try {
+      const result = await api.auditWebsite(target, authorized);
+      if (result.target !== new URL(target).origin) throw new Error("Unexpected report origin");
+      setReport(result);
+    }
     catch (e) { setError(failureText(e)); }
     finally { running.current = false; setBusy(false); }
   }

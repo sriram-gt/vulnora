@@ -161,3 +161,118 @@ with patch.object(transport, "observe", return_value=page), patch("socket.socket
             with patch.object(audit.transport, "observe", return_value=dataclasses.replace(PAGE, **change)), redirect_stdout(stream):
                 self.assertEqual(main(["website-audit", URL, "--authorized", "--json"]), 3)
             self.assertEqual(json.loads(stream.getvalue())["status"], expected)
+
+
+    def test_markup_gap_gives_one_actionable_response_specific_reason(self):
+        examples = (
+            ({"status": 302}, "not a successful page"),
+            ({"status": 204}, "does not carry page content"),
+            ({"headers": (("content-type", "text/plain/PRIVATE"),)}, "text/html content type"),
+            ({"headers": (("content-type", "text/html"), ("content-type", "text/html"))}, "unambiguous"),
+            ({"headers": (*PAGE.headers, ("Content-Encoding", "PRIVATE"))}, "encoded"),
+            ({"headers": (*PAGE.headers, ("Content-Disposition", "attachment; filename=PRIVATE"))}, "download"),
+            ({"body": ""}, "No static HTML body"),
+            ({"body_truncated": True}, "size cap"),
+            ({"status": 206}, "HTTP 206"),
+        )
+        for change, reason in examples:
+            with self.subTest(change=change):
+                report = self.run_audit(dataclasses.replace(PAGE, **change))
+                gap = next(row for row in report["coverage"] if row["check"] == "page_markup")
+                self.assertEqual(report["status"], "partial")
+                self.assertIn(gap["status"], {"not_checked", "partial"})
+                self.assertIn(reason, gap["detail"])
+                self.assertNotIn("PRIVATE", json.dumps(report))
+
+    def test_partial_transport_keeps_only_individually_verified_metadata(self):
+        for change, known, unknown in (
+            ({"tls_expires": "PRIVATE"}, "TLS 1.3", "expiry is unavailable"),
+            ({"tls_protocol": "PRIVATE"}, "2037-01-01", "protocol is unavailable"),
+        ):
+            with self.subTest(change=change):
+                report = self.run_audit(dataclasses.replace(PAGE, **change))
+                transport = next(row for row in report["coverage"] if row["check"] == "transport")
+                self.assertEqual(transport["status"], "partial")
+                self.assertIn(known, transport["detail"])
+                self.assertIn(unknown, transport["detail"])
+                self.assertNotIn("PRIVATE", json.dumps(report))
+
+    def test_partial_parse_preserves_prior_positive_without_assuming_full_coverage(self):
+        prior = WebsiteFinding("TEST-STATIC", "Static finding", "low", "Earlier markup", "Review")
+        with patch.object(audit.html, "check_html",
+                          side_effect=audit.html.HTMLInspectionIncomplete([prior])):
+            report = self.run_audit(PAGE)
+        self.assertEqual(report["status"], "partial")
+        self.assertIn(prior.rule_id, [f["rule_id"] for f in report["findings"]])
+        self.assertEqual(report["coverage"][-1]["status"], "partial")
+        self.assertIn("parser stopped early", report["coverage"][-1]["detail"])
+
+    def cli(self, page, *opts):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from vulnora_cli.__main__ import main
+        output = StringIO()
+        with patch.object(audit.transport, "observe", return_value=page) as observe, redirect_stdout(output):
+            code = main(["website-audit", page.url, "--authorized", *opts])
+        observe.assert_called_once_with(page.url)
+        self.assertNotIn("private-", output.getvalue())
+        return code, output.getvalue()
+
+    def test_threshold_is_inclusive_and_changes_only_exit_not_evidence(self):
+        # Fixed sample containing a medium finding and several lower findings.
+        page = dataclasses.replace(PAGE, body='<script src="http://external.example/private-asset"></script>')
+        code, default = self.cli(page, "--json")
+        self.assertEqual(code, 0)
+        reference = json.loads(default)
+        self.assertTrue(any(f["severity"] == "medium" for f in reference["findings"]))
+        for level, expected in (("info", 1), ("low", 1), ("medium", 1), ("high", 0), ("critical", 0)):
+            with self.subTest(level=level):
+                code, output = self.cli(page, "--fail-on", level, "--json")
+                self.assertEqual(code, expected)
+                gated = json.loads(output)
+                self.assertEqual(set(gated), set(reference))
+                for k in reference.keys() - {"checked_at"}:
+                    self.assertEqual(gated[k], reference[k])
+        code, output = self.cli(page, "--fail-on", "medium")
+        self.assertEqual(code, 1)
+        self.assertIn("Checked at:", output)
+        self.assertIn("medium: 1", output)
+        self.assertIn("Evidence (observed):", output)
+        self.assertIn("1 matching finding(s)", output)
+
+    def test_coverage_failure_always_precedes_finding_threshold(self):
+        for change, status in (({"body_truncated": True}, "partial"), ({"status": None}, "failed")):
+            with self.subTest(status=status):
+                page = dataclasses.replace(PAGE, **change)
+                code, output = self.cli(page, "--fail-on", "info", "--json")
+                report = json.loads(output)
+                self.assertEqual(code, 3)
+                self.assertEqual(report["status"], status)
+                if status == "partial":
+                    self.assertTrue(report["findings"])  # Present, not hidden by threshold.
+                code, output = self.cli(page, "--fail-on", "info")
+                self.assertEqual(code, 3)
+                self.assertIn("threshold not evaluated", output)
+                if status == "failed":
+                    self.assertIn("not a clean result", output)
+
+    def test_complete_empty_report_never_fails_threshold_or_certifies_site(self):
+        with patch.object(audit.headers, "check_headers", return_value=[]), \
+             patch.object(audit.html, "check_html", return_value=[]):
+            code, output = self.cli(PAGE, "--fail-on", "info")
+        self.assertEqual(code, 0)
+        self.assertIn("0 matching finding(s)", output)
+        self.assertIn("by these passive checks on this response", output)
+        self.assertIn("does not prove", output)
+
+
+    def test_http_206_does_not_upgrade_positive_markup_evidence_to_complete(self):
+        page = dataclasses.replace(PAGE, status=206, body='<script src="http://assets.example/private-js"></script>')
+        code, output = self.cli(page, "--json", "--fail-on", "medium")
+        self.assertEqual(code, 3)
+        report = json.loads(output)
+        self.assertEqual(report["status"], "partial")
+        finding = next(f for f in report["findings"] if f["rule_id"] == "WEB-HTML-MIXED-ACTIVE")
+        self.assertEqual(finding["confidence"], "limited-sample")
+        self.assertIn("confirm the declaration in the full document", finding["evidence"])
+        self.assertEqual(next(c["status"] for c in report["coverage"] if c["check"] == "page_markup"), "partial")

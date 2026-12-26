@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from html.parser import HTMLParser
+from ipaddress import IPv4Address, IPv6Address
 from urllib.parse import urlsplit
 
 from .model import PageObservation, WebsiteFinding
@@ -11,6 +13,11 @@ MAX_HTML_CHARS = 262_144
 _MIXED = "WEB-HTML-MIXED-ACTIVE"
 _PASSWORD = "WEB-HTML-PASSWORD-ACTION"
 _SRI = "WEB-HTML-SCRIPT-INTEGRITY"
+_PASSWORD_GET = "WEB-HTML-PASSWORD-GET"
+_OPENER = "WEB-HTML-EXPLICIT-OPENER"
+_HTML_SPACE = " \t\n\f\r"
+_REL_SPACE = re.compile(r"[ \t\n\f\r]+")
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _JS_TYPES = frozenset({"", "module", "text/javascript", "application/javascript",
                        "text/ecmascript", "application/ecmascript"})
 
@@ -52,10 +59,29 @@ def _origin(value: str) -> tuple[str, str, int] | None:
         if not parsed.hostname:
             return None
         port = parsed.port
-        return parsed.scheme, parsed.hostname, port if port is not None else (
+        host = parsed.hostname
+        if ":" in host:
+            host = str(IPv6Address(host))  # Compare equivalent IPv6 literals as one origin.
+        elif not re.fullmatch(r"[a-zA-Z0-9._-]+", host):
+            return None
+        elif re.fullmatch(r"(?:[0-9]+|0[xX][a-fA-F0-9]*)", host.rstrip(".").split(".")[-1]):
+            # Legacy numeric IPv4 spellings are browser-dependent; only compare
+            # canonical dotted decimal literals.
+            host = str(IPv4Address(host))
+        return parsed.scheme, host, port if port is not None else (
             443 if parsed.scheme == "https" else 80)
     except ValueError:
         return None
+
+
+def _web_form_action(action: str) -> bool:
+    """Ignore explicit non-HTTP schemes and ambiguous authorities; never resolve a URL."""
+    action = action.strip(_HTML_SPACE)
+    if "\\" in action or any(ord(c) < 32 or ord(c) == 127 for c in action):
+        return False
+    if action.startswith("//"):
+        return _origin("https:" + action) is not None
+    return not _SCHEME.match(action) or _origin(action) is not None
 
 
 class _Markup(HTMLParser):
@@ -71,6 +97,9 @@ class _Markup(HTMLParser):
         self.inert_stack: list[str] = []
         self.plaintext = False
         self.form_http: bool | None = None
+        self.form_get = False
+        self.fieldsets: list[bool] = []
+        self.datalist_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in {"template", "svg", "math"}:
@@ -80,28 +109,54 @@ class _Markup(HTMLParser):
         if tag == "plaintext":
             self.plaintext = True
             return
-        if tag not in {"script", "link", "iframe", "form", "input"}:
+        if tag == "fieldset":
+            # Conservative: omit all controls in a disabled fieldset, including
+            # the first-legend exception, rather than infer full browser form ownership.
+            self.fieldsets.append(bool(self.fieldsets and self.fieldsets[-1])
+                                  or any(k == "disabled" for k, _ in attrs))
+            return
+        if tag == "datalist":
+            self.datalist_depth += 1
+            return
+        if tag not in {"script", "link", "iframe", "form", "input", "a", "area"}:
             return
         # First duplicate wins in HTML; retain only the attributes used by the checks.
         fields: dict[str, str] = {}
         for name, value in attrs:
-            if name in {"src", "href", "rel", "integrity", "type", "action", "form",
-                        "method", "disabled", "srcdoc"}:
+            if name == "name" and tag == "input":
+                fields.setdefault("has_name", "yes" if value else "")
+            elif name in {"src", "href", "rel", "integrity", "type", "action", "form",
+                          "method", "disabled", "srcdoc", "target", "download"}:
                 fields.setdefault(name, value or "")
         if tag == "form":
             if self.form_http is None:
                 action = _origin(fields.get("action", ""))
-                self.form_http = bool(action and action[0] == "http"
-                                      and fields.get("method", "").lower() != "dialog")
+                method = fields.get("method", "").lower()
+                self.form_http = bool(action and action[0] == "http" and method != "dialog")
+                # Missing, empty and invalid method keywords default to GET.
+                self.form_get = (method not in {"post", "dialog"}
+                                 and _web_form_action(fields.get("action", "")))
             return
         if tag == "input":
-            if (self.form_http and fields.get("type", "").lower() == "password"
-                    and "form" not in fields and "disabled" not in fields):
-                self.rules.add(_PASSWORD)
+            if (self.form_http is not None and fields.get("type", "").lower() == "password"
+                    and "form" not in fields and "disabled" not in fields
+                    and not (self.fieldsets and self.fieldsets[-1]) and not self.datalist_depth):
+                if self.form_http:
+                    self.rules.add(_PASSWORD)
+                if self.form_get and fields.get("has_name"):
+                    self.rules.add(_PASSWORD_GET)
             return
         if tag == "script" and fields.get("type", "").strip().lower() not in _JS_TYPES:
             return
-        if tag == "link" and "stylesheet" not in fields.get("rel", "").lower().split():
+        rel = _REL_SPACE.split(fields.get("rel", "").lower())
+        if tag in {"a", "area"}:
+            if (fields.get("target", "").lower() == "_blank" and "opener" in rel
+                    and "noreferrer" not in rel and "noopener" not in rel and "download" not in fields):
+                destination = _origin(fields.get("href", ""))
+                if destination is not None and destination != self.document:
+                    self.rules.add(_OPENER)
+            return
+        if tag == "link" and "stylesheet" not in rel:
             return
         if tag == "iframe" and "srcdoc" in fields:
             return
@@ -130,6 +185,19 @@ class _Markup(HTMLParser):
             return
         if tag == "form":
             self.form_http = None
+            self.form_get = False
+        elif tag == "fieldset" and self.fieldsets:
+            self.fieldsets.pop()
+        elif tag == "datalist" and self.datalist_depth:
+            self.datalist_depth -= 1
+
+
+class HTMLInspectionIncomplete(ValueError):
+    """Parsing stopped early. Only previously verified, sanitized findings are retained."""
+
+    def __init__(self, findings: list[WebsiteFinding]) -> None:
+        super().__init__("Static HTML inspection was incomplete.")
+        self.findings = tuple(findings)
 
 
 def check_html(observation: PageObservation) -> list[WebsiteFinding]:
@@ -138,13 +206,14 @@ def check_html(observation: PageObservation) -> list[WebsiteFinding]:
     if document is None or html_scope(observation) == "not_applicable":
         return []
     parser = _Markup(document)
+    incomplete = False
     try:
         parser.feed(observation.body[:MAX_HTML_CHARS])
         # Do not close() a partial sample: its final tag may be incomplete.
     except (AssertionError, ValueError):
-        # Older stdlib parsers may reject malformed declarations. Only return
-        # positively observed rules before that point, never an all-clear.
-        pass
+        # Some stdlib versions reject malformed declarations. Mark the check
+        # incomplete without including parser diagnostics or untrusted markup.
+        incomplete = True
     out = []
     if _MIXED in parser.rules:
         out.append(WebsiteFinding(
@@ -167,4 +236,21 @@ def check_html(observation: PageObservation) -> list[WebsiteFinding]:
                      "This is a hardening observation, not evidence of a compromised script.",
             remediation="For stable versioned scripts, consider Subresource Integrity or self-hosting.",
         ))
+    if _PASSWORD_GET in parser.rules:
+        out.append(WebsiteFinding(
+            rule_id=_PASSWORD_GET, title="Password form defaults to GET", severity="medium",
+            evidence="A form with a named password field declares or defaults to GET. "
+                     "A normal HTTP(S) GET submission can place the field in a URL. "
+                     "No form was submitted; submit controls or scripts may alter its behavior.",
+            remediation="Use POST over HTTPS for password forms and check submission overrides.",
+        ))
+    if _OPENER in parser.rules:
+        out.append(WebsiteFinding(
+            rule_id=_OPENER, title="Cross-origin new-tab link explicitly requests an opener", severity="info",
+            evidence="A link to another origin explicitly requests an opener for a new tab. "
+                     "The link was not opened; browser policy may still isolate the tabs.",
+            remediation="Remove rel=opener or use rel=noopener unless the opener relationship is required.",
+        ))
+    if incomplete:
+        raise HTMLInspectionIncomplete(out) from None
     return out

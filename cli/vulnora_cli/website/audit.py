@@ -10,7 +10,7 @@ from . import headers, html, transport
 from .model import PageObservation, WebsiteFinding
 
 LIMITATIONS = (
-    "Only the supplied URL is requested, once. Redirects, linked pages and assets are not followed.",
+    "At most one GET is sent, to the supplied URL only. Redirects, linked pages and assets are not followed.",
     "Only the initial response is inspected. JavaScript is not run, forms are not submitted, and authenticated pages are not tested.",
     "Server-side code, authorization, business logic, database policies and dependency vulnerabilities cannot be verified from this response.",
     "No exploit tests are run. A completed check or an empty findings list does not prove the absence of vulnerabilities.",
@@ -47,11 +47,17 @@ def _coverage(check: str, status: str, detail: str) -> dict:
     return {"check": check, "status": status, "detail": detail}
 
 
-def _finding(item: WebsiteFinding) -> dict:
+def _finding(item: WebsiteFinding, *, ranged_markup: bool = False) -> dict:
     # Allow-list the public fields. Do not serialize observations, exceptions or
     # additional detector diagnostics that might carry response values.
-    return {key: getattr(item, key) for key in
-            ("rule_id", "title", "severity", "evidence", "remediation", "confidence")}
+    projected = {key: getattr(item, key) for key in
+                 ("rule_id", "title", "severity", "evidence", "remediation", "confidence")}
+    if ranged_markup:
+        # A 206 sample need not start at the beginning of the document. Text
+        # appearing to be a declaration may be inert in the missing context.
+        projected["confidence"] = "limited-sample"
+        projected["evidence"] += " This is a partial representation; confirm the declaration in the full document."
+    return projected
 
 
 def _transport_coverage(origin: str, page: PageObservation) -> dict:
@@ -67,8 +73,34 @@ def _transport_coverage(origin: str, page: PageObservation) -> dict:
     except (ValueError, TypeError, OSError, OverflowError):
         end = None
     if protocol is None or end is None:
-        return _coverage("transport", "partial", "An HTTPS response was received, but protocol or certificate-expiry details could not be verified.")
+        parts = ["An HTTPS response was received."]
+        parts.append(f"The connection used {protocol}." if protocol else "The negotiated protocol is unavailable.")
+        parts.append(f"The presented certificate expires on {end} (UTC)." if end
+                     else "The certificate expiry is unavailable.")
+        return _coverage("transport", "partial", " ".join(parts))
     return _coverage("transport", "observed", f"The verified connection used {protocol}; the presented certificate expires on {end} (UTC). Other protocols were not tested.")
+
+
+def _markup_gap(page: PageObservation) -> str:
+    """Explain why markup was skipped, without interpolating any response value."""
+    if page.status is None or not 200 <= page.status < 300:
+        return "The response was not a successful page; its markup was not inspected."
+    if page.status in {204, 205}:
+        return "This status does not carry page content."
+    fields: dict[str, list[str]] = {}
+    for name, value in page.headers:
+        key = name.lower()
+        if key in {"content-type", "content-encoding", "content-disposition"}:
+            fields.setdefault(key, []).append(value.strip().lower())
+    if [v.partition(";")[0].strip() for v in fields.get("content-type", [])] != ["text/html"]:
+        return "No unambiguous text/html content type was declared."
+    if fields.get("content-encoding", []) not in ([], ["identity"]):
+        return "The representation was encoded or its encoding was ambiguous; no decoding was attempted."
+    if [v.partition(";")[0].strip() for v in fields.get("content-disposition", [])] not in ([], ["inline"]):
+        return "The response was a download or did not have an unambiguous inline disposition."
+    if not page.body:
+        return "No static HTML body was available."
+    return "The returned representation was not eligible for static markup inspection."
 
 
 def audit_website(url: str, *, authorized: bool = False) -> dict:
@@ -131,15 +163,21 @@ def audit_website(url: str, *, authorized: bool = False) -> dict:
     try:
         scope = html.html_scope(page)
         if scope in ("observed", "partial"):
-            findings.extend([_finding(item) for item in html.check_html(page)])
+            findings.extend([_finding(item, ranged_markup=page.status == 206) for item in html.check_html(page)])
         if scope == "observed":
             coverage.append(_coverage("page_markup", "observed", "The returned static HTML was inspected."))
         elif scope == "partial":
             report["status"] = "partial"
-            coverage.append(_coverage("page_markup", "partial", "Only part of the returned static HTML was available for inspection."))
+            detail = ("HTTP 206 supplied only part of the representation." if page.status == 206
+                      else "The static HTML sample was limited by the size cap.")
+            coverage.append(_coverage("page_markup", "partial", detail + " Only complete declarations in the sample were checked."))
         else:
             report["status"] = "partial"
-            coverage.append(_coverage("page_markup", "not_checked", "No inspectable successful HTML page was available; redirects, empty, encoded, and non-HTML responses are not treated as inspected pages."))
+            coverage.append(_coverage("page_markup", "not_checked", _markup_gap(page)))
+    except html.HTMLInspectionIncomplete as exc:
+        findings.extend(_finding(item, ranged_markup=page.status == 206) for item in exc.findings)
+        report["status"] = "partial"
+        coverage.append(_coverage("page_markup", "partial", "The static HTML parser stopped early; only earlier observations are reported."))
     except Exception:
         report["status"] = "partial"
         coverage.append(_coverage("page_markup", "failed", "Static HTML checks could not be completed."))

@@ -119,3 +119,75 @@ class HeaderReviewTests(unittest.TestCase):
                            ("X-Frame-Options", marker), ("Location", marker),
                            url=f"https://test.example/{marker}", body=marker)
         self.assertNotIn(marker, repr(check_headers(item)))
+
+    def test_referrer_only_explicit_cross_origin_url_policies(self):
+        for value in ("unsafe-url", "No-Referrer-When-Downgrade"):
+            result = check_headers(observation(HTML, HSTS, CSP, NOSNIFF, ("Referrer-Policy", value)))
+            with self.subTest(value=value):
+                self.assertEqual([f.rule_id for f in result], ["website.referrer.cross_origin_url"])
+                self.assertIn("No outgoing request", result[0].evidence)
+                self.assertEqual(result[0].confidence, "observed")
+        for value in ("", "not-a-policy", "strict-origin", "origin", "same-origin", "no-referrer",
+                      "strict-origin-when-cross-origin", "origin-when-cross-origin"):
+            with self.subTest(value=value):
+                self.assertFalse(check_headers(observation(HTML, HSTS, CSP, NOSNIFF, ("Referrer-Policy", value))))
+
+    def test_referrer_fallback_order_across_fields_and_lists(self):
+        for fields, flagged in [
+            (["unsafe-url", "no-referrer"], False),
+            (["strict-origin, unknown", "unsafe-url, future-token"], True),
+            (["unsafe-url, same-origin", ""], False),
+            (['"broken,unsafe-url,future"'], False),
+            (["not-unsafe-url"], False),
+        ]:
+            item = observation(HTML, HSTS, CSP, NOSNIFF, *(("Referrer-Policy", field) for field in fields))
+            with self.subTest(fields=fields):
+                self.assertEqual("website.referrer.cross_origin_url" in ids(item), flagged)
+
+    def test_referrer_review_not_applied_to_downloads_errors_or_non_html(self):
+        for item in [
+            observation(HTML, HSTS, ("Content-Disposition", "other"), ("Referrer-Policy", "unsafe-url")),
+            observation(HTML, HSTS, ("Content-Disposition", "inline"), ("Content-Disposition", "inline"),
+                        ("Referrer-Policy", "unsafe-url")),
+            observation(HTML, HSTS, ("Referrer-Policy", "unsafe-url"), status=302),
+            observation(("Content-Type", "application/json"), HSTS, ("Referrer-Policy", "unsafe-url")),
+        ]:
+            with self.subTest(item=item):
+                self.assertFalse(check_headers(item))
+
+    def test_first_nosniff_value_controls_observation(self):
+        for values, missing in [
+            (["nosniff", "junk"], False), (["junk", "nosniff"], True),
+            (["nOSnIfF,other"], False), (["other,nosniff"], True), (['"nosniff"'], True),
+        ]:
+            item = observation(HTML, HSTS, CSP, *(("X-Content-Type-Options", value) for value in values))
+            with self.subTest(values=values):
+                self.assertEqual("website.mime.nosniff" in ids(item), missing)
+
+    def test_partitioned_cookie_without_secure_redacted_and_deletion_skipped(self):
+        flags = "; SameSite=Lax; HttpOnly; pArTiTiOnEd"
+        item = observation(HSTS, ("Set-Cookie", "private-name=private-value" + flags),
+                           ("Set-Cookie", "deleted=private-value" + flags + "; Max-Age=0"),
+                           ("Set-Cookie", "ok=private-value" + flags + "; Secure"))
+        findings = [f for f in check_headers(item) if f.rule_id == "website.cookie.partitioned_without_secure"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn("1 Set-Cookie", findings[0].evidence)
+        self.assertNotIn("private-", repr(findings))
+        self.assertFalse(check_headers(observation(HSTS, ("Set-Cookie", "a=b" + flags + "; Secure"))))
+
+    def test_certificate_renewal_window_on_verified_https_only(self):
+        from unittest.mock import patch
+        import ssl
+
+        end = "Jun 30 12:00:00 2030 GMT"
+        seconds = ssl.cert_time_to_seconds(end)
+        for remaining, flagged in ((14*86400 + 1, False), (14*86400, True), (1, True), (0, False), (-1, False)):
+            with self.subTest(remaining=remaining), patch("vulnora_cli.website.headers.time.time",
+                                                        return_value=seconds - remaining):
+                self.assertEqual("website.tls.expiring_soon" in ids(observation(HSTS, tls_expires=end)), flagged)
+                self.assertNotIn("website.tls.expiring_soon", ids(observation(HSTS, tls_expires=end,
+                                                                               url="http://test.example/")))
+        for invalid in (None, "", "PRIVATE_CERT_MARKER"):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(check_headers(observation(HSTS, tls_expires=invalid)))
+        self.assertFalse(check_headers(observation(HSTS, tls_expires=end, error="tls_verification_failed")))

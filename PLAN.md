@@ -71,5 +71,5 @@ Scanner binaries are resolved in order: `VULNORA_TOOLS` env, `tools/` in repo, t
 
 ## Explicitly deferred
 
-Go launcher and production packaging; Postgres/Redis/Celery; cloud AI orchestration and LangGraph; Ollama (optional only if time permits at the very end — omitted if not); active DAST / broader deployed-target scanning beyond the bounded Phase 11 audit; ZAP, Nuclei, Checkov, Bandit, Hadolint; auto-remediation / code patching; multi-user auth, organisations, RBAC; compliance reporting; Windows/macOS packaging and code signing.
+Go launcher and production packaging; Postgres/Redis/Celery; cloud AI orchestration and LangGraph; Ollama (optional only if time permits at the very end — omitted if not); active DAST / broader deployed-target scanning beyond the bounded authorized website audit (Phases 11–12); ZAP, Nuclei, Checkov, Bandit, Hadolint; auto-remediation / code patching; multi-user auth, organisations, RBAC; compliance reporting; Windows/macOS packaging and code signing.
 

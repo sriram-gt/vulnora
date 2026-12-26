@@ -2,7 +2,7 @@
 
   python -m vulnora_cli scan <path> [--scanners gitleaks,semgrep,trivy,osv-scanner] [--max-workers N] [--scan-timeout SECONDS] [--no-fail-on-error] [--no-cache] [--clear-cache] [--cache-info]
   python -m vulnora_cli report <assessment-id> --project <path>
-  python -m vulnora_cli website-audit URL --authorized [--json]
+  python -m vulnora_cli website-audit URL --authorized [--json] [--fail-on SEVERITY]
   python -m vulnora_cli serve [--port 8000]
 
 Repository scans are local; website-audit makes a single authorized request.
@@ -34,7 +34,7 @@ from vulnora_cli.cache import CACHE_DISABLED, Cache, build_cache_keys, hash_dir_
 from vulnora_cli.checks_nextjs_supabase import run_checks
 from vulnora_cli.discovery import discover
 from vulnora_cli.identity import identity_key_id, load_or_create_identity_key
-from vulnora_cli.normalize import canonical_merge, dedupe, sort_findings
+from vulnora_cli.normalize import SEVERITY_ORDER, canonical_merge, dedupe, sort_findings
 from vulnora_cli.privacy import redact_text
 from vulnora_cli.remediation import RemediationEngine
 from vulnora_cli.report import render_html
@@ -494,16 +494,30 @@ def cmd_website_audit(args) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    findings = report["findings"]
+    threshold = args.fail_on
+    complete = report["status"] == "complete"
+    matched = (sum(1 for item in findings if SEVERITY_ORDER[item["severity"]] <= SEVERITY_ORDER[threshold])
+               if threshold and complete else 0)
     if args.json:
+        # A threshold changes only the process status, never the reported evidence.
         print(json.dumps(report, indent=2))
     else:
         print(f"Website audit: {report['target']} ({report['status']})")
+        print(f"Checked at: {report['checked_at']} (single response; target shown as origin only)")
         if report["http_status"] is not None:
             print(f"HTTP status: {report['http_status']}")
-        print(f"Findings: {len(report['findings'])}")
-        for finding in report["findings"]:
+        if findings:
+            counts = {level: sum(f["severity"] == level for f in findings) for level in SEVERITY_ORDER}
+            tally = ", ".join(f"{level}: {n}" for level, n in counts.items() if n)
+            print(f"Findings: {len(findings)} ({tally})")
+        elif complete:
+            print("Findings: 0 (no concerns observed by these passive checks on this response)")
+        else:
+            print("Findings: 0 (coverage is incomplete; this is not a clean result)")
+        for finding in findings:
             print(f"  [{finding['severity']}] {finding['title']} ({finding['rule_id']})")
-            print(f"    Evidence: {finding['evidence']}")
+            print(f"    Evidence ({finding['confidence']}): {finding['evidence']}")
             print(f"    Fix: {finding['remediation']}")
         print("Coverage:")
         for row in report["coverage"]:
@@ -511,7 +525,14 @@ def cmd_website_audit(args) -> int:
         print("Limits:")
         for limit in report["limitations"]:
             print(f"  {limit}")
-    return 0 if report["status"] == "complete" else 3
+        if threshold:
+            if complete:
+                print(f"Finding threshold: {threshold} or higher; {matched} matching finding(s).")
+            else:
+                print("Finding threshold not evaluated: coverage is incomplete.")
+    if not complete:
+        return 3
+    return 1 if matched else 0
 
 
 def cmd_serve(args) -> int:
@@ -548,6 +569,9 @@ def main(argv=None) -> int:
     w.add_argument("--authorized", action="store_true",
                    help="confirm that you own the deployment or have permission to audit it")
     w.add_argument("--json", action="store_true", help="print the redacted report as JSON")
+    w.add_argument("--fail-on", choices=tuple(SEVERITY_ORDER), metavar="SEVERITY",
+                   help="on complete coverage, exit 1 if any finding meets or exceeds the threshold "
+                        "(info, low, medium, high, critical); default 0. Incomplete coverage always exits 3")
     w.set_defaults(fn=cmd_website_audit)
     r = sub.add_parser("report"); r.add_argument("assessment"); r.add_argument("--project", required=True); r.set_defaults(fn=cmd_report)
     v = sub.add_parser("serve"); v.add_argument("--port", type=int, default=8000); v.set_defaults(fn=cmd_serve)

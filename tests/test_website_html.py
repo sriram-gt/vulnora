@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from vulnora_cli.website import html
 from vulnora_cli.website.html import MAX_HTML_CHARS, check_html, html_scope
 from vulnora_cli.website.model import PageObservation
 
@@ -122,3 +123,118 @@ def test_identity_encoding_and_content_type_case():
                                                ("Content-Encoding", "Identity")))
     assert html_scope(obs) == "observed"
     assert ids(obs) == []
+
+
+PASSWORD_GET = "WEB-HTML-PASSWORD-GET"
+OPENER = "WEB-HTML-EXPLICIT-OPENER"
+
+
+@pytest.mark.parametrize("declaration", [
+    "", 'method="get"', 'method="GET" action="/session"', 'method="invalid"',
+    'method="GET" method="post"', 'action="https://login.example/sign-in"',
+    'action="//site.example/session"', 'action="session"',
+])
+def test_password_form_get_observes_the_declaration_only(declaration):
+    doc = page(f'<form {declaration}><input type="password" name="example-control"></form>')
+    finding, = check_html(doc)
+    assert finding.rule_id == PASSWORD_GET
+    assert finding.severity == "medium"
+    assert "No form was submitted" in finding.evidence
+    assert "example-control" not in repr(finding)
+
+
+@pytest.mark.parametrize("body", [
+    '<input type="password" name="sample">',
+    '<form><input name="" name="sample" type="password"></form>',
+    '<form><input type="password" form="other" name="sample"></form>',
+    '<form><input name="sample" type="password" disabled></form>',
+    '<form><input type="hidden" name="sample" value="password"></form>',
+    '<form method="POST"><input type="password" name="sample"></form>',
+    '<form method="dialog"><input type="password" name="sample"></form>',
+    '<form action="mailto:sample@example.test"><input type="password" name="sample"></form>',
+    '<form action="//[invalid"><input type="password" name="sample"></form>',
+    '<form><fieldset disabled><fieldset><input type="password" name="sample"></fieldset></fieldset></form>',
+    '<form><fieldset disabled><input type="password" name="sample"></fieldset><input name="ok"></form>',
+    '<form><datalist><input type="password" name="sample"></datalist></form>',
+    '<form><template><input type="password" name="sample"></template></form>',
+    '<form></form><input type="password" name="sample">',
+    '<textarea><form><input type="password" name="sample"></form></textarea>',
+])
+def test_password_form_get_ignores_inactive_or_out_of_scope_controls(body):
+    assert ids(page(body)) == []
+
+
+def test_password_form_can_have_disabled_then_enabled_controls():
+    doc = page('<form><fieldset disabled><input type="password" name="a"></fieldset>'
+               '<datalist><input type="password" name="b"></datalist>'
+               '<fieldset><input name="c" type="password"></fieldset></form>')
+    assert ids(doc) == [PASSWORD_GET]
+
+
+@pytest.mark.parametrize("tag", ["a", "area"])
+def test_cross_origin_explicit_opener_is_hardening_observation(tag):
+    doc = page(f'<{tag} target="_BLANK" rel="external&#9;OPENER" '
+               'href="https://other.example:444/private-path?private-value">')
+    finding, = check_html(doc)
+    assert finding.rule_id == OPENER
+    assert finding.severity == "info"
+    assert "was not opened" in finding.evidence
+    assert "private" not in repr(finding)
+    assert "other.example" not in repr(finding)
+
+
+@pytest.mark.parametrize("attrs", [
+    'target="_blank" href="https://other.example/"',
+    'target="_blank" rel="noreferrer opener" href="https://other.example/"',
+    'target="_blank" rel="opener NOOPENER" href="https://other.example/"',
+    'target="_blank" rel="opener" href="https://site.example:443/page"',
+    'target="_blank" rel="opener" href="https://other.example/" download',
+    'target="_blank" rel="external&nbsp;opener" href="https://other.example/"',
+    'target="_blank" rel="opener" href="https://user@other.example/"',
+    'target="_blank" rel="opener" href="relative-path"',
+    'target="_blank" rel="opener" href="https://127.01/"',
+    'target="popup" rel="opener" href="https://other.example/"',
+    'target=" _blank" rel="opener" href="https://other.example/"',
+    'target="_blank" rel="noopener" rel="opener" href="https://other.example/"',
+])
+def test_no_implicit_opener_finding(attrs):
+    assert ids(page(f'<a {attrs}>')) == []
+
+
+def test_ipv6_equivalence_ignored_by_both_cross_origin_rules():
+    body = ('<a target="_blank" rel="opener" href="https://[2001:0db8:0:0:0:0:0:1]/">'
+            '<script src="https://[2001:0db8:0:0:0:0:0:1]:443/a.js"></script>')
+    assert ids(replace(page(body), url="https://[2001:db8::1]/page")) == []
+
+
+def test_new_declarations_aggregate_without_leaking_control_values():
+    marker = "sample-private-marker"
+    block = (f'<a target="_blank" rel="opener" href="https://other.example/{marker}">link</a>'
+             f'<form action="https://site.example/{marker}">'
+             f'<input type="password" name="{marker}" value="{marker}"></form>')
+    result = check_html(page(block * 2))
+    assert [f.rule_id for f in result] == [PASSWORD_GET, OPENER]
+    assert marker not in repr(result)
+    assert not check_html(page(f"<template>{block}</template>"))
+    assert not check_html(replace(page(block), status=302))
+    assert ids(page(" " * MAX_HTML_CHARS + block)) == []
+
+
+
+def test_parser_failure_preserves_only_verified_findings_and_no_diagnostic(monkeypatch):
+    # The stdlib's handling of malformed declarations differs by Python version.
+    # Deterministically simulate a parser rejection after a complete start tag.
+    original = html._Markup.handle_starttag
+
+    def parse(self, tag, attrs):
+        if tag == "aside":
+            raise AssertionError("sample-private-diagnostic")
+        original(self, tag, attrs)
+
+    monkeypatch.setattr(html._Markup, "handle_starttag", parse)
+    doc = page('<form><input name="sample-private-name" type="password"><aside>test')
+    with pytest.raises(html.HTMLInspectionIncomplete) as caught:
+        check_html(doc)
+    assert [f.rule_id for f in caught.value.findings] == [PASSWORD_GET]
+    assert str(caught.value) == "Static HTML inspection was incomplete."
+    assert "sample-private" not in repr(caught.value.findings)

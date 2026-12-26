@@ -1,6 +1,7 @@
 """One bounded, cookie-free GET to an authorized public URL. No redirects or retries."""
 from __future__ import annotations
 
+import codecs
 import http.client
 import ipaddress
 import queue
@@ -196,6 +197,10 @@ class _FramingBudget:
         self.remaining -= len(line)
         if self.remaining < 0:
             raise http.client.HTTPException("HTTP metadata exceeded size limit.")
+        # The standard reader also accepts EOF as the blank header/trailer line.
+        # The auditor must not label an interrupted header section complete.
+        if not line.endswith(b"\r\n"):
+            raise http.client.HTTPException("Incomplete or unsupported HTTP metadata.")
         return line
 
     def read(self, size):
@@ -208,20 +213,58 @@ class _FramingBudget:
         self.fp.close()
 
 
+def _check_framing(response):
+    """Accept only unambiguous response framing supported by this HTTP/1.x reader."""
+    fields = response.headers
+    lengths = fields.get_all("Content-Length", [])
+    codings = fields.get_all("Transfer-Encoding", [])
+    if (fields.defects or any("\n" in v or "\r" in v for _, v in fields.items())
+            or not 200 <= response.status <= 599
+            or len(lengths) > 1 or (lengths and codings)
+            or (lengths and not re.fullmatch(r"[0-9]+", lengths[0].strip(" \t"), re.ASCII))
+            or (codings and [v.strip(" \t").lower() for v in codings] != ["chunked"])):
+        raise http.client.HTTPException("Unsupported or ambiguous response framing.")
+    # Confirm http.client interpreted the fields rather than silently falling back
+    # to a close-delimited read (e.g. an integer beyond its conversion limit).
+    if (codings and not response.chunked) or (lengths and response.length is None):
+        raise http.client.HTTPException("Unsupported response framing.")
+
+
 def _html_body(response):
+    # Preserve headers/connection observations but never wait for or retain an
+    # error, redirect, no-content, encoded, non-HTML or attachment response body.
+    if not 200 <= response.status < 300 or response.status in (204, 205):
+        return "", False
     content_types = response.headers.get_all("Content-Type", [])
     encodings = response.headers.get_all("Content-Encoding", [])
-    if (len(content_types) != 1 or content_types[0].partition(";")[0].strip().lower() != "text/html"
-            or (encodings and [v.strip().lower() for v in encodings] != ["identity"])):
-        return "", False
     dispositions = response.headers.get_all("Content-Disposition", [])
-    if any(v.partition(";")[0].strip().lower() != "inline" for v in dispositions):
+    if (len(content_types) != 1
+            or (encodings and [v.strip().lower() for v in encodings] != ["identity"])
+            or (dispositions and [v.partition(";")[0].strip().lower() for v in dispositions] != ["inline"])):
         return "", False
+    # No browser encoding-sniffing or arbitrary codecs. Skip unfamiliar or
+    # ambiguous parameters instead of quietly parsing garbled markup as complete.
+    media = re.fullmatch(
+        r'text/html(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:"(utf-?8|us-ascii|ascii)"|(utf-?8|us-ascii|ascii)))?',
+        content_types[0].strip(" \t"), re.I | re.ASCII)
+    if media is None:
+        return "", False
+    codec = "ascii" if "ascii" in (media[1] or media[2] or "").lower() else "utf-8-sig"
     length = response.length
     data = response.read(MAX_BODY_BYTES + 1)
     if length is not None and len(data) < min(length, MAX_BODY_BYTES + 1):
         raise http.client.IncompleteRead(b"")
-    return data[:MAX_BODY_BYTES].decode("utf-8", errors="replace"), len(data) > MAX_BODY_BYTES
+    truncated = len(data) > MAX_BODY_BYTES
+    sample = data[:MAX_BODY_BYTES]
+    if b"\x00" in sample:
+        return "", False
+    try:
+        # An incomplete multi-byte character at the sampling boundary is not
+        # malformed input. Only drop that unfinished suffix for a truncated page.
+        body = codecs.getincrementaldecoder(codec)().decode(sample, final=not truncated)
+    except UnicodeDecodeError:
+        return "", False
+    return body, truncated
 
 
 def observe(url: str) -> PageObservation:
@@ -267,10 +310,9 @@ def observe(url: str) -> PageObservation:
                     with http.client.HTTPResponse(sock, method="GET") as response:
                         response.fp = _FramingBudget(response.fp)
                         response.begin()
+                        _check_framing(response)
                         pairs = response.getheaders()
                         if sum(len(k) + len(v) for k, v in pairs) > MAX_HEADER_CHARS:
-                            raise http.client.HTTPException
-                        if 100 <= response.status < 200:
                             raise http.client.HTTPException
                         body, truncated = _html_body(response)
                         _left(deadline)
