@@ -17,10 +17,10 @@ function renderShell(initialEntries: string[] = ["/"]) {
 }
 
 describe("app shell / navigation", () => {
-  it("renders all six nav items and marks Overview active on /", async () => {
+  it("renders all nav items and marks Overview active on /", async () => {
     stubFetch(() => ({ status: 200, body: [] }));
     renderShell(["/"]);
-    for (const label of ["Overview", "Findings", "Assessments", "Reports", "Scans", "Settings"]) {
+    for (const label of ["Overview", "Findings", "Assessments", "Reports", "Scans", "Website audit", "Settings"]) {
       expect(screen.getByRole("link", { name: label })).toBeInTheDocument();
     }
     expect(screen.getByRole("link", { name: "Overview" }).className).toMatch(/font-semibold/);

@@ -12,6 +12,7 @@ import FindingDetail from "./pages/FindingDetail";
 import Comparison from "./pages/Comparison";
 import Reports from "./pages/Reports";
 import Scans from "./pages/Scans";
+import WebsiteAudit from "./pages/WebsiteAudit";
 import Settings from "./pages/Settings";
 
 /** App shell (redesign §3 + Phase 9 §5/§10 auth gate).
@@ -129,6 +130,7 @@ export function Shell() {
             <Route path="/compare" element={<Comparison />} />
             <Route path="/scans" element={<Scans />} />
             <Route path="/scans/:jobId" element={<Scans />} />
+            <Route path="/website-audits" element={<WebsiteAudit />} />
             <Route path="/settings" element={<Settings />} />
             <Route path="/assessments/:id" element={<AssessmentDetail />} />
             <Route path="/assessments/:aid/findings/:fid" element={<FindingDetail />} />

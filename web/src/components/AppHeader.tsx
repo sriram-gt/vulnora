@@ -14,6 +14,7 @@ const NAV = [
   { to: "/assessments", label: "Assessments" },
   { to: "/reports", label: "Reports" },
   { to: "/scans", label: "Scans" },
+  { to: "/website-audits", label: "Website audit" },
   { to: "/settings", label: "Settings" },
 ] as const;
 
@@ -43,7 +44,7 @@ export default function AppHeader({ onLogout }: { onLogout?: () => void }) {
           <LogoMark />
           <span className="vn-wordmark-text">VULNORA</span>
         </Link>
-        <nav className="hidden items-center gap-x-1 md:flex" aria-label="Main">
+        <nav className="hidden items-center gap-x-1 lg:flex" aria-label="Main">
           {NAV.map((item) => (
             <NavLink
               key={item.to}
@@ -57,11 +58,11 @@ export default function AppHeader({ onLogout }: { onLogout?: () => void }) {
         </nav>
         <div className="ml-auto flex items-center gap-2">
           {onLogout && (
-            <button type="button" className="vn-btn vn-btn-ghost hidden md:inline-flex" onClick={() => void onLogout()}>
+            <button type="button" className="vn-btn vn-btn-ghost hidden lg:inline-flex" onClick={() => void onLogout()}>
               Log out
             </button>
           )}
-          <div className="md:hidden">
+          <div className="lg:hidden">
             <button
               type="button"
               className="vn-btn vn-btn-ghost"
@@ -76,7 +77,7 @@ export default function AppHeader({ onLogout }: { onLogout?: () => void }) {
         </div>
       </div>
       {open && (
-        <nav id="vn-mobile-nav" className="vn-drawer md:hidden" aria-label="Mobile">
+        <nav id="vn-mobile-nav" className="vn-drawer lg:hidden" aria-label="Mobile">
           {NAV.map((item) => (
             <NavLink
               key={item.to}

@@ -2,6 +2,8 @@
 
 **Scope (binding, founder-approved 2026-11-29):** Local project scanning only, for individual developers / indie SaaS builders. First framework: Next.js + Supabase. Python CLI only (Go launcher deferred). No DAST, no cloud AI, no auto-remediation, no source uploads. No fake findings — every finding comes from a real scanner run or an explicitly labelled Vulnora check.
 
+**Scope amendment (founder requested 2026-12-26):** Add an authorized, one-response deployed-page audit. It is a separate local CLI/API/UI mode that makes at most one ordinary GET to the exact supplied public HTTP(S) URL. No redirects, crawling, payloads, exploit checks, private-network access, authenticated testing, or source uploads. Active DAST and site-wide claims remain deferred.
+
 ## Exact repository structure
 
 ```
@@ -69,5 +71,5 @@ Scanner binaries are resolved in order: `VULNORA_TOOLS` env, `tools/` in repo, t
 
 ## Explicitly deferred
 
-Go launcher and production packaging; Postgres/Redis/Celery; cloud AI orchestration and LangGraph; Ollama (optional only if time permits at the very end — omitted if not); DAST / deployed-target scanning; ZAP, Nuclei, Checkov, Bandit, Hadolint; auto-remediation / code patching; multi-user auth, organisations, RBAC; compliance reporting; Windows/macOS packaging and code signing.
+Go launcher and production packaging; Postgres/Redis/Celery; cloud AI orchestration and LangGraph; Ollama (optional only if time permits at the very end — omitted if not); active DAST / broader deployed-target scanning beyond the bounded Phase 11 audit; ZAP, Nuclei, Checkov, Bandit, Hadolint; auto-remediation / code patching; multi-user auth, organisations, RBAC; compliance reporting; Windows/macOS packaging and code signing.
 

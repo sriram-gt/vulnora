@@ -1,0 +1,251 @@
+"""Exercise observe through its normal entry point without contacting Internet sites."""
+import io
+import os
+import socket
+import ssl
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from vulnora_cli.website import transport as t
+
+
+class MemorySocket:
+    def __init__(self, wire):
+        self.wire = wire
+        self.peers = []
+        self.requests = []
+
+    def connect(self, peer):
+        self.peers.append(peer)
+
+    def sendall(self, request):
+        self.requests.append(request)
+
+    def makefile(self, mode):
+        assert mode == "rb"
+        return io.BytesIO(self.wire)
+
+    def close(self):
+        pass
+
+    def settimeout(self, seconds):
+        assert 0 < seconds <= t.TIMEOUT_SECONDS
+
+    def shutdown(self, how):
+        pass
+
+    def do_handshake(self):
+        pass
+
+    def version(self):
+        return "TLSv1.3"
+
+    def getpeercert(self):
+        return {"notAfter": "Jun 30 23:59:59 2030 GMT"}
+
+
+def dns(ip="8.8.8.8"):
+    family = socket.AF_INET if ":" not in ip else socket.AF_INET6
+    return family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 443)
+
+
+def response(headers="", body=b"", code=200):
+    return (f"HTTP/1.1 {code} test\r\n" + headers + "\r\n").encode() + body
+
+
+def observe_wire(wire, url="http://app.example.com/demo", **opts):
+    sock = MemorySocket(wire)
+    context = Mock()
+    context.wrap_socket.return_value = sock
+    with (patch.object(t.socket, "getaddrinfo", return_value=[dns()]) as resolver,
+          patch.object(t.socket, "socket", return_value=sock) as factory,
+          patch.object(t, "_tls_context", return_value=context),
+          patch.dict(os.environ, {"http_proxy": "http://fake-proxy.invalid", **opts})):
+        obs = t.observe(url)
+    return obs, sock, resolver, factory, context
+
+
+class TestTransport(unittest.TestCase):
+    def test_exactly_one_request_pinned_peer_host_and_sni(self):
+        obs, sock, resolver, factory, tls = observe_wire(response("Content-Type: text/html\r\n", b"<html>"),
+                                                       "https://app.example.com:443/page%20one")
+        self.assertIsNone(obs.error)
+        self.assertEqual(obs.body, "<html>")
+        resolver.assert_called_once_with("app.example.com.", 443, type=socket.SOCK_STREAM,
+                                         proto=socket.IPPROTO_TCP)
+        factory.assert_called_once_with(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        self.assertEqual(sock.peers, [("8.8.8.8", 443)])
+        self.assertEqual(len(sock.requests), 1)
+        self.assertTrue(sock.requests[0].startswith(b"GET /page%20one HTTP/1.1\r\nHost: app.example.com:443\r\n"))
+        for banned in (b"Cookie:", b"Authorization:", b"Proxy-", b"fake-proxy"):
+            self.assertNotIn(banned, sock.requests[0])
+        tls.wrap_socket.assert_called_once_with(sock, server_hostname="app.example.com", do_handshake_on_connect=False)
+        self.assertEqual(obs.tls_protocol, "TLSv1.3")
+        self.assertEqual(obs.tls_expires, "Jun 30 23:59:59 2030 GMT")
+
+    def test_http_literal_does_not_use_dns(self):
+        obs, sock, resolver, _, tls = observe_wire(response(), "http://8.8.8.8/")
+        self.assertEqual(obs.status, 200)
+        self.assertEqual(sock.peers, [("8.8.8.8", 80)])
+        resolver.assert_not_called()
+        tls.wrap_socket.assert_not_called()
+
+    def test_reject_before_dns_or_socket(self):
+        invalid = [
+            "file:///etc/passwd", "http://localhost", "http://abc.localhost/",
+            "http://somehost.local/", "http://127.1.2.3/", "http://0.0.0.0/",
+            "http://169.254.169.254/", "http://168.63.129.16/", "http://100.100.100.200/",
+            "http://224.0.0.1", "https://[::1]/", "https://[::ffff:127.0.0.1]/",
+            "https://[2002:7f00:1::]/", "https://[ff02::1]/", "https://[fc00::1]/",
+            "http://[fe80::1%25eth0]/", "ftp://public.example.com/", "http://a:b@public.example.com/",
+            "https://app.example.com:80/", "http://app.example.com:8080/", "https://app.example.com:/",
+            "http://[2001:4860:4860::8888]bad/", "https://app.example.com/path?",
+            "https://app.example.com/path#fragment", " https://app.example.com/",
+            "http://app.example.com/\n", "http://app.example.com/\\foo", "http://app.example.com//else",
+            "http://8.8.8.010/", "http://0x08080808.0x1/", "http://app.123/",
+            "http://app.example.com/" + "a" * 4096,
+        ]
+        with patch.object(t.socket, "getaddrinfo") as resolver, patch.object(t.socket, "socket") as factory:
+            for url in invalid:
+                with self.subTest(url=url[:100]), self.assertRaises(ValueError):
+                    t.observe(url)
+            resolver.assert_not_called()
+            factory.assert_not_called()
+
+    def test_entire_dns_answer_set_must_be_public(self):
+        for blocked in ("127.0.0.1", "169.254.169.254", "10.1.1.1", "192.0.2.1", "2001:db8::1", "::1"):
+            with (self.subTest(address=blocked), patch.object(t.socket, "getaddrinfo", return_value=[dns(), dns(blocked)]),
+                  patch.object(t.socket, "socket") as factory, self.assertRaises(ValueError)):
+                try:
+                    t.observe("https://app.example.com/")
+                finally:
+                    factory.assert_not_called()
+
+    def test_no_redirect_or_subresource_fetch_no_secret_headers(self):
+        wire = response("Location: http://169.254.169.254/token?secret=raw\r\n"
+                        "Set-Cookie: sensitiveName=SECRET; Domain=example.com; Path=/PRIVATE; HttpOnly; SameSite=Lax\r\n"
+                        "Set-Cookie: abc=SECRET; Max-Age=-10; Secure\r\nSet-Cookie: bad\r\n"
+                        'Set-Cookie: empty=""; HttpOnly\r\nX-Custom-Token: SECRET\r\nContent-Type: text/html\r\n',
+                        b'<img src="https://public.example.com/unused">', code=302)
+        obs, sock, resolver, _, _ = observe_wire(wire)
+        self.assertEqual(obs.status, 302)
+        self.assertEqual(len(sock.requests), 1)
+        resolver.assert_called_once()
+        self.assertIn(("location", "present"), obs.headers)
+        self.assertEqual([v for k, v in obs.headers if k == "set-cookie"],
+                         ["cookie=x; httponly; samesite=lax", "cookie=x; max-age=0; secure"])
+        self.assertNotIn("SECRET", repr(obs.headers))
+        self.assertNotIn("SECRET", repr(obs))
+        self.assertNotIn("src=", repr(obs))
+        self.assertNotIn("/demo", repr(obs))
+
+    def test_html_bounds_and_empty_unsupported_bodies(self):
+        with patch.object(t, "MAX_BODY_BYTES", 5):
+            for data, truncated in [(b"abcde", False), (b"abcdef", True), (b"", False)]:
+                obs, *_ = observe_wire(response("Content-Type: text/html; charset=utf-8\r\n", data))
+                self.assertEqual(obs.body, data[:5].decode())
+                self.assertEqual(obs.body_truncated, truncated)
+        for hdr in ("Content-Type: application/json", "Content-Type: text/html\r\nContent-Encoding: gzip",
+                    "Content-Type: text/html\r\nContent-Type: text/html", "Content-Type: text/html\r\n"
+                    "Content-Disposition: attachment; filename=PRIVATE", "Content-Type: text/html\r\n"
+                    "Content-Disposition: unknown"):
+            with self.subTest(headers=hdr):
+                obs, *_ = observe_wire(response(hdr + "\r\n", b"not parsed"))
+                self.assertEqual(obs.body, "")
+                self.assertNotIn("PRIVATE", repr(obs.headers))
+
+    def test_bad_framing_and_short_body_are_not_reported_as_complete(self):
+        for raw in [b"NOT HTTP\r\n\r\n",
+                    response("Content-Type: text/html\r\nContent-Length: 5\r\n", b"xy"),
+                    response("X-Long: " + "a" * t.MAX_HEADER_CHARS + "\r\n")]:
+            obs, *_ = observe_wire(raw)
+            self.assertEqual(obs.error, "invalid_response")
+            self.assertIsNone(obs.status)
+        with patch.object(t, "MAX_HEADER_CHARS", 400):
+            raw = (b"HTTP/1.1 100 Continue\r\na: b\r\n\r\n" * 20) + response()
+            obs, *_ = observe_wire(raw)
+            self.assertEqual(obs.error, "invalid_response")
+
+    def test_tls_default_never_trusts_or_writes_environment_config(self):
+        with patch.dict(os.environ, {"SSLKEYLOGFILE": "/missing/path/secret", "SSL_CERT_FILE": "/does-not-exist"}):
+            ctx = t._tls_context()
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertIsNone(ctx.keylog_filename)
+
+    def test_sanitizes_tls_network_and_dns_failures(self):
+        sock = MemorySocket(b"")
+        with (patch.object(t, "_tls_context") as ctx, patch.object(t.socket, "socket", return_value=sock),
+              patch.object(t.socket, "getaddrinfo", return_value=[dns()])):
+            sock.do_handshake = Mock(side_effect=ssl.SSLCertVerificationError("secret-detail"))
+            ctx.return_value.wrap_socket.return_value = sock
+            obs = t.observe("https://app.example.com/")
+            self.assertEqual(obs.error, "tls_verification_failed")
+            self.assertEqual(sock.requests, [])
+            self.assertNotIn("secret-detail", repr(obs))
+        with patch.object(t.socket, "getaddrinfo", side_effect=socket.gaierror("sensitive")):
+            obs = t.observe("https://app.example.com/")
+            self.assertEqual(obs.error, "dns_failure")
+            self.assertNotIn("sensitive", repr(obs))
+
+    def test_socket_deadline_interrupts_trickling_headers_and_body(self):
+        # A socketpair exchanges bytes entirely on this machine; neither end can
+        # resolve or contact an Internet host. The transport's real watchdog closes it.
+        for prefix in (b"HTTP/1.1 200 OK\r\nX-Slow: ", response("Content-Type: text/html\r\n")):
+            with self.subTest(prefix=prefix):
+                client, server = socket.socketpair()
+                client_socket = Mock(wraps=client)
+                client_socket.connect = Mock()  # these endpoints are already connected
+                stop = threading.Event()
+
+                def fixture():
+                    try:
+                        server.settimeout(1)
+                        server.recv(4096)
+                        server.sendall(prefix)
+                        while not stop.wait(0.005):
+                            server.sendall(b"x")
+                    except OSError:
+                        pass
+
+                worker = threading.Thread(target=fixture, daemon=True)
+                worker.start()
+                try:
+                    start = time.monotonic()
+                    with (patch.object(t, "TIMEOUT_SECONDS", 0.1),
+                          patch.object(t.socket, "socket", return_value=client_socket)):
+                        obs = t.observe("http://8.8.8.8/")
+                    self.assertEqual(obs.error, "timeout")
+                    self.assertLess(time.monotonic() - start, 4.0)
+                finally:
+                    stop.set()
+                    worker.join(timeout=2)
+                    server.close()
+                    client.close()
+
+    def test_chunked_html_is_bounded_and_decoded(self):
+        wire = response("Content-Type: text/html\r\nTransfer-Encoding: chunked\r\n",
+                        b"3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n")
+        obs, *_ = observe_wire(wire)
+        self.assertEqual((obs.body, obs.body_truncated), ("abcdef", False))
+        with patch.object(t, "MAX_BODY_BYTES", 4):
+            obs, *_ = observe_wire(wire)
+            self.assertEqual((obs.body, obs.body_truncated), ("abcd", True))
+
+    def test_dns_has_a_real_deadline(self):
+        release = threading.Event()
+        try:
+            with (patch.object(t, "TIMEOUT_SECONDS", 0.03),
+                  patch.object(t.socket, "getaddrinfo", side_effect=lambda *a, **kw: release.wait(3)),
+                  patch.object(t.socket, "socket") as factory):
+                obs = t.observe("https://app.example.com/")
+                self.assertEqual(obs.error, "timeout")
+                factory.assert_not_called()
+        finally:
+            release.set()
+
+
+if __name__ == "__main__":
+    unittest.main()

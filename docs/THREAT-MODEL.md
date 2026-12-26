@@ -50,6 +50,7 @@ registered route) and `test_unauthenticated_every_protected_route_returns_401`
 | `GET /api/projects/{pid}/history-consistency` | Required | |
 | `POST /api/projects/{pid}/history-consistency` | Required | Repair: history.json always wins |
 | `POST /api/scans` | Required | 202 + job id; 409 when a scan is running |
+| `POST /api/website-audits` | Required | Explicit boolean authorization; shared one-scan slot; redacted synchronous report; no local assessment import |
 | `GET /api/scan-jobs` | Required | |
 | `GET /api/scan-jobs/{job_id}` | Required | |
 | `DELETE /api/scan-jobs/{job_id}` | Required | Cancel a running scan (new) |
@@ -119,3 +120,32 @@ test.)
   `web/src/components/SecurityStatus.tsx`, `GET /api/security-status`).
   The exact contract it implements is in `docs/API-AUTHENTICATION.md` (login shape, cookie,
   CSRF header, expiry/re-auth behaviour, error codes).
+
+
+## Deployed-page observations (Phase 11)
+
+Website audits do not run the repository scanners and do not use Bubblewrap's
+no-network mode. They have a separately bounded transport and intentional
+public HTTP(S) egress. The user must attest ownership or permission for the exact URL.
+
+- **Network boundary / SSRF:** require a well-formed ASCII HTTP(S) URL on the
+  scheme's default port with no userinfo, query, fragment, credentials or ambiguous
+  authority. Reject non-public IP addresses and any DNS answer that violates
+  the public-address policy. Connect to the checked numeric peer; preserve the
+  requested Host value and HTTPS hostname/SNI and verify against the CA bundle.
+  No automatic redirect, proxy, extra path, asset request, retries or other port.
+- **Resources:** a bounded DNS worker pool, an 8-second total deadline including DNS
+  and response reads, capped HTTP framing (64 KiB), and capped identity-encoded
+  text/html body (256 KiB) protect the local process. Keep the shared scan semaphore.
+- **Disclosure:** no repository source, authentication token, session cookie or
+  request credentials are transmitted. The site will see the ordinary request.
+  Treat response headers and body as untrusted; rules are local and emit only
+  bounded evidence summaries, not response values or raw HTML. Reports use
+  sanitized origin-only target and are not inserted into local repository history.
+- **Residuals:** public-IP validation is not a claim of a complete OS egress
+  sandbox; a proxying server, special local routing or public service behavior
+  is outside the auditor's control. Only use authorized read-only pages; an
+  ordinary GET may still have a server-side effect. No runtime exploit testing
+  or proof of site-wide security. Failure/partial coverage must not read as clean.
+
+See [Website audit](WEBSITE-AUDIT.md) for commands and coverage.
