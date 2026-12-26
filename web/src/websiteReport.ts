@@ -1,6 +1,8 @@
 // Website checks describe one HTTP response; they are not repository assessments.
+export const websiteSeverities = ["critical", "high", "medium", "low", "info"] as const;
+export type WebsiteSeverity = typeof websiteSeverities[number];
 export interface WebsiteFinding {
-  rule_id: string; title: string; severity: string; evidence: string;
+  rule_id: string; title: string; severity: WebsiteSeverity; evidence: string;
   remediation: string; confidence: string;
 }
 type CoverageStatus = "observed" | "partial" | "not_checked" | "failed";
@@ -20,7 +22,7 @@ export function parseWebsiteReport(value: unknown): WebsiteReport {
   if (!record(value)) throw new Error("Invalid website audit report");
   const coverage = value.coverage;
   if (value.mode !== "passive-website" ||
-      !["complete", "partial", "failed"].includes(String(value.status)) ||
+      (value.status !== "complete" && value.status !== "partial" && value.status !== "failed") ||
       typeof value.target !== "string" || typeof value.checked_at !== "string" ||
       (value.http_status !== null && !(typeof value.http_status === "number" &&
         Number.isInteger(value.http_status) && value.http_status >= 100 && value.http_status <= 599)) ||
@@ -29,6 +31,9 @@ export function parseWebsiteReport(value: unknown): WebsiteReport {
       !Array.isArray(coverage) || !coverage.length ||
       !coverage.every(c => record(c) && strings(c, ["check", "status", "detail"]) &&
         ["observed", "partial", "not_checked", "failed"].includes(String(c.status))) ||
+      (value.status === "failed" && (value.findings.length !== 0 || value.http_status !== null ||
+        coverage.some(c => c.status === "observed"))) ||
+      (value.status === "partial" && value.http_status === null) ||
       !Array.isArray(value.limitations) || !value.limitations.every(s => typeof s === "string") ||
       (value.status === "complete" && (value.http_status === null || value.http_status < 200 || value.http_status >= 300 ||
         coverage.some(c => c.status !== "observed") ||
@@ -40,5 +45,19 @@ export function parseWebsiteReport(value: unknown): WebsiteReport {
   if (!["http:", "https:"].includes(target.protocol) || target.origin !== value.target) {
     throw new Error("Invalid audit target in report");
   }
-  return value as unknown as WebsiteReport;
+  if (!value.findings.every(f => websiteSeverities.some(severity => severity === f.severity)) ||
+      new Set(coverage.map(c => c.check)).size !== coverage.length) {
+    throw new Error("Invalid website audit report");
+  }
+  // Construct a public view at the trust boundary. Never keep/export unknown
+  // fields (even nested ones), which might contain request or response data.
+  const report = value as unknown as WebsiteReport;
+  return {
+    mode: report.mode, target: report.target, status: report.status,
+    checked_at: report.checked_at, http_status: report.http_status,
+    findings: report.findings.map(({ rule_id, title, severity, confidence, evidence, remediation }) =>
+      ({ rule_id, title, severity, confidence, evidence, remediation })),
+    coverage: report.coverage.map(({ check, status, detail }) => ({ check, status, detail })),
+    limitations: [...report.limitations],
+  };
 }

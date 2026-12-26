@@ -168,6 +168,76 @@ class TestTransport(unittest.TestCase):
             obs, *_ = observe_wire(raw)
             self.assertEqual(obs.error, "invalid_response")
 
+    def test_unsupported_or_ambiguous_framing_returns_no_observations(self):
+        for header in (
+            "Content-Length: 4\r\nContent-Length: 5",
+            "Content-Length: 4, 4", "Content-Length: +4", "Content-Length: -1",
+            "Content-Length: 4\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: gzip", "Transfer-Encoding: gzip, chunked",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+        ):
+            with self.subTest(header=header):
+                obs, sock, *_ = observe_wire(response("Content-Type: text/html\r\n"
+                                                       + header + "\r\n", b"text"))
+                self.assertEqual(obs.error, "invalid_response")
+                self.assertIsNone(obs.status)
+                self.assertEqual((obs.headers, obs.body, len(sock.requests)), ((), "", 1))
+
+    def test_incomplete_and_invalid_metadata_is_not_success(self):
+        for wire in (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html",
+            b"HTTP/1.1 200 OK\r\nnot-a-header-field\r\n\r\n",
+            response("Content-Type: text/html\r\nX-Notes: one\r\n two\r\n", b"text"),
+            response("Content-Type: text/html\r\n", code=999),
+            response("Content-Type: text/html\r\nTransfer-Encoding: chunked\r\n",
+                     b"1\r\nx\r\n0\r\n"),
+        ):
+            with self.subTest(wire=wire):
+                obs, *_ = observe_wire(wire)
+                self.assertEqual((obs.status, obs.error, obs.body), (None, "invalid_response", ""))
+
+    def test_inapplicable_bodies_are_never_read(self):
+        for code, fields in ((302, ""), (404, ""), (204, ""), (205, ""),
+                             (200, "Content-Encoding: gzip\r\n"),
+                             (200, "Content-Disposition: attachment\r\n"),
+                             (200, "Content-Disposition: inline\r\nContent-Disposition: inline\r\n")):
+            with self.subTest(code=code, fields=fields), patch.object(
+                    t.http.client.HTTPResponse, "read", side_effect=AssertionError("unexpected read")):
+                obs, sock, *_ = observe_wire(response("Content-Type: text/html\r\n" + fields,
+                                                     b"ignored", code))
+                self.assertEqual((obs.status, obs.error, obs.body), (code, None, ""))
+                self.assertEqual(len(sock.requests), 1)
+
+    def test_html_decoding_is_conservative_and_handles_sample_boundary(self):
+        for media in ("text/html; charset=utf-16", "text/html; charset=utf-8; charset=ascii"):
+            with self.subTest(media=media), patch.object(
+                    t.http.client.HTTPResponse, "read", side_effect=AssertionError("unexpected read")):
+                obs, *_ = observe_wire(response(f"Content-Type: {media}\r\n", b"ignored"))
+                self.assertEqual((obs.status, obs.body), (200, ""))
+        for media, sample, expected in (
+            ("text/html; charset=utf-8", b"bad\xff", ""),
+            ("text/html", b"<\x00h\x00>", ""),
+            ("text/html", b"\xef\xbb\xbf<p>ok</p>", "<p>ok</p>"),
+            ('text/html; charset = "UTF-8"', "café".encode(), "café"),
+            ("text/html; charset=US-ASCII", b"text", "text"),
+            ("text/html; charset=US-ASCII", b"\xff", ""),
+        ):
+            with self.subTest(media=media, sample=sample):
+                obs, *_ = observe_wire(response(f"Content-Type: {media}\r\n", sample))
+                self.assertEqual((obs.status, obs.error, obs.body), (200, None, expected))
+        with patch.object(t, "MAX_BODY_BYTES", 2):
+            obs, *_ = observe_wire(response("Content-Type: text/html\r\n", "x€".encode()))
+            self.assertEqual((obs.body, obs.body_truncated), ("x", True))
+
+    def test_standard_content_length_and_contentless_response(self):
+        for headers, code, expected in (("Content-Length: 0004", 200, "page"),
+                                        ("Content-Length: 0", 204, "")):
+            with self.subTest(headers=headers):
+                obs, *_ = observe_wire(response("Content-Type: text/html\r\n" + headers + "\r\n",
+                                                b"page", code))
+                self.assertEqual((obs.status, obs.error, obs.body), (code, None, expected))
+
     def test_tls_default_never_trusts_or_writes_environment_config(self):
         with patch.dict(os.environ, {"SSLKEYLOGFILE": "/missing/path/secret", "SSL_CERT_FILE": "/does-not-exist"}):
             ctx = t._tls_context()

@@ -16,7 +16,7 @@ Vulnora is a local-first application security auditor for individual developers 
 > unsafe mode** (`VULNORA_UNSAFE_NO_SANDBOX=1`, never the default).
 > Full detail: [docs/SCANNER-ISOLATION.md](docs/SCANNER-ISOLATION.md).
 
-**Status:** under active development — Phases 0–10 merged, with Phase 10 testing and release work merged in PR #10 at baseline `b5de2f4`. Phase 11 adds bounded passive deployed-page audits while retaining the existing repository scan. See [PLAN-PHASES.md](PLAN-PHASES.md). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md) §§1–10; the Phase 10 update is §11. This is not a production-security claim.
+**Status:** under active development — Phases 0–11 merged, with the authorized passive deployed-page audit merged in PR #11. Phase 12 builds on that mode with more precise checks, controlled web application testing, and improved reporting while retaining the existing repository scan. See [PLAN-PHASES.md](PLAN-PHASES.md). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md) §§1–10; the Phase 10 update is §11 and website audit validation is §§12–13. This is not a production-security claim.
 
 ---
 

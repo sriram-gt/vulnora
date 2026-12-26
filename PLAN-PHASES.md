@@ -1224,3 +1224,26 @@ Provide CLI JSON/text reports and an authenticated dashboard view, with syntheti
 tests for both handling and trust boundaries. No active DAST, crawling, attack payloads,
 authenticated probing, secret extraction, or integration with repository risk/history.
 See [Website audit](docs/WEBSITE-AUDIT.md).
+
+## Phase 12 — Web application testing and confidence
+
+Requested on 2026-12-26. Build on merged Phase 11 without increasing network
+scope. Improve observations and evidence quality for the one authorized public
+response: header/cookie/TLS handling, static markup, and conservative coverage.
+Harden the transport against malformed or incomplete responses. Verify the actual
+CLI and authenticated API through controlled synthetic local HTTP(S) fixtures;
+verify the dashboard with local fixtures and existing regression suites. Provide
+usable redacted report export/filtering and a CLI severity gate that distinguishes
+findings from incomplete coverage. Document exact results and limitations.
+
+Acceptance:
+- Existing Phase 11 authorization, public-address validation, DNS pinning, TLS
+  validation, resource limits, single-request policy and local-repository security
+  boundaries still hold. No new routes, active probes, credentials, crawling, or
+  redirects to remote targets.
+- Tested findings describe visible evidence, not exploitability or a site-wide
+  security certification. Complete, partial and failed outcomes remain distinct.
+- Fixtures and CI cover real protocol handling, application/API flows and privacy
+  without contacting outside websites.
+- A separate reviewed feature branch contains only Phase 12 changes; main remains
+  unchanged until the owner chooses to merge.

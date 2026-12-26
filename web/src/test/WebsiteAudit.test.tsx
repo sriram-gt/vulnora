@@ -30,7 +30,7 @@ function submit(value = target) {
 function renderPage() {
   return render(<MemoryRouter><WebsiteAudit /></MemoryRouter>);
 }
-afterEach(() => { vi.unstubAllGlobals(); clearCsrfToken(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); clearCsrfToken(); });
 
 describe("deployed website audit", () => {
   it("logs in on the audit route, requires consent, and POSTs once to Vulnora (never to the website)", async () => {
@@ -90,6 +90,81 @@ describe("deployed website audit", () => {
     expect(screen.queryByRole("region", { name: "Audit result" })).not.toBeInTheDocument();
   });
 
+  it("filters locally and downloads the full projected report without form or transport data", async () => {
+    const finding = (title: string, severity: string) => ({
+      title, severity, rule_id: "fixture." + severity, confidence: "high",
+      evidence: "Fixture observation.", remediation: "Review the app configuration.",
+    });
+    const findings = [finding("First observation", "medium"), finding("Second observation", "info")];
+    const marker = "DONT-EXPORT-fixture";
+    const coverage = complete.coverage.map(c => ({ ...c, status: c.check === "page_markup" ? "partial" : "observed" }));
+    const mock = stubFetch(() => ({ status: 200, body: {
+      ...complete, status: "partial", raw_body: marker,
+      findings: findings.map(f => ({ ...f, secret: marker })),
+      coverage: coverage.map(c => ({ ...c, raw_headers: marker })),
+    } }));
+    const create = vi.fn<(_blob: Blob) => string>().mockReturnValue("blob:fixture");
+    const revoke = vi.fn();
+    vi.stubGlobal("URL", class extends URL { static createObjectURL = create; static revokeObjectURL = revoke; });
+    let name = "", href = "";
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      name = this.download;
+      href = this.href;
+    });
+    renderPage();
+    submit(target + "/private-fixture-path");
+    const region = await screen.findByRole("region", { name: "Audit result" });
+    const view = within(region);
+    expect(view.getByText(/3 of 4 reported check areas fully observed/)).toBeInTheDocument();
+    const filter = view.getByLabelText("Filter by severity");
+    expect(view.getByText("Showing 2 of 2 observations.")).toBeInTheDocument();
+    fireEvent.change(filter, { target: { value: "medium" } });
+    expect(view.getByText("Showing 1 of 2 observations.")).toBeInTheDocument();
+    expect(view.getByText("First observation")).toBeInTheDocument();
+    expect(view.queryByText("Second observation")).not.toBeInTheDocument();
+    fireEvent.change(filter, { target: { value: "critical" } });
+    expect(view.getByText(/No observations match this filter/)).toBeInTheDocument();
+    expect(view.getByText("Showing 0 of 2 observations.")).toBeInTheDocument();
+    expect(view.queryByText(/No configuration concerns/)).not.toBeInTheDocument();
+    expect(view.getByText("Partial audit")).toBeInTheDocument();
+    expect(view.getByText("No server-side access controls were tested.")).toBeInTheDocument();
+    vi.useFakeTimers();
+    fireEvent.click(view.getByRole("button", { name: "Download JSON report" }));
+    expect(name).toBe("vulnora-website-audit.json");
+    expect(href).toBe("blob:fixture");
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(mock).toHaveBeenCalledTimes(1);
+    vi.runOnlyPendingTimers();
+    expect(revoke).toHaveBeenCalledWith("blob:fixture");
+    vi.useRealTimers();
+    const blob = create.mock.calls[0][0];
+    const json = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reject;
+      reader.readAsText(blob);
+    });
+    expect(JSON.parse(json)).toEqual({ ...complete, status: "partial", coverage, findings });
+    expect(json).not.toContain(marker);
+    expect(json).not.toContain("private-fixture-path");
+    fireEvent.change(filter, { target: { value: "all" } });
+    expect(view.getByText("Second observation")).toBeInTheDocument();
+    setTarget(target + "/another");
+    expect(screen.queryByRole("button", { name: "Download JSON report" })).not.toBeInTheDocument();
+    expect(form().consent).not.toBeChecked();
+  });
+
+  it("retains the report and makes no new request if a local download cannot start", async () => {
+    const mock = stubFetch(() => ({ status: 200, body: complete }));
+    vi.stubGlobal("URL", class extends URL { static createObjectURL = () => { throw new Error("not supported"); }; });
+    renderPage();
+    submit();
+    fireEvent.click(await screen.findByRole("button", { name: "Download JSON report" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/could not be downloaded/);
+    expect(screen.getByText("Passive checks complete")).toBeInTheDocument();
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ["partial", "Partial audit", 302, "partial", "Some checks could not be completed."],
     ["failed", "Audit failed", null, "failed", "Its security is unknown."],
@@ -121,6 +196,10 @@ describe("deployed website audit", () => {
     { status: 403, body: { detail: "missing csrf" }, message: "sign in again" },
     { status: 400, body: { detail: "refused" }, message: "URL or authorization rejected" },
     { status: 200, body: { ...complete, coverage: [] }, message: "did not return a usable" },
+    { status: 200, body: { ...complete, status: ["complete"] }, message: "did not return a usable" },
+    { status: 200, body: { ...complete, status: "failed" }, message: "did not return a usable" },
+    { status: 200, body: { ...complete, target: "https://another.example" }, message: "did not return a usable" },
+    { status: 200, body: { ...complete, coverage: [...complete.coverage, complete.coverage[0]] }, message: "did not return a usable" },
     { status: 200, body: { ...complete, coverage: [{ check: "page_markup", status: "not_checked", detail: "Not checked." }] }, message: "did not return a usable" },
   ])("displays an error rather than a stale or malformed report: $message", async ({ status, body, message }) => {
     stubFetch(() => ({ status, body }));

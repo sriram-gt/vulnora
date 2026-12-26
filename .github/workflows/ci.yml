@@ -170,6 +170,7 @@ jobs:
             tests/test_store_reconciliation.py \
             tests/test_validation.py \
             tests/test_website_api.py \
+            tests/test_website_phase12_e2e.py \
             -q -rs --junitxml=test-results/junit-integration.xml 2>&1 | tee test-results/integration.log
       - name: Upload test logs
         if: always()

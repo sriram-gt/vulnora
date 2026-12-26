@@ -624,3 +624,31 @@ full release or production-security certification: live authorized deployments,
 the separate real-scanner integration suite, and remote CI are not verified by
 these runs. See [Website audit](docs/WEBSITE-AUDIT.md) for coverage boundaries.
 
+
+## 13. Phase 12: web application testing and confidence
+
+Development verification against merged Phase 11 baseline `fd8499e`:
+
+- 374 Python tests and 166 subtests passed across website transport, headers,
+  markup, CLI/reporting, API, controlled web fixture and selected existing
+  authentication, scan-root, endpoint, checks, discovery, normalization,
+  redaction and risk regressions.
+- Seven tests exercise the real audited request through a local HTTPS fixture
+  (actual TLS hostname check and HTTP parser) via the CLI and authenticated API.
+  Hardened and review-needed pages, redirects, non-HTML, unavailable responses,
+  wrong certificate hostname and authorization refusal are exercised.
+  The strengthened review fixture validates new Phase 12 rule IDs and an
+  inclusive severity gate; its rerun passed all seven tests.
+- All 88 frontend tests passed across 14 files with two Vitest workers. The
+  first heavily parallel run had one timeout in the unchanged FindingDetail
+  remediation test; the limited-worker rerun passed that test and the entire suite.
+- The production dashboard was tested in local Chromium at 390 px and 1280 px
+  with intercepted synthetic same-origin API fixtures: consent, severity filtering,
+  complete JSON download and reset, no horizontal overflow or target requests.
+- The backend test-group guard passed (48 files, each included once).
+- No external deployment was contacted, no forms submitted and no browser
+  subresources requested from a target. These results are not confirmation
+  of live Vercel deployment behavior, exhaustive vulnerability detection or
+  a production security guarantee.
+
+- The TypeScript/Vite production build passed (the existing optional Inter font warning remains).

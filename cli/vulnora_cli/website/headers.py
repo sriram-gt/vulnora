@@ -6,6 +6,8 @@ remote-controlled text (URL, redirect destination, header or cookie data).
 from __future__ import annotations
 
 import re
+import ssl
+import time
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
@@ -13,6 +15,39 @@ from .model import PageObservation, WebsiteFinding
 
 _COOKIE_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _HTML = {"text/html", "application/xhtml+xml"}
+_REFERRER_POLICIES = frozenset({
+    "no-referrer", "no-referrer-when-downgrade", "strict-origin",
+    "strict-origin-when-cross-origin", "same-origin", "origin",
+    "origin-when-cross-origin", "unsafe-url",
+})
+# An operational reminder, not a judgment about certificate trust or automation.
+_RENEWAL_WINDOW_SECONDS = 14 * 24 * 60 * 60
+
+
+def _referrer_policy(fields: list[str]) -> str | None:
+    # W3C Referrer Policy §8.1: the last recognized token wins across all fields.
+    # Decline to interpret malformed quoted lists rather than splitting a quoted
+    # comma into a spurious recognized token. Never infer a browser default.
+    last = None
+    for field in fields:
+        if '"' in field:
+            return None
+        for item in field.split(","):
+            token = item.strip(" \t").lower()
+            if token in _REFERRER_POLICIES:
+                last = token
+    return last
+
+
+def _expires_soon(value: str | None) -> bool:
+    if not value:
+        return False
+    try:
+        remaining = ssl.cert_time_to_seconds(value) - time.time()
+    except (ValueError, TypeError, OSError, OverflowError):
+        return False  # The report's transport coverage records unavailable metadata.
+    return 0 < remaining <= _RENEWAL_WINDOW_SECONDS
+
 
 
 def _directives(policy: str) -> set[str]:
@@ -58,7 +93,7 @@ def _hostname_can_use_hsts(url: str) -> bool:
 
 
 def _cookie_counts(fields: list[str]) -> dict[str, int]:
-    counts = dict(insecure=0, no_http_only=0, no_same_site=0, none_insecure=0)
+    counts = dict(insecure=0, no_http_only=0, no_same_site=0, none_insecure=0, partitioned_insecure=0)
     for field in fields:  # Never combine fields: an Expires date can contain a comma.
         pair, *attributes = field.split(";")
         name, separator, value = pair.partition("=")
@@ -73,7 +108,12 @@ def _cookie_counts(fields: list[str]) -> dict[str, int]:
         secure = "secure" in attrs
         same_site = attrs.get("samesite")
         if not secure:
-            counts["none_insecure" if same_site == "none" else "insecure"] += 1
+            if same_site == "none":
+                counts["none_insecure"] += 1
+            if "partitioned" in attrs:
+                counts["partitioned_insecure"] += 1
+            if same_site != "none" and "partitioned" not in attrs:
+                counts["insecure"] += 1
         if "httponly" not in attrs:
             counts["no_http_only"] += 1
         if same_site not in {"strict", "lax", "none"}:
@@ -104,6 +144,11 @@ def check_headers(observation: PageObservation) -> list[WebsiteFinding]:
             "A legacy protocol was negotiated on this connection; other versions were not tested.",
             "Require TLS 1.2 or newer on the deployment and its edge service.")
 
+    if scheme == "https" and _expires_soon(observation.tls_expires):
+        add("tls.expiring_soon", "Presented certificate expires within 14 days", "info",
+            "The certificate presented on this connection is within 14 days of expiry; renewal was not checked.",
+            "Confirm that renewal is scheduled and that the renewed certificate reaches this deployment.")
+
     page_status = 200 <= observation.status < 300 and observation.status not in {204, 205, 206}
     if scheme == "https" and page_status and _hostname_can_use_hsts(observation.url):
         state = _hsts_status(headers.get("strict-transport-security", []))
@@ -119,9 +164,17 @@ def check_headers(observation: PageObservation) -> list[WebsiteFinding]:
 
     types = headers.get("content-type", [])
     media = types[0].partition(";")[0].strip().lower() if len(types) == 1 else ""
-    download = any(field.partition(";")[0].strip().lower() == "attachment"
-                   for field in headers.get("content-disposition", []))
-    if page_status and media in _HTML and not download:
+    disposition = headers.get("content-disposition", [])
+    inline = not disposition or (len(disposition) == 1 and
+                                 disposition[0].partition(";")[0].strip().lower() == "inline")
+    if page_status and media in _HTML and inline:
+        referrer = _referrer_policy(headers.get("referrer-policy", []))
+        if referrer in {"unsafe-url", "no-referrer-when-downgrade"}:
+            add("referrer.cross_origin_url", "Referrer policy permits cross-origin URL details", "low",
+                "The last recognized response policy allows path and query details in some cross-origin referrers. "
+                "No outgoing request or disclosure was observed.",
+                "If other origins do not need URL details, use strict-origin-when-cross-origin or no-referrer.")
+
         enforcing = [v for v in headers.get("content-security-policy", []) if v]
         if not enforcing:
             report_only = any(headers.get("content-security-policy-report-only", []))
@@ -135,9 +188,11 @@ def check_headers(observation: PageObservation) -> list[WebsiteFinding]:
             add("framing.missing", "No standard framing restriction observed in headers", "info",
                 "This HTML response had neither an enforcing frame-ancestors directive nor a recognized X-Frame-Options value.",
                 "If this page should not be embedded by other sites, restrict frame-ancestors to the intended origins.")
-        if not any(v.lower() == "nosniff" for v in headers.get("x-content-type-options", [])):
+        # Fetch §3.6: only the first item of the combined field list counts.
+        xcto = headers.get("x-content-type-options", [])
+        if not xcto or xcto[0].partition(",")[0].strip(" \t").lower() != "nosniff":
             add("mime.nosniff", "Review MIME sniffing protection", "info",
-                "This HTML response did not include X-Content-Type-Options: nosniff.",
+                "This HTML response did not present nosniff as the first X-Content-Type-Options value.",
                 "Set correct Content-Type values and send X-Content-Type-Options: nosniff.")
 
     counts = _cookie_counts(headers.get("set-cookie", []))
@@ -146,6 +201,9 @@ def check_headers(observation: PageObservation) -> list[WebsiteFinding]:
          "without the Secure attribute.", "Use HTTPS and set Secure on cookies intended only for HTTPS."),
         ("none_insecure", "none_without_secure", "SameSite=None cookie lacks Secure", "low",
          "with SameSite=None but no Secure attribute.", "For an intentional cross-site cookie, use HTTPS and Secure; modern browsers may reject it otherwise."),
+        ("partitioned_insecure", "partitioned_without_secure", "Partitioned cookie lacks Secure", "low",
+         "with Partitioned but without Secure; browser acceptance was not tested.",
+         "If this cookie is intended for partitioned storage, serve it over HTTPS and include Secure."),
         ("no_http_only", "httponly", "Review whether cookies need JavaScript access", "info",
          "without HttpOnly; the purpose of these cookies was not determined.", "Set HttpOnly on session and other sensitive cookies that client-side code does not need."),
         ("no_same_site", "samesite", "Review the intended SameSite policy", "info",
