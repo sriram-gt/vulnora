@@ -2,7 +2,7 @@
 
 **Build with AI. Verify with Vulnora.**
 
-Vulnora is a local-first application security auditor for individual developers and indie SaaS builders. Point it at a project on your own machine and it finds vulnerabilities, insecure configurations, and leaked secrets — with evidence for every finding and no source code ever leaving your machine.
+Vulnora is a local-first application security auditor for individual developers and indie SaaS builders. Scan a project on your own machine for code, dependency, configuration and secret findings with evidence; repository source is never uploaded. For a public deployment you own or are authorized to assess, use the separate, limited website audit mode to inspect the first response without executing the page or sending exploit probes.
 
 > **Scanner isolation (Phase 9):** scanners run inside a Bubblewrap
 > sandbox as an unprivileged user (uid 65534), with the project
@@ -16,12 +16,13 @@ Vulnora is a local-first application security auditor for individual developers 
 > unsafe mode** (`VULNORA_UNSAFE_NO_SANDBOX=1`, never the default).
 > Full detail: [docs/SCANNER-ISOLATION.md](docs/SCANNER-ISOLATION.md).
 
-**Status:** under active development — Phases 0–9 complete (Phase 9 security hardening merged 2026-12-02, PR #9, GitHub `main` head `addda107`); **Phase 10 (testing, benchmarking & release) in progress** on branch `feature/testing-benchmarking-release` (see [PLAN-PHASES.md](PLAN-PHASES.md)). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md) §§1–10; the Phase 10 update is §11. This is not a production-security claim.
+**Status:** under active development — Phases 0–10 merged, with Phase 10 testing and release work merged in PR #10 at baseline `b5de2f4`. Phase 11 adds bounded passive deployed-page audits while retaining the existing repository scan. See [PLAN-PHASES.md](PLAN-PHASES.md). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md) §§1–10; the Phase 10 update is §11. This is not a production-security claim.
 
 ---
 
 ## What it does
 
+- **Checks an authorized deployed page** with a single read-only request. Inspect HTTP(S), response headers, cookie attributes and static HTML without crawling or running the local repository scanners. See [Website audits: usage, authorization and coverage](docs/WEBSITE-AUDIT.md).
 - **Scans local projects** with established tools — no reinvented scanners:
   - [Gitleaks](https://github.com/gitleaks/gitleaks) 8.30.1 — leaked secrets
   - [Semgrep CE](https://semgrep.dev/) 1.79.0 — code patterns, using **Vulnora-owned rules only** (`rules/`)
@@ -31,7 +32,7 @@ Vulnora is a local-first application security auditor for individual developers 
   - `NEXT_PUBLIC_` exposure of service-role keys and secrets
   - Middleware-only authentication
   - Supabase Row Level Security disabled, `USING (true)` policies, and policies missing `WITH CHECK`
-- **Normalises everything into one finding schema** — every finding carries its scanner source, rule, file and line evidence, severity, and provenance. A finding is either from a real scanner run or an explicitly labelled Vulnora check. Nothing is faked.
+- **Normalises local repository scanner output into one finding schema** — every finding carries its scanner source, rule, file and line evidence, severity, and provenance. A finding is either from a real scanner run or an explicitly labelled Vulnora check. Nothing is faked.
 - **Redacts secrets before storage or display** — stored reports never contain a raw secret value.
 - **Shows results in a dashboard** — React + TypeScript + Vite + Tailwind, dark interface, with projects, assessments, findings, and per-finding evidence and remediation guidance.
 
@@ -111,6 +112,8 @@ cd web && npm install && npm run dev
 #                and risk changes, remediation changes, scanner-coverage
 #                differences. Risk scores are compared only when both
 #                assessments share one risk-model version.
+#   /website-audits  Review one authorized public URL using passive checks,
+#                   with redacted evidence and explicit coverage limits.
 #   /scans       Start a scan and watch it live: stage-based progress
 #                (no percentages) plus per-scanner status as each
 #                scanner reports. A second scan while one runs is
@@ -598,7 +601,7 @@ Full audit tables, the per-critical deep dives, and the before/after results are
 - **Reachability is not proven for most dependency findings.** They are marked Unknown / unproven; no call-graph analysis in this version. Risk never claims a finding is exploitable or safe — see [docs/RISK-MODEL.md](docs/RISK-MODEL.md).
 - **Risk is a deterministic model, not a measurement.** It combines severity, applicability, reachability, confidence and exposure from evidence already available; it has no call-graph, runtime, deployment, hosting or network data, so dependency reachability is always unproven and dependency exposure always unknown.
 - **Dependency coverage is lockfile-bound.** Packages in `package.json` but absent from the lockfile are unscanned.
-- **Local only.** No DAST, no cloud AI, no auto-remediation, no multi-tenancy, no Postgres/Redis/Celery — all deferred, as in [PLAN.md](PLAN.md).
+- **Local-first, not active DAST.** Authorized deployed-page mode inspects one ordinary public HTTP(S) response; no crawling, authentication testing, fuzzing, exploit verification, internal hosts or arbitrary ports. It does not establish site-wide security, server-side reachability or the absence of vulnerabilities. No cloud AI, auto-remediation, multi-tenancy or hosted scan service. See [Website audit](docs/WEBSITE-AUDIT.md).
 
 ## Project layout
 
@@ -639,6 +642,7 @@ vulnora/
 
 ## Documentation
 
+- [docs/WEBSITE-AUDIT.md](docs/WEBSITE-AUDIT.md) — deployed-page usage, evidence, consent and scope
 - [PLAN.md](PLAN.md) — scope, architecture decisions, and what was deferred
 - [VALIDATION.md](VALIDATION.md) — the full validation report: clean-fixture audit table, critical-finding deep dives, redaction and subprocess hardening, and the freeze corrections (§1–§10); Phase 10 update in §11
 - [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md) — the release checklist (Phase 10 §11): functionality, security, testing, documentation, and release-integrity checks with concrete commands

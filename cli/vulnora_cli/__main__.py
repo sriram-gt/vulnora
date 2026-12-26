@@ -2,9 +2,11 @@
 
   python -m vulnora_cli scan <path> [--scanners gitleaks,semgrep,trivy,osv-scanner] [--max-workers N] [--scan-timeout SECONDS] [--no-fail-on-error] [--no-cache] [--clear-cache] [--cache-info]
   python -m vulnora_cli report <assessment-id> --project <path>
+  python -m vulnora_cli website-audit URL --authorized [--json]
   python -m vulnora_cli serve [--port 8000]
 
-Local only. No source leaves the machine. Scanner-unavailable is recorded,
+Repository scans are local; website-audit makes a single authorized request.
+No repository source leaves the machine. Scanner-unavailable is recorded,
 never faked. The server binds 127.0.0.1 only — there is no option to bind
 another address.
 
@@ -484,6 +486,34 @@ def cmd_report(args) -> int:
     return 0
 
 
+def cmd_website_audit(args) -> int:
+    from vulnora_cli.website.audit import audit_website
+
+    try:
+        report = audit_website(args.url, authorized=args.authorized)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Website audit: {report['target']} ({report['status']})")
+        if report["http_status"] is not None:
+            print(f"HTTP status: {report['http_status']}")
+        print(f"Findings: {len(report['findings'])}")
+        for finding in report["findings"]:
+            print(f"  [{finding['severity']}] {finding['title']} ({finding['rule_id']})")
+            print(f"    Evidence: {finding['evidence']}")
+            print(f"    Fix: {finding['remediation']}")
+        print("Coverage:")
+        for row in report["coverage"]:
+            print(f"  {row['check']} ({row['status']}): {row['detail']}")
+        print("Limits:")
+        for limit in report["limitations"]:
+            print(f"  {limit}")
+    return 0 if report["status"] == "complete" else 3
+
+
 def cmd_serve(args) -> int:
     import uvicorn
     server_dir = Path(__file__).resolve().parents[2] / "server"
@@ -512,6 +542,13 @@ def main(argv=None) -> int:
     s.add_argument("--cache-info", action="store_true",
                    help="print cache statistics for this project and exit without scanning")
     s.set_defaults(fn=cmd_scan)
+    w = sub.add_parser("website-audit", allow_abbrev=False,
+                       help="inspect one public deployment response with permission")
+    w.add_argument("url", help="public HTTP(S) URL, without credentials, query or fragment")
+    w.add_argument("--authorized", action="store_true",
+                   help="confirm that you own the deployment or have permission to audit it")
+    w.add_argument("--json", action="store_true", help="print the redacted report as JSON")
+    w.set_defaults(fn=cmd_website_audit)
     r = sub.add_parser("report"); r.add_argument("assessment"); r.add_argument("--project", required=True); r.set_defaults(fn=cmd_report)
     v = sub.add_parser("serve"); v.add_argument("--port", type=int, default=8000); v.set_defaults(fn=cmd_serve)
     # Phase 4 (§7.3/§14d): the single narrow CLI exception to PATCH-only

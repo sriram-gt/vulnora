@@ -56,7 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import auth as auth_mod
 import db as store
 import scan_jobs
-from schemas import ScanRequest
+from schemas import ScanRequest, WebsiteAuditReport
 from vulnora_cli.__main__ import PROGRESS_PREFIX
 from vulnora_cli.history import (
     REMEDIATION_STATES,
@@ -1488,6 +1488,59 @@ def _run_scan_job(job_id: str, target_raw: str) -> None:
             _cleanup_scan_tmp(target)
         except Exception:
             pass
+
+
+async def _website_request_url(request: Request) -> str:
+    # Parse AFTER auth (including CSRF), without a framework 422 that could
+    # reflect a submitted URL, cookie or other body field. The ASGI middleware
+    # caps even chunked request bodies; never swallow its body-limit exception.
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+        raise HTTPException(400, "website audits require a JSON request body")
+    try:
+        payload = await request.json()
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "malformed website audit request") from None
+    if not isinstance(payload, dict) or set(payload) != {"url", "authorized"}:
+        raise HTTPException(400, "website audits require a URL and explicit authorization")
+    if payload["authorized"] is not True:  # no strings, integers or truth coercion
+        raise HTTPException(400, "confirm permission for this website audit")
+    url = payload["url"]
+    if not isinstance(url, str) or not 1 <= len(url) <= 4096:
+        raise HTTPException(400, "invalid website audit URL")
+    return url
+
+
+def _audit_authorized_website(url: str) -> dict:
+    # Don't load the website engine for repository-only operation.
+    from vulnora_cli.website.audit import audit_website
+    return audit_website(url, authorized=True)
+
+
+@app.post("/api/website-audits", response_model=WebsiteAuditReport,
+          dependencies=[Depends(auth_mod.require_auth)])
+def run_website_audit(url: str = Depends(_website_request_url)):
+    """Observe one authorized public page. Nothing is stored in repo history.
+
+    This sync handler runs on a worker thread, leaving the async server free
+    to answer other endpoints. Both modes share the existing non-queued slot.
+    """
+    if not scan_jobs.SCAN_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "another scan or website audit is already running")
+    try:
+        try:
+            report = _audit_authorized_website(url)
+        except ValueError:
+            raise HTTPException(400, "website audit URL is not permitted") from None
+        # Validate and project the report before framework serialization. An
+        # internal error must not expose exception text or raw observation data.
+        return WebsiteAuditReport.model_validate(report)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.error("website audit could not produce a report")
+        raise HTTPException(500, "website audit could not produce a report") from None
+    finally:
+        scan_jobs.SCAN_LOCK.release()
 
 
 @app.post("/api/scans", status_code=202)

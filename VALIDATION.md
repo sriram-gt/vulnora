@@ -599,3 +599,28 @@ VULNORA_MIN_TMP_MB=10 PYTHONPATH=cli .venv/bin/python -m vulnora_cli scan /tmp/v
 bwrap --version; tools/gitleaks --version; tools/trivy --version | head -1; tools/osv-scanner --version; .venv/bin/semgrep --version
 ```
 
+
+## 12. Phase 11: authorized deployed-page audit
+
+Development verification on 2026-12-26, using the integrated Phase 11 changes
+against the Phase 10 baseline `b5de2f4`:
+
+- 308 Python tests passed (including 85 subtests): website transport, headers,
+  static HTML, CLI/reporting and authenticated API, plus selected existing
+  authentication, endpoint-hardening, scan-root, checks, discovery, normalization,
+  redaction and risk regressions.
+- 82 frontend tests passed across 14 test files. The TypeScript/Vite production
+  build succeeded. Existing React Router warnings and optional Inter font warning
+  remain.
+- Local Chromium browser verification used synthetic same-origin API responses
+  for consent, partial findings, and responsive layouts. Transport tests used
+  synthetic responses and controlled local TLS connections, not public targets.
+- CLI help and refusal of missing authorization or loopback targets passed;
+  Python compilation and diff whitespace validation passed.
+- The five new website test modules are included in the existing CI test groups.
+
+No external website was contacted for verification. These results are not a
+full release or production-security certification: live authorized deployments,
+the separate real-scanner integration suite, and remote CI are not verified by
+these runs. See [Website audit](docs/WEBSITE-AUDIT.md) for coverage boundaries.
+

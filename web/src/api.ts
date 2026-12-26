@@ -1,3 +1,5 @@
+import { parseWebsiteReport } from "./websiteReport";
+
 export interface Evidence { file: string; line?: number | null; excerpt: string; scanner_rule_id: string }
 
 /** Structured remediation (Phase 6) — mirrors cli/vulnora_cli/remediation.py Remediation. */
@@ -555,6 +557,8 @@ export const api = {
     // 202 + a job id, not the assessment. Use startScan + scanJob.
     return postJson<StartScanResponse>("/api/scans", { path });
   },
+  auditWebsite: async (url: string, authorized: true) =>
+    parseWebsiteReport(await postJson<unknown>("/api/website-audits", { url, authorized })),
   startScan: (path: string) => postJson<StartScanResponse>("/api/scans", { path }),
   scanJob: (id: string) => get<ScanJob>(`/api/scan-jobs/${id}`),
   scanJobs: () => get<ScanJob[]>("/api/scan-jobs"),

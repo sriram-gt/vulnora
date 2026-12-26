@@ -115,6 +115,10 @@ jobs:
             tests/test_report_phase6.py \
             tests/test_risk.py \
             tests/test_vulnora_dir.py \
+            tests/test_website_transport.py \
+            tests/test_website_headers.py \
+            tests/test_website_html.py \
+            tests/test_website_audit.py \
             -q -rs --junitxml=test-results/junit-unit.xml 2>&1 | tee test-results/unit.log
       - name: Upload test logs
         if: always()
@@ -165,6 +169,7 @@ jobs:
             tests/test_server_phase7.py \
             tests/test_store_reconciliation.py \
             tests/test_validation.py \
+            tests/test_website_api.py \
             -q -rs --junitxml=test-results/junit-integration.xml 2>&1 | tee test-results/integration.log
       - name: Upload test logs
         if: always()

@@ -102,6 +102,7 @@ export default function Scans() {
     <div className="vn-page">
       <PageHeader
         title="Scan a project"
+        actions={<Link to="/website-audits" className="vn-link">Audit a deployed website →</Link>}
         description="Start a scan of a local project and watch it live. Only one scan runs at a time; a second start is rejected with the running job named."
       />
 

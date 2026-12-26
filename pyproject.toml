@@ -5,9 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vulnora"
 version = "0.1.0"
-description = "Vulnora prototype: local-first application security auditing (Next.js + Supabase)"
+description = "Vulnora prototype: local repository and authorized deployed-page security auditing"
 requires-python = ">=3.11"
-dependencies = ["pydantic>=2.0", "fastapi>=0.165.2", "uvicorn[standard]>=0.29", "httpx>=0.27"]
+dependencies = ["pydantic>=2.0", "fastapi>=0.165.2", "uvicorn[standard]>=0.29", "httpx>=0.27", "certifi>=2026.11.20"]
 
 [project.scripts]
 vulnora = "vulnora_cli.__main__:main"

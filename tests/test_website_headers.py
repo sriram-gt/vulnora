@@ -1,0 +1,121 @@
+"""One-response configuration evidence only. All observations here are synthetic."""
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
+
+from vulnora_cli.website.headers import check_headers
+from vulnora_cli.website.model import PageObservation
+
+
+def observation(*headers, **overrides):
+    return replace(PageObservation(url="https://test.example/", status=200, headers=tuple(headers),
+                                   body="", body_truncated=False, tls_protocol="TLSv1.3",
+                                   tls_expires=None, error=None), **overrides)
+
+
+def ids(item):
+    return {f.rule_id for f in check_headers(item)}
+
+
+HTML = ("Content-Type", "TEXT/HTML; charset=UTF-8")
+HSTS = ("Strict-Transport-Security", "max-age=86400; includeSubDomains")
+NOSNIFF = ("X-Content-Type-Options", "noSniff")
+CSP = ("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+
+
+class HeaderReviewTests(unittest.TestCase):
+    def test_recommended_headers_and_flags(self):
+        headers = (HTML, HSTS, CSP, NOSNIFF, ("Set-Cookie", "test=value; secure; HttpOnly; SameSite=Lax"))
+        self.assertEqual(check_headers(observation(*headers)), [])
+
+    def test_empty_observation_means_no_evidence(self):
+        self.assertEqual(check_headers(observation(HTML, status=None)), [])
+        self.assertEqual(check_headers(observation(HTML, error="failed")), [])
+
+    def test_csp_report_only_never_enforces_framing(self):
+        item = observation(HTML, HSTS, NOSNIFF, ("Content-Security-Policy-Report-Only", "frame-ancestors 'none'"))
+        self.assertEqual(ids(item), {"website.csp.report_only", "website.framing.missing"})
+
+    def test_empty_csp_fields_do_not_count(self):
+        item = observation(HTML, HSTS, NOSNIFF, ("Content-Security-Policy", "  "),
+                           ("Content-Security-Policy-Report-Only", ""), ("X-Frame-Options", "SAMEORIGIN"))
+        self.assertEqual(ids(item), {"website.csp.missing"})
+
+    def test_frame_ancestors_across_multiple_enforced_policies(self):
+        item = observation(HTML, HSTS, NOSNIFF, ("Content-Security-Policy", "default-src 'self'"),
+                           ("content-security-policy", "default-src 'none', FRAME-ANCESTORS 'self'"))
+        self.assertEqual(check_headers(item), [])
+
+    def test_frame_ancestors_is_a_directive_not_a_substring(self):
+        item = observation(HTML, HSTS, NOSNIFF, ("Content-Security-Policy", "report-uri /frame-ancestors"),
+                           ("X-Frame-Options", "ALLOW-FROM https://test.example"))
+        self.assertEqual(ids(item), {"website.framing.missing"})
+
+    def test_missing_html_headers_are_contextual_only(self):
+        result = check_headers(observation(HTML, HSTS))
+        self.assertEqual({f.rule_id for f in result}, {"website.csp.missing", "website.framing.missing",
+                                                      "website.mime.nosniff"})
+        self.assertTrue(all(f.severity in {"low", "info"} for f in result))
+
+    def test_non_document_and_errors_skip_document_policy(self):
+        for item in (observation(("Content-Type", "application/json"), HSTS), observation(HSTS),
+                     observation(HTML, ("Content-Type", "application/json"), HSTS),
+                     observation(HTML, HSTS, ("Content-Disposition", 'ATTACHMENT; filename="test.html"')),
+                     *(observation(HTML, status=status) for status in (204, 205, 206, 302, 401, 404, 500))):
+            with self.subTest(item=item):
+                self.assertEqual(check_headers(item), [])
+
+    def test_hsts_absence_is_not_a_sitewide_claim(self):
+        result = check_headers(observation())
+        self.assertEqual([f.rule_id for f in result], ["website.hsts.missing"])
+        self.assertIn("preloaded policies were not checked", result[0].evidence)
+        self.assertNotIn("website.hsts.missing", ids(observation(url="https://192.0.2.1/")))
+
+    def test_hsts_grammar(self):
+        for value, rule in (("max-age=000", "disabled"), ('maX-agE="0"', "disabled"),
+                            ("IncludeSubDomains", "invalid"), ("max-age=1; Max-Age=2", "invalid"),
+                            ("max-age=-3", "invalid"), ("max-age=", "invalid")):
+            with self.subTest(value=value):
+                self.assertIn("website.hsts." + rule, ids(observation(("Strict-Transport-Security", value))))
+        self.assertEqual(check_headers(observation(("Strict-Transport-Security", 'mAx-AgE="0001"'))), [])
+
+    def test_first_hsts_field_is_authoritative(self):
+        item = observation(("Strict-Transport-Security", "max-age=0"), HSTS)
+        self.assertEqual(ids(item), {"website.hsts.disabled"})
+
+    def test_redirect_observes_first_hop_only(self):
+        item = observation(HTML, ("Location", "https://private-destination.example/"),
+                           ("Set-Cookie", "cookie=v; Secure; SameSite=Lax"), status=301, url="http://example.test/")
+        self.assertEqual(ids(item), {"website.http.cleartext", "website.cookie.httponly"})
+        self.assertNotIn("private-destination", str(check_headers(item)))
+
+    def test_single_negotiated_tls_protocol_only(self):
+        self.assertEqual(ids(observation(HSTS, tls_protocol=None)), set())
+        self.assertEqual(ids(observation(HSTS, tls_protocol="TLSv1.1")), {"website.tls.legacy"})
+
+    def test_cookie_flags_case_insensitive_duplicate_fields_not_folded(self):
+        item = observation(HSTS, ("Set-Cookie", "a=PRIVATE; Expires=Wed, 30 Dec 2037 12:00:00 GMT"),
+                           ("Set-Cookie", "b=PRIVATE; sAMeSiTe=NONE; HttpOnly"),
+                           ("Set-Cookie", "c=PRIVATE; sAmEsItE=invalid; sEcUrE; hTtPoNlY"))
+        result = {f.rule_id: f for f in check_headers(item)}
+        self.assertEqual(set(result), {"website.cookie.httponly", "website.cookie.samesite", "website.cookie.secure",
+                                       "website.cookie.none_without_secure"})
+        self.assertIn("2 Set-Cookie", result["website.cookie.samesite"].evidence)
+        self.assertIn("1 Set-Cookie", result["website.cookie.secure"].evidence)
+        self.assertNotIn("PRIVATE", str(result))
+
+    def test_cookie_deletions_and_malformed_pairs(self):
+        fields = [("Set-Cookie", v) for v in ("missing_pair", " =x", "bad name=x", "old=", 'old=""',
+                                              "old=x; Max-Age=00", "old=x; mAx-aGe=-1")]
+        self.assertEqual(check_headers(observation(HSTS, *fields)), [])
+
+    def test_never_echo_user_supplied_text(self):
+        marker = "PRIVATE_EVIDENCE_MARKER"
+        item = observation(HTML, HSTS, ("Set-Cookie", f"{marker}={marker}; Path=/{marker}"),
+                           ("Content-Security-Policy-Report-Only", f"report-uri /{marker}"),
+                           ("X-Frame-Options", marker), ("Location", marker),
+                           url=f"https://test.example/{marker}", body=marker)
+        self.assertNotIn(marker, repr(check_headers(item)))

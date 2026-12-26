@@ -1209,3 +1209,18 @@ transformation is scoped to Phase 8 and later milestones only.
   (sandbox probe as arbiter, fail-closed scans, token auth, default-
   deny scan roots) and never weaken a warning until the gap it names
   is actually closed.
+
+
+## Phase 11 — Authorized deployed-page verification
+
+Requested on 2026-12-26. Extend Vulnora without changing the local scanner model.
+Implement a separate website mode restricted to a single ordinary GET against the
+exact explicitly authorized public HTTP(S) URL. The transport must reject private
+destinations, pin DNS results, verify HTTPS, enforce resource limits and avoid
+redirect following or additional requests. Evaluate observable connection/header,
+cookie and static HTML settings with safe evidence and remediation suggestions;
+show complete/partial/failed coverage and never claim all vulnerabilities were found.
+Provide CLI JSON/text reports and an authenticated dashboard view, with synthetic
+tests for both handling and trust boundaries. No active DAST, crawling, attack payloads,
+authenticated probing, secret extraction, or integration with repository risk/history.
+See [Website audit](docs/WEBSITE-AUDIT.md).
