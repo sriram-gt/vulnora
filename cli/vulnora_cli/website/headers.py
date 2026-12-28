@@ -93,26 +93,39 @@ def _hostname_can_use_hsts(url: str) -> bool:
 
 
 def _cookie_counts(fields: list[str]) -> dict[str, int]:
-    counts = dict(insecure=0, no_http_only=0, no_same_site=0, none_insecure=0, partitioned_insecure=0)
-    for field in fields:  # Never combine fields: an Expires date can contain a comma.
+    # Transport already projects cookie metadata into fixed tokens. In particular,
+    # max-age=0 represents an observed explicit or reliably expired deletion.
+    counts = dict(insecure=0, no_http_only=0, no_same_site=0, none_insecure=0, partitioned_insecure=0,
+                  secure_prefix=0, host_prefix=0)
+    for field in fields:
         pair, *attributes = field.split(";")
         name, separator, value = pair.partition("=")
-        if not separator or not _COOKIE_TOKEN.fullmatch(name.strip()) or value.strip() in {"", '""'}:
-            continue  # Malformed or empty (often a deletion); no conclusion.
+        name = name.strip(" \t")
+        if not separator or not _COOKIE_TOKEN.fullmatch(name) or value.strip() in {"", '""'}:
+            continue
         attrs = {}
         for attribute in attributes:
             key, _, val = attribute.partition("=")
             attrs[key.strip().lower()] = val.strip().lower()
         if re.fullmatch(r"(?:-[0-9]+|0+)", attrs.get("max-age", "")):
-            continue  # Explicit deletion, not evidence of an active cookie.
+            continue
         secure = "secure" in attrs
         same_site = attrs.get("samesite")
+        # Check canonical server-side prefix declarations, not browser storage.
+        host_mismatch = name.startswith("__Host-") and (
+            not secure or "domain" in attrs or attrs.get("path") != "/"
+        )
+        secure_mismatch = name.startswith("__Secure-") and not secure
+        if host_mismatch:
+            counts["host_prefix"] += 1
+        if secure_mismatch:
+            counts["secure_prefix"] += 1
         if not secure:
             if same_site == "none":
                 counts["none_insecure"] += 1
             if "partitioned" in attrs:
                 counts["partitioned_insecure"] += 1
-            if same_site != "none" and "partitioned" not in attrs:
+            if same_site != "none" and "partitioned" not in attrs and not (host_mismatch or secure_mismatch):
                 counts["insecure"] += 1
         if "httponly" not in attrs:
             counts["no_http_only"] += 1
@@ -197,6 +210,12 @@ def check_headers(observation: PageObservation) -> list[WebsiteFinding]:
 
     counts = _cookie_counts(headers.get("set-cookie", []))
     cookie_rules = (
+        ("secure_prefix", "secure_prefix", "Secure-prefixed cookie lacks Secure", "low",
+         "with a canonical __Secure- name but no Secure attribute; browser storage was not checked.",
+         "Send this cookie over HTTPS with the Secure attribute."),
+        ("host_prefix", "host_prefix", "Host-prefixed cookie attributes do not match the prefix", "low",
+         "with a canonical __Host- name but without the required attribute combination; browser storage was not checked.",
+         "Send this cookie over HTTPS with Secure, an explicit Path=/, and no Domain attribute."),
         ("insecure", "secure", "Review cookies without Secure", "low",
          "without the Secure attribute.", "Use HTTPS and set Secure on cookies intended only for HTTPS."),
         ("none_insecure", "none_without_secure", "SameSite=None cookie lacks Secure", "low",

@@ -11,6 +11,7 @@ import ssl
 import threading
 import time
 from contextlib import closing
+from email.utils import format_datetime, parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import certifi
@@ -22,6 +23,14 @@ MAX_HEADER_CHARS = 64 * 1024
 TIMEOUT_SECONDS = 8.0
 _DNS_SLOTS = threading.BoundedSemaphore(4)
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
+_TOKEN = rb"[!#$%&'*+\-.^_\x60|~0-9A-Za-z]+"
+_FIELD_NAME = re.compile(_TOKEN)
+_WIRE_CONTROL = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
+_CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]+")
+_CHUNK_EXTENSION = re.compile(
+    rb"[ \t]*;[ \t]*" + _TOKEN + rb"(?:[ \t]*=[ \t]*(?:" + _TOKEN
+    + rb'|"(?:[^"\\]|\\.)*"))?'
+)
 # Some special-use ranges are classified differently by Python 3.11/3.12/3.13.
 _SPECIAL = tuple(map(ipaddress.ip_network, (
     "192.0.0.0/24", "192.88.99.0/24", "168.63.129.16/32",  # cloud platform VIP
@@ -55,7 +64,14 @@ def _target(url: str):
             or any(ord(c) < 33 or ord(c) > 126 or c in "\\?#" for c in url)):
         raise ValueError("Use an ASCII HTTP(S) URL without credentials, query, or fragment.")
     try:
-        parts = urlsplit(url)
+        scheme, sep, rest = url.partition("://")
+        authority, _, tail = rest.partition("/")
+        if not sep or scheme.lower() not in {"http", "https"} or not authority or "@" in authority or "%" in authority:
+            raise ValueError
+        # urlsplit caches its arguments. Never hand it the path or user info
+        # (including credentials in rejected URLs). Keep the original path for
+        # the exact, authorized GET rather than decoding or normalizing it.
+        parts = urlsplit(f"{scheme}://{authority}")
         host, port = parts.hostname, parts.port
         default_port = {"http": 80, "https": 443}[parts.scheme]
         if (not host or parts.username is not None or parts.password is not None
@@ -78,7 +94,7 @@ def _target(url: str):
                 raise ValueError
         elif ":" in host and literal.version != 6:
             raise ValueError
-        path = parts.path or "/"
+        path = "/" + tail
         if not path.startswith("/") or path.startswith("//") or re.search(r"%(?![0-9a-fA-F]{2})", path):
             raise ValueError
     except (KeyError, ValueError):
@@ -144,30 +160,75 @@ def _tls_context():
     return context
 
 
-def _safe_cookie(value: str) -> str | None:
-    # Rules inspect cookie attributes, not credentials. Do not expose cookie names,
-    # values, domains, paths, or expiry values to any downstream component.
-    pair, *attributes = value.split(";")
-    name, sep, payload = pair.strip().partition("=")
-    if not sep or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9a-zA-Z-]+", name) or not payload.strip('" '):
+def _http_date(value: str) -> float | None:
+    # Restrict expiry inference to canonical IMF-fixdate. Historical or
+    # ambiguous formats should not cause a cookie advisory to be suppressed.
+    value = value.strip(" \t")
+    if len(value) != 29 or not value.endswith(" GMT"):
         return None
-    safe = ["cookie=x"]
+    try:
+        date = parsedate_to_datetime(value)
+        if date.year >= 1601 and format_datetime(date, usegmt=True) == value:
+            return date.timestamp()
+    except (ValueError, OSError, OverflowError):
+        pass
+    return None
+
+
+def _cookie_expiry_cutoff(dates: list[str]) -> float | None:
+    # Some clients compensate for clock skew using the response Date. Suppress
+    # an expiry observation only if neither clock makes the expiry future.
+    now = time.time()
+    if not dates:
+        return now
+    server_time = _http_date(dates[0]) if len(dates) == 1 else None
+    return min(now, server_time) if server_time is not None else None
+
+
+def _safe_cookie(value: str, expiry_cutoff: float | None) -> str | None:
+    # Project only fixed tokens needed by the rules. Raw names, values,
+    # dates, domains and paths must not reach PageObservation.
+    pair, *attributes = value.split(";")
+    name, sep, payload = pair.partition("=")
+    name = name.strip(" \t")
+    if not sep or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9a-zA-Z-]+", name) or not payload.strip(' \t"'):
+        return None
+    safe_name = "cookie"
+    if name.startswith("__Host-"):
+        safe_name = "__Host-cookie"
+    elif name.startswith("__Secure-"):
+        safe_name = "__Secure-cookie"
+    safe_attrs = {}
+    expires = []
     for attribute in attributes:
-        name, sep, val = attribute.strip().partition("=")
-        name = name.strip().lower()
-        if name in {"secure", "httponly", "partitioned"}:
-            safe.append(name)
-        elif name == "max-age" and sep and re.fullmatch(r"-?[0-9]+", val.strip()):
-            digits = val.strip()
-            if digits.startswith("-") or not digits.strip("0"):
-                safe.append("max-age=0")
-        elif name == "samesite" and sep:
-            val = val.strip().lower()
-            safe.append("samesite=" + (val if val in {"lax", "strict", "none"} else "invalid"))
-    return "; ".join(safe)
+        key, sep, val = attribute.partition("=")
+        key, val = key.strip(" \t").lower(), val.strip(" \t")
+        if key in {"secure", "httponly", "partitioned"}:
+            safe_attrs[key] = key
+        elif key == "max-age" and sep and re.fullmatch(r"-?[0-9]+", val):
+            # RFC 6265 §§5.2.2, 5.3: last valid Max-Age wins, not the last
+            # raw attribute. Only its sign matters; never convert to an int.
+            deleting = val.startswith("-") or not val.strip("0")
+            safe_attrs[key] = "max-age=0" if deleting else "max-age=1"
+        elif key == "expires":
+            expires.append(val)
+        elif key == "samesite":
+            val = val.lower()
+            safe_attrs[key] = "samesite=" + (val if val in {"lax", "strict", "none"} else "invalid")
+        elif safe_name == "__Host-cookie" and key == "domain":
+            safe_attrs[key] = "domain=present"
+        elif safe_name == "__Host-cookie" and key == "path":
+            safe_attrs[key] = "path=/" if val == "/" else "path=/other"
+    if "max-age" not in safe_attrs and len(expires) == 1 and expiry_cutoff is not None:
+        end = _http_date(expires[0])
+        if end is not None and end <= expiry_cutoff:
+            safe_attrs["max-age"] = "max-age=0"
+    return "; ".join((safe_name + "=x", *safe_attrs.values()))
 
 
 def _headers(pairs):
+    # Date fields are consumed here for deletion inference but never retained.
+    cutoff = _cookie_expiry_cutoff([value for name, value in pairs if name.lower() == "date"])
     for name, value in pairs:
         name = name.lower()
         if name not in _RETAIN:
@@ -175,7 +236,7 @@ def _headers(pairs):
         if name == "location":
             value = "present"
         elif name == "set-cookie":
-            value = _safe_cookie(value)
+            value = _safe_cookie(value, cutoff)
             if value is None:
                 continue
         elif name == "content-disposition":
@@ -199,7 +260,7 @@ class _FramingBudget:
             raise http.client.HTTPException("HTTP metadata exceeded size limit.")
         # The standard reader also accepts EOF as the blank header/trailer line.
         # The auditor must not label an interrupted header section complete.
-        if not line.endswith(b"\r\n"):
+        if not line.endswith(b"\r\n") or _WIRE_CONTROL.search(line, 0, len(line) - 2):
             raise http.client.HTTPException("Incomplete or unsupported HTTP metadata.")
         return line
 
@@ -218,7 +279,8 @@ def _check_framing(response):
     fields = response.headers
     lengths = fields.get_all("Content-Length", [])
     codings = fields.get_all("Transfer-Encoding", [])
-    if (fields.defects or any("\n" in v or "\r" in v for _, v in fields.items())
+    if (fields.defects or any(not k.isascii() or not _FIELD_NAME.fullmatch(k.encode("ascii"))
+                              or "\n" in v or "\r" in v for k, v in fields.raw_items())
             or not 200 <= response.status <= 599
             or len(lengths) > 1 or (lengths and codings)
             or (lengths and not re.fullmatch(r"[0-9]+", lengths[0].strip(" \t"), re.ASCII))
@@ -228,6 +290,40 @@ def _check_framing(response):
     # to a close-delimited read (e.g. an integer beyond its conversion limit).
     if (codings and not response.chunked) or (lengths and response.length is None):
         raise http.client.HTTPException("Unsupported response framing.")
+
+
+def _chunked_sample(fp, limit):
+    """Read at most limit payload bytes; charge every framing line to the same budget."""
+    data = bytearray()
+    while len(data) < limit:
+        line = fp.readline()[:-2]
+        size = _CHUNK_SIZE.match(line)
+        if size is None or len(digits := size[0].lstrip(b"0")) > 16:
+            raise http.client.HTTPException("Invalid chunk size.")
+        pos = size.end()
+        while pos < len(line):
+            extension = _CHUNK_EXTENSION.match(line, pos)
+            if extension is None:
+                raise http.client.HTTPException("Invalid chunk extension.")
+            pos = extension.end()
+        length = int(digits or b"0", 16)
+        if length == 0:
+            # Trailers are metadata, never observations. Do not merge them into headers.
+            while (line := fp.readline()) != b"\r\n":
+                name, sep, _ = line.partition(b":")
+                if not sep or not _FIELD_NAME.fullmatch(name):
+                    raise http.client.HTTPException("Invalid trailer field.")
+            break
+        take = min(length, limit - len(data))
+        part = fp.read(take)
+        if len(part) != take:
+            raise http.client.IncompleteRead(b"")
+        data.extend(part)
+        if take == length:
+            # The framing reader requires CRLF. A two-byte limit accepts only
+            # the delimiter and charges it to the metadata budget, not the body.
+            fp.readline(2)
+    return bytes(data)
 
 
 def _html_body(response):
@@ -251,7 +347,10 @@ def _html_body(response):
         return "", False
     codec = "ascii" if "ascii" in (media[1] or media[2] or "").lower() else "utf-8-sig"
     length = response.length
-    data = response.read(MAX_BODY_BYTES + 1)
+    # http.client intentionally accepts some non-standard chunk syntax. A complete
+    # observation needs strictly delimited chunks and a complete trailer section.
+    data = (_chunked_sample(response.fp, MAX_BODY_BYTES + 1) if response.chunked
+            else response.read(MAX_BODY_BYTES + 1))
     if length is not None and len(data) < min(length, MAX_BODY_BYTES + 1):
         raise http.client.IncompleteRead(b"")
     truncated = len(data) > MAX_BODY_BYTES
@@ -270,6 +369,9 @@ def _html_body(response):
 def observe(url: str) -> PageObservation:
     """Read once without redirects or credentials. Caller must check owner authorization."""
     scheme, host, port, authority, path, literal = _target(url)
+    # Every downstream rule compares only the origin. Do not retain the request
+    # path in the observation or pass it to another URL parser's cache.
+    origin = f"{scheme}://{authority}"
     deadline = time.monotonic() + TIMEOUT_SECONDS
     try:
         family, peer = _resolve(host, port, literal, deadline)
@@ -316,7 +418,7 @@ def observe(url: str) -> PageObservation:
                             raise http.client.HTTPException
                         body, truncated = _html_body(response)
                         _left(deadline)
-                        return PageObservation(url, response.status, tuple(_headers(pairs)), body,
+                        return PageObservation(origin, response.status, tuple(_headers(pairs)), body,
                                                truncated, tls_protocol, tls_expires)
                 finally:
                     timer.cancel()
@@ -332,4 +434,4 @@ def observe(url: str) -> PageObservation:
         error = "invalid_response"
     except OSError:
         error = "connection_failed"
-    return PageObservation(url, None, (), "", error="timeout" if time.monotonic() >= deadline else error)
+    return PageObservation(origin, None, (), "", error="timeout" if time.monotonic() >= deadline else error)

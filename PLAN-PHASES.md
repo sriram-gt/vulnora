@@ -1247,3 +1247,25 @@ Acceptance:
   without contacting outside websites.
 - A separate reviewed feature branch contains only Phase 12 changes; main remains
   unchanged until the owner chooses to merge.
+
+
+## Phase 13 — Passive audit hardening and report trust
+
+Requested on 2026-12-28. Build on merged Phase 12 and maintain the same
+website-audit network and authorization boundary. Improve handling of
+malformed HTTP metadata, precision of declarative cookie and static HTML
+observations, report validation and dashboard presentation. Verify the actual
+CLI and authenticated dashboard API against controlled local fixtures.
+
+Acceptance:
+- Preserve exactly one authorized, pinned public HTTP(S) GET at most; no
+  redirects, retries, crawling, login, resource loads or active probes.
+- Bound all observed HTTP metadata and static markup; malformed or incomplete
+  samples must not be claimed as complete.
+- Evidence is fixed/redacted, findings are passive observations, and report
+  statuses and coverage cannot contradict each other.
+- Require consent for every dashboard submission, protect report exports,
+  and keep partial and failed outcomes distinct from a complete audit.
+- Keep local repository scanning unchanged and test the integrated changes,
+  including the existing security and local audit boundaries. Submit a separate
+  feature branch for review; no direct changes to main.

@@ -488,12 +488,22 @@ def cmd_report(args) -> int:
 
 def cmd_website_audit(args) -> int:
     from vulnora_cli.website.audit import audit_website
+    from vulnora_cli.website.report import WebsiteAuditReport
 
     try:
-        report = audit_website(args.url, authorized=args.authorized)
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        try:
+            raw = audit_website(args.url, authorized=args.authorized)
+        except ValueError:
+            detail = ("Use an allowed public HTTP or HTTPS URL on its default port, without credentials, query or fragment."
+                      if args.authorized else "Confirm you own this deployment or have permission to audit it.")
+            print(f"error: {detail}", file=sys.stderr)
+            return 2
+        report = WebsiteAuditReport.for_request(raw, args.url).model_dump()
+    except Exception:
+        # Never print evidence, exception text or a traceback if the engine or
+        # its report contract fails. There is no trustworthy report to print.
+        print("error: website audit could not produce a report", file=sys.stderr)
+        return 3
     findings = report["findings"]
     threshold = args.fail_on
     complete = report["status"] == "complete"

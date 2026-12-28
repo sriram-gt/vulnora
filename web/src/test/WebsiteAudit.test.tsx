@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { Shell } from "../App";
 import { clearCsrfToken } from "../api";
 import WebsiteAudit from "../pages/WebsiteAudit";
+import { parseWebsiteReport } from "../websiteReport";
 import { stubFetch } from "./helpers";
 
 const target = "https://deployment.example";
@@ -32,6 +33,42 @@ function renderPage() {
 }
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); clearCsrfToken(); });
 
+describe("website report validation", () => {
+  const finding = {
+    rule_id: "TEST-1", severity: "low", confidence: "observed",
+    title: "Review policy", evidence: "Fixture.", remediation: "Review the configuration.",
+  };
+  it.each([
+    { findings: [finding, finding] },
+    { findings: [{ ...finding, confidence: "high" }] },
+    { findings: [{ ...finding, rule_id: "bad rule" }] },
+    { findings: [{ ...finding, rule_id: "a".repeat(97) }] },
+    { findings: [{ ...finding, title: "   " }] },
+    { findings: [{ ...finding, evidence: "line one\nline two" }] },
+    { findings: [{ ...finding, evidence: "direction\u202Eoverride" }] },
+    { findings: [{ ...finding, evidence: "\uD800" }] },
+    { findings: [{ ...finding, remediation: "x".repeat(1025) }] },
+    { findings: Array.from({ length: 129 }, (_, i) => ({ ...finding, rule_id: "TEST-" + i })) },
+    { limitations: Array.from({ length: 17 }, () => "Fixture.") },
+    { limitations: ["not\u00a0printable"] },
+    { coverage: complete.coverage.map(c => ({ ...c, detail: "\t" })) },
+    { checked_at: "0000-01-01T00:00:00Z" },
+    { status: "partial", http_status: 103, coverage: complete.coverage.map(c => c.check === "page_markup" ? { ...c, status: "not_checked" } : c) },
+  ])("rejects invalid metadata instead of displaying or exporting it", override => {
+    expect(() => parseWebsiteReport({ ...complete, ...override })).toThrow(/Invalid website audit report/);
+  });
+
+  it("accepts the observed and limited-sample confidence values and printable Unicode up to the code point cap", () => {
+    const evidence = "🌱".repeat(1024);
+    const report = { ...complete, findings: [
+      { ...finding, title: "Réglage — 設定", evidence },
+      { ...finding, rule_id: "TEST-2", confidence: "limited-sample" },
+    ] };
+    expect(parseWebsiteReport(report)).toEqual(report);
+    expect(() => parseWebsiteReport({ ...report, findings: [{ ...finding, evidence: evidence + "🌱" }] })).toThrow();
+  });
+});
+
 describe("deployed website audit", () => {
   it("logs in on the audit route, requires consent, and POSTs once to Vulnora (never to the website)", async () => {
     const evidence = "<img src=/not-loaded alt=example>";
@@ -41,7 +78,7 @@ describe("deployed website audit", () => {
       if (url === "/api/auth/login") return { status: 200, body: { csrf_token: "test-csrf", expires_at: "2026-12-27T10:00:00Z" } };
       if (url === endpoint) return { status: 200, body: { ...complete, findings: [{
         title: "Review the page policy", severity: "low", rule_id: "TEST-1", evidence,
-        remediation: "Set a policy appropriate for your site.", confidence: "high",
+        remediation: "Set a policy appropriate for your site.", confidence: "observed",
       }] } };
       throw new Error("Unexpected outbound request");
     });
@@ -90,9 +127,52 @@ describe("deployed website audit", () => {
     expect(screen.queryByRole("region", { name: "Audit result" })).not.toBeInTheDocument();
   });
 
+  it("requires fresh confirmation on a rerun and removes the previous report if the rerun fails", async () => {
+    const mock = stubFetch(() => mock.mock.calls.length === 1 ? { status: 200, body: complete } : { status: 429, body: {} });
+    renderPage();
+    submit(target + "/private-path");
+    await screen.findByRole("region", { name: "Audit result" });
+    expect(screen.getByRole("status")).toHaveTextContent("Passive checks complete. Results and coverage");
+    expect(form().consent).not.toBeChecked();
+    expect(form().consent).toHaveAccessibleDescription(/applies to one request/);
+    expect(form().run).toBeDisabled();
+    fireEvent.submit(screen.getByRole("form", { name: "Start website audit" }));
+    expect(mock).toHaveBeenCalledTimes(1);
+    fireEvent.click(form().consent);
+    fireEvent.click(form().run);
+    expect(await screen.findByRole("alert")).toHaveTextContent("server is busy");
+    expect(screen.queryByRole("region", { name: "Audit result" })).not.toBeInTheDocument();
+    expect(form().consent).not.toBeChecked();
+    expect(mock).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "Clear from page" }));
+    expect(form().url).toHaveValue("");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(mock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([200, 400])("clearing a pending request discards its late %i response without retrying", async status => {
+    let finish!: (r: { status: number; body: unknown }) => void;
+    const mock = stubFetch(() => new Promise(resolve => { finish = resolve; }));
+    renderPage();
+    submit(target + "/private-path");
+    fireEvent.click(screen.getByRole("button", { name: "Clear from page" }));
+    expect(form().url).toHaveValue("");
+    expect(form().url).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for the previous request");
+    expect(form().consent).not.toBeChecked();
+    await act(async () => finish({ status, body: status === 200 ? complete : {} }));
+    expect(form().url).toBeEnabled();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(form().run).toBeDisabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Download JSON report" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Audit result" })).not.toBeInTheDocument();
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+
   it("filters locally and downloads the full projected report without form or transport data", async () => {
     const finding = (title: string, severity: string) => ({
-      title, severity, rule_id: "fixture." + severity, confidence: "high",
+      title, severity, rule_id: "fixture." + severity, confidence: "observed",
       evidence: "Fixture observation.", remediation: "Review the app configuration.",
     });
     const findings = [finding("First observation", "medium"), finding("Second observation", "info")];
@@ -127,6 +207,8 @@ describe("deployed website audit", () => {
     expect(view.getByText("Showing 0 of 2 observations.")).toBeInTheDocument();
     expect(view.queryByText(/No configuration concerns/)).not.toBeInTheDocument();
     expect(view.getByText("Partial audit")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Partial audit. Results and coverage");
+    expect(view.getByRole("button", { name: "Download JSON report" })).toHaveAccessibleDescription(/regardless of the filter/);
     expect(view.getByText("No server-side access controls were tested.")).toBeInTheDocument();
     vi.useFakeTimers();
     fireEvent.click(view.getByRole("button", { name: "Download JSON report" }));
@@ -166,11 +248,13 @@ describe("deployed website audit", () => {
   });
 
   it.each([
-    ["partial", "Partial audit", 302, "partial", "Some checks could not be completed."],
+    ["partial", "Partial audit", 302, "observed", "Some checks could not be completed."],
     ["failed", "Audit failed", null, "failed", "Its security is unknown."],
   ])("never represents a %s report with zero findings as a pass", async (status, title, http_status, checkStatus, message) => {
     stubFetch(() => ({ status: 200, body: { ...complete, status, http_status, coverage: [
       { check: "response", status: checkStatus, detail: "Only the supplied URL was requested." },
+      { check: "transport", status: "not_checked", detail: "No connection metadata." },
+      { check: "response_headers", status: "not_checked", detail: "No headers inspected." },
       { check: "page_markup", status: "not_checked", detail: "No page was inspected." },
     ] } }));
     renderPage();
@@ -195,6 +279,11 @@ describe("deployed website audit", () => {
     { status: 409, body: { detail: "busy" }, message: "server is busy" },
     { status: 403, body: { detail: "missing csrf" }, message: "sign in again" },
     { status: 400, body: { detail: "refused" }, message: "URL or authorization rejected" },
+    { status: 200, body: { ...complete, checked_at: "2026-02-30T00:00:00Z" }, message: "did not return a usable" },
+    { status: 200, body: { ...complete, limitations: [] }, message: "did not return a usable" },
+    { status: 200, body: { ...complete, http_status: 206 }, message: "did not return a usable" },
+    { status: 200, body: { ...complete, status: "partial" }, message: "did not return a usable" },
+    { status: 200, body: { ...complete, status: "partial", coverage: complete.coverage.slice(1) }, message: "did not return a usable" },
     { status: 200, body: { ...complete, coverage: [] }, message: "did not return a usable" },
     { status: 200, body: { ...complete, status: ["complete"] }, message: "did not return a usable" },
     { status: 200, body: { ...complete, status: "failed" }, message: "did not return a usable" },
@@ -207,6 +296,7 @@ describe("deployed website audit", () => {
     submit();
     expect(await screen.findByRole("alert")).toHaveTextContent(message);
     expect(screen.queryByRole("region", { name: "Audit result" })).not.toBeInTheDocument();
-    expect(form().run).toBeEnabled();
+    expect(form().run).toBeDisabled();
+    expect(form().consent).not.toBeChecked();
   });
 });
