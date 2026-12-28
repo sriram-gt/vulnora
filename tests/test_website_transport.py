@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from vulnora_cli.website import transport as t
+from vulnora_cli.website.headers import check_headers
 
 
 class MemorySocket:
@@ -92,6 +93,28 @@ class TestTransport(unittest.TestCase):
         resolver.assert_not_called()
         tls.wrap_socket.assert_not_called()
 
+    def test_observation_and_cached_url_parsing_do_not_retain_private_path(self):
+        url = "HTTPS://App.Example.Com:443/page%20one/private-marker"
+        with patch.object(t, "urlsplit", wraps=t.urlsplit) as parser:
+            obs, sock, *_ = observe_wire(response("Content-Type: text/html\r\n", b"page"), url)
+            self.assertEqual(obs.url, "https://App.Example.Com:443")
+            self.assertEqual(obs.status, 200)
+            self.assertEqual(sock.requests[0].split(b"\r\n")[:2],
+                             [b"GET /page%20one/private-marker HTTP/1.1", b"Host: App.Example.Com:443"])
+            parser.assert_called_once_with("HTTPS://App.Example.Com:443")
+
+            # Failed observations also retain only the origin.
+            failed, *_ = observe_wire(b"", url)
+            self.assertEqual((failed.url, failed.error), (obs.url, "invalid_response"))
+            self.assertEqual(parser.call_count, 2)
+
+            # A rejected authority with user information must not reach even the
+            # origin parser or a resolver.
+            with patch.object(t.socket, "getaddrinfo") as resolver, self.assertRaises(ValueError):
+                t.observe("https://user:private-marker@app.example.com/")
+            resolver.assert_not_called()
+            self.assertEqual(parser.call_count, 2)
+
     def test_reject_before_dns_or_socket(self):
         invalid = [
             "file:///etc/passwd", "http://localhost", "http://abc.localhost/",
@@ -140,6 +163,42 @@ class TestTransport(unittest.TestCase):
         self.assertNotIn("SECRET", repr(obs))
         self.assertNotIn("src=", repr(obs))
         self.assertNotIn("/demo", repr(obs))
+
+    def test_cookie_projection_preserves_only_prefix_and_attribute_observations(self):
+        # The normal transport entry point processes these synthetic wire fields.
+        # Neither this test nor the rules use a browser or fetch another resource.
+        wire = response(
+            "Date: Fri, 03 Jan 2025 00:00:00 GMT\r\n"
+            "Strict-Transport-Security: max-age=86400\r\n"
+            "Set-Cookie: __Host-PRIVATE-A=SECRET; Secure; Domain=PRIVATE.example; Path=/PRIVATE; HttpOnly; SameSite=Lax\r\n"
+            "Set-Cookie: __Host-PRIVATE-B=SECRET; Secure; Path=/; HttpOnly; SameSite=Lax\r\n"
+            "Set-Cookie: __Secure-PRIVATE-C=SECRET; HttpOnly; SameSite=Lax\r\n"
+            "Set-Cookie: __Host-PRIVATE-D=SECRET; Expires=Thu, 02 Jan 2025 00:00:00 GMT\r\n"
+            "Set-Cookie: __Secure-PRIVATE-E=SECRET; Expires=Thu, 02 Jan 2025 00:00:00 GMT; "
+            "Max-Age=0; Max-Age=0042; HttpOnly; SameSite=Lax\r\n"
+            "Set-Cookie: __Host-PRIVATE-F=SECRET; Max-Age=0; Max-Age=invalid\r\n"
+        )
+        with patch.object(t.time, "time", return_value=2_000_000_000):
+            obs, sock, resolver, _, _ = observe_wire(wire, "https://app.example.com/review")
+        self.assertIsNone(obs.error)
+        resolver.assert_called_once()
+        self.assertEqual(len(sock.requests), 1)
+        self.assertEqual([v for k, v in obs.headers if k == "set-cookie"], [
+            "__Host-cookie=x; secure; domain=present; path=/other; httponly; samesite=lax",
+            "__Host-cookie=x; secure; path=/; httponly; samesite=lax",
+            "__Secure-cookie=x; httponly; samesite=lax",
+            "__Host-cookie=x; max-age=0",
+            "__Secure-cookie=x; max-age=1; httponly; samesite=lax",
+            "__Host-cookie=x; max-age=0",
+        ])
+        findings = {f.rule_id: f for f in check_headers(obs)}
+        self.assertEqual(set(findings), {"website.cookie.host_prefix", "website.cookie.secure_prefix"})
+        self.assertIn("1 Set-Cookie", findings["website.cookie.host_prefix"].evidence)
+        self.assertIn("2 Set-Cookie", findings["website.cookie.secure_prefix"].evidence)
+        for canary in ("PRIVATE", "SECRET", "Fri, 03 Jan", "Thu, 02 Jan", "0042"):
+            self.assertNotIn(canary, repr(obs.headers))
+            self.assertNotIn(canary, repr(findings))
+        self.assertNotIn("date", dict(obs.headers))
 
     def test_html_bounds_and_empty_unsupported_bodies(self):
         with patch.object(t, "MAX_BODY_BYTES", 5):
@@ -303,6 +362,55 @@ class TestTransport(unittest.TestCase):
         with patch.object(t, "MAX_BODY_BYTES", 4):
             obs, *_ = observe_wire(wire)
             self.assertEqual((obs.body, obs.body_truncated), ("abcd", True))
+
+    def test_chunk_extensions_and_trailers_are_not_observations(self):
+        fields = "Content-Type: text/html\r\nTransfer-Encoding: chunked\r\n"
+        wire = response(fields, b'0003 ; tag="a;\\"b"; other=ok\r\nabc\r\n'
+                                b'1\r\nd\r\n0; end\r\nX-Private: ignored\r\n\r\n')
+        with patch.object(t, "MAX_BODY_BYTES", 4):
+            obs, sock, *_ = observe_wire(wire)
+        self.assertEqual((obs.body, obs.body_truncated, obs.error), ("abcd", False, None))
+        self.assertEqual(obs.headers, (("content-type", "text/html"),))
+        self.assertEqual(len(sock.requests), 1)
+
+    def test_invalid_chunk_framing_discards_whole_observation(self):
+        fields = "Content-Type: text/html\r\nTransfer-Encoding: chunked\r\n"
+        cases = {
+            "non-hex size": b"two\r\n",
+            "non-token extension": b"2; name=(value)\r\nab\r\n0\r\n\r\n",
+            "dangling quoted extension": b'2; name="value\r\nab\r\n0\r\n\r\n',
+            "incomplete data": b"2\r\na",
+            "wrong data delimiter": b"2\r\nab!!0\r\n\r\n",
+            "invalid trailer": b"0\r\nno-colon\r\n\r\n",
+            "incomplete trailer": b"0\r\nX-Trailer: value\r\n",
+        }
+        for name, body in cases.items():
+            with self.subTest(case=name):
+                obs, sock, *_ = observe_wire(response(fields, body))
+                self.assertEqual((obs.error, obs.status, obs.headers, obs.body),
+                                 ("invalid_response", None, (), ""))
+                self.assertEqual(len(sock.requests), 1)
+
+    def test_chunk_delimiters_share_total_metadata_budget(self):
+        fields = "Content-Type: text/html\r\nTransfer-Encoding: chunked\r\n"
+        wire = response(fields, b"1\r\na\r\n1\r\nb\r\n0\r\n\r\n")
+        overhead = len(wire) - 2
+        for budget, expected in ((overhead, None), (overhead - 1, "invalid_response")):
+            with self.subTest(budget=budget), patch.object(t, "MAX_HEADER_CHARS", budget):
+                obs, *_ = observe_wire(wire)
+                self.assertEqual(obs.error, expected)
+
+    def test_sample_limit_does_not_drain_an_unseen_chunk_suffix(self):
+        fields = "Content-Type: text/html\r\nTransfer-Encoding: chunked\r\n"
+        with patch.object(t, "MAX_BODY_BYTES", 3):
+            obs, *_ = observe_wire(response(fields, b"10000000\r\nabcd"))
+        self.assertEqual((obs.error, obs.body, obs.body_truncated), (None, "abc", True))
+
+    def test_unsupported_wire_field_characters_are_rejected(self):
+        for field in (b"X(Bad): ignored", b"X-Notes: private\x00value", b"X-Notes: private\x7fvalue"):
+            with self.subTest(field=field):
+                obs, *_ = observe_wire(b"HTTP/1.1 200 OK\r\n" + field + b"\r\n\r\n")
+                self.assertEqual((obs.error, obs.status, obs.headers), ("invalid_response", None, ()))
 
     def test_dns_has_a_real_deadline(self):
         release = threading.Event()

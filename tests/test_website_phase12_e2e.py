@@ -1,4 +1,4 @@
-"""Phase 12: one real HTTPS peer, both audit entry points, zero public traffic.
+"""One controlled HTTPS peer for the website CLI and authenticated ASGI API.
 
 Only DNS, destination routing and the CA source are substituted. The ordinary
 target validator, TLS handshake/hostname validation, HTTP parser, checks, CLI
@@ -71,6 +71,13 @@ class FixturePage(BaseHTTPRequestHandler):
             headers["Set-Cookie"] = f"{MARKER}-cookie={MARKER}-value"
             headers["Referrer-Policy"] = "unsafe-url"
             body = (PAGES / "review.html").read_bytes()
+        elif case == "download":
+            # HTML returned as a download is not an inspected web page. The
+            # attachment name and body may contain private information.
+            headers.update(SECURITY_HEADERS)
+            headers["Content-Disposition"] = f'attachment; filename="{MARKER}.html"'
+            headers["Set-Cookie"] = f"{MARKER}-cookie={MARKER}-value"
+            body = (PAGES / "hardened.html").read_bytes()
         elif case == "redirect":
             status = 302
             headers["Location"] = f"https://redirect.phase12.invalid/{MARKER}"
@@ -223,3 +230,55 @@ def test_no_connection_without_permission_auth_or_public_target(lab, capsys):
     assert not seen and not resolved
     captured = capsys.readouterr()
     assert MARKER not in captured.out + captured.err
+
+
+def test_dashboard_session_credentials_stay_at_the_dashboard(lab):
+    client, seen, resolved = lab
+    path = f"/{MARKER}/download"
+    url = f"https://{HOST}{path}"
+    login = client.post("/api/auth/login", json={"token": TOKEN})
+    assert login.status_code == 200
+    csrf = login.json()["csrf_token"]
+    session = client.cookies["vulnora_session"]
+    dashboard_headers = {
+        "Origin": "http://localhost:5173",
+        "Referer": f"http://localhost:5173/{MARKER}",
+        "X-Vulnora-CSRF": csrf,
+    }
+    payload = {"url": url, "authorized": True}
+    try:
+        assert client.post(API_ROUTE, json=payload).status_code == 403
+        assert client.post(API_ROUTE, headers=dashboard_headers,
+                           json={**payload, "authorized": False}).status_code == 400
+        assert not resolved and not seen
+
+        response = client.post(API_ROUTE, headers=dashboard_headers, json=payload)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        report = response.json()
+        assert (report["target"], report["status"], report["http_status"]) == (f"https://{HOST}", "partial", 200)
+        coverage = {item["check"]: item["status"] for item in report["coverage"]}
+        assert coverage["page_markup"] == "not_checked" and coverage["response_headers"] == "observed"
+        assert "website.cookie.secure" in {f["rule_id"] for f in report["findings"]}
+        assert resolved == [(HOST + ".", 443)]
+        (method, target, outgoing), = seen
+        assert (method, target) == ("GET", path)
+        names = {name.lower() for name in outgoing}
+        assert names.isdisjoint({"authorization", "cookie", "x-vulnora-csrf", "referer", "origin"})
+        assert all(value not in response.text for value in (MARKER, TOKEN, session, csrf))
+        assert all(value not in str(outgoing) for value in (TOKEN, session, csrf))
+    finally:
+        client.post("/api/auth/logout", headers=dashboard_headers)
+
+
+def test_cli_threshold_cannot_turn_a_download_into_a_complete_page(lab, capsys):
+    _, seen, resolved = lab
+    path = f"/{MARKER}/download"
+    rc = cli(["website-audit", f"https://{HOST}{path}", "--authorized", "--fail-on", "info"])
+    output = capsys.readouterr()
+    assert rc == 3
+    assert "(partial)" in output.out and "website.cookie.secure" in output.out
+    assert "page_markup (not_checked)" in output.out
+    assert "Finding threshold not evaluated" in output.out
+    assert MARKER not in output.out + output.err
+    assert resolved == [(HOST + ".", 443)]
+    assert [(method, target) for method, target, _ in seen] == [("GET", path)]

@@ -13,6 +13,7 @@ MAX_HTML_CHARS = 262_144
 _MIXED = "WEB-HTML-MIXED-ACTIVE"
 _PASSWORD = "WEB-HTML-PASSWORD-ACTION"
 _SRI = "WEB-HTML-SCRIPT-INTEGRITY"
+_CSS_SRI = "WEB-HTML-STYLESHEET-INTEGRITY"
 _PASSWORD_GET = "WEB-HTML-PASSWORD-GET"
 _OPENER = "WEB-HTML-EXPLICIT-OPENER"
 _HTML_SPACE = " \t\n\f\r"
@@ -126,7 +127,7 @@ class _Markup(HTMLParser):
             if name == "name" and tag == "input":
                 fields.setdefault("has_name", "yes" if value else "")
             elif name in {"src", "href", "rel", "integrity", "type", "action", "form",
-                          "method", "disabled", "srcdoc", "target", "download"}:
+                          "method", "disabled", "srcdoc", "target", "download", "media", "title"}:
                 fields.setdefault(name, value or "")
         if tag == "form":
             if self.form_http is None:
@@ -168,12 +169,20 @@ class _Markup(HTMLParser):
         if (tag == "script" and asset[0] == "https" and asset != self.document
                 and not fields.get("integrity", "").strip()):
             self.rules.add(_SRI)
+        if (tag == "link" and self.document[0] == asset[0] == "https" and asset != self.document
+                and set(rel) - {""} == {"stylesheet"} and "disabled" not in fields
+                and not fields.get("title") and not fields.get("integrity", "").strip(_HTML_SPACE)
+                and fields.get("type", "").strip(_HTML_SPACE).lower() in {"", "text/css"}
+                and fields.get("media", "").strip(_HTML_SPACE).lower() in {"", "all"}):
+            # Only an unconditional declaration; never fetch CSS or validate metadata.
+            self.rules.add(_CSS_SRI)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self.inert_stack or tag in {"svg", "math"}:
+        if tag in {"svg", "math"} or (self.inert_stack and self.inert_stack[-1] in {"svg", "math"}):
             super().handle_startendtag(tag, attrs)
             return
-        # In HTML the slash does not close non-void elements such as script.
+        # The slash does not close non-void HTML elements, even inside a template.
+        # Otherwise a nested <template/> could make inert sample markup appear active.
         self.handle_starttag(tag, attrs)
         if tag in self.CDATA_CONTENT_ELEMENTS:
             self.set_cdata_mode(tag)
@@ -250,6 +259,14 @@ def check_html(observation: PageObservation) -> list[WebsiteFinding]:
             evidence="A link to another origin explicitly requests an opener for a new tab. "
                      "The link was not opened; browser policy may still isolate the tabs.",
             remediation="Remove rel=opener or use rel=noopener unless the opener relationship is required.",
+        ))
+    if _CSS_SRI in parser.rules:
+        out.append(WebsiteFinding(
+            rule_id=_CSS_SRI, title="Cross-origin stylesheet has no integrity declaration", severity="info",
+            evidence="The HTML declares a cross-origin HTTPS stylesheet without integrity metadata. "
+                     "The stylesheet was not fetched or verified.",
+            remediation="For stable third-party stylesheets, consider Subresource Integrity with CORS, "
+                        "or self-host the stylesheet.",
         ))
     if incomplete:
         raise HTMLInspectionIncomplete(out) from None

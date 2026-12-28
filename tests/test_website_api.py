@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -28,7 +29,9 @@ REPORT = {
     "findings": [{"rule_id": "test-rule", "title": "Fixture", "severity": "low",
                   "evidence": "Observed in fixture.", "remediation": "Review.",
                   "confidence": "observed"}],
-    "coverage": [{"check": "fixture", "status": "observed", "detail": "Test only."}],
+    "coverage": [{"check": check, "status": "partial" if check == "page_markup" else "observed",
+                  "detail": "Test only."}
+                 for check in ("response", "transport", "response_headers", "page_markup")],
     "limitations": ["Only the submitted page."],
 }
 
@@ -55,7 +58,7 @@ def test_bearer_receives_only_the_sanitized_report(audit, client):
     audit.return_value = {
         **REPORT, "headers": {"Set-Cookie": "private"},
         "findings": [{**REPORT["findings"][0], "raw_excerpt": "private"}],
-        "coverage": [{**REPORT["coverage"][0], "raw_values": ["private"]}],
+        "coverage": [{**row, "raw_values": ["private"]} for row in REPORT["coverage"]],
     }
     r = client.post(ROUTE, json=BODY, headers=BEARER)
     assert r.status_code == 200 and r.json() == REPORT
@@ -113,6 +116,8 @@ def test_failure_never_echoes_url_secrets_and_releases_slot(error, expected, aud
 
 def test_failed_observation_is_a_failed_report_not_a_clean_result(audit, client):
     failed = {**REPORT, "status": "failed", "http_status": None, "findings": []}
+    failed["coverage"] = [{**row, "status": "failed" if row["check"] == "response" else "not_checked"}
+                          for row in REPORT["coverage"]]
     audit.return_value = failed
     r = client.post(ROUTE, json=BODY, headers=BEARER)
     assert r.status_code == 200 and r.json() == failed
@@ -217,3 +222,71 @@ def test_website_real_engine_rejects_invalid_or_nonpublic_url(real_engine, clien
     response = client.post(ROUTE, json={"url": url, "authorized": True}, headers=BEARER)
     assert response.status_code == 400
     assert "SYNTHETIC_PRIVATE_MARKER" not in response.text
+
+
+@pytest.mark.parametrize("body", [
+    b'{"url":"https://example.test","authorized":false,"authorized":true}',
+    b'{"url":"https://example.test","authorized":true,"authorized":false}',
+    b'{"url":"https://one.test","url":"https://two.test/PRIVATE","authorized":true}',
+    b'{"url":"https://one.test","url":"https://one.test","authorized":true}',
+    br'{"url":"https://one.test","authoriz\u0065d":false,"authorized":true}',
+])
+def test_ambiguous_request_never_starts_audit(body, audit, client):
+    r = client.post(ROUTE, content=body, headers={**BEARER, "Content-Type": "application/json"})
+    assert r.status_code == 400 and "PRIVATE" not in r.text
+    audit.assert_not_called()
+
+
+def test_website_request_limit_includes_chunked_input(audit, client):
+    too_large = (part for part in [b" " * 16384, b" " * 16384, json.dumps(BODY).encode()])
+    r = client.post(ROUTE, content=too_large, headers={**BEARER, "Content-Type": "application/json"})
+    assert r.status_code == 413
+    audit.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    {"target": "https://deployment.example/PRIVATE"},
+    {"target": "https://other.example"},
+    {"target": "http://deployment.example"},
+    {"target": "https://user:PRIVATE@deployment.example"},
+    {"http_status": "200"}, {"http_status": True}, {"http_status": 999},
+    {"http_status": 100}, {"http_status": 199},
+    {"status": "failed"}, {"status": "complete"}, {"http_status": None},
+    {"checked_at": "2026-02-30T00:00:00Z"}, {"limitations": []},
+    {"coverage": [REPORT["coverage"][0]] * 4},
+    {"coverage": [{**row, "status": "observed"} for row in REPORT["coverage"]]},
+    {"findings": [REPORT["findings"][0]] * 2},
+    {"findings": [{**REPORT["findings"][0], "severity": "not_a_severity"}]},
+    {"findings": [{**REPORT["findings"][0], "evidence": "PRIVATE\nnew row"}]},
+    {"findings": [{**REPORT["findings"][0], "title": "T" * 1025}]},
+])
+def test_inconsistent_report_fails_without_leaking_or_blocking_next_request(change, audit, client, caplog):
+    audit.return_value = {**REPORT, **change}
+    r = client.post(ROUTE, json=BODY, headers=BEARER)
+    assert r.status_code == 500
+    assert "PRIVATE" not in r.text + caplog.text
+    audit.return_value = REPORT
+    assert client.post(ROUTE, json=BODY, headers=BEARER).status_code == 200
+
+
+@pytest.mark.parametrize("code", [199, 204, 205, 206, 304, 404])
+def test_not_complete_without_full_document(code, audit, client):
+    report = deepcopy(REPORT)
+    report.update(status="complete", http_status=code)
+    for row in report["coverage"]:
+        row["status"] = "observed"
+    audit.return_value = report
+    assert client.post(ROUTE, json=BODY, headers=BEARER).status_code == 500
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:PRIVATE@deployment.example/",
+    "https://deployment.example?PRIVATE",
+    "https://deployment.example#PRIVATE",
+    "https://deployment.example:8443/",
+])
+def test_report_origin_projection_defends_against_engine_contract_error(url, audit, client, caplog):
+    # The actual transport independently refuses these URL inputs. A mistaken
+    # engine acceptance must not produce a report for a different authority.
+    r = client.post(ROUTE, json={**BODY, "url": url}, headers=BEARER)
+    assert r.status_code == 500 and "PRIVATE" not in r.text + caplog.text

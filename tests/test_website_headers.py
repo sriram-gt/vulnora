@@ -8,10 +8,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
 
 from vulnora_cli.website.headers import check_headers
 from vulnora_cli.website.model import PageObservation
+from vulnora_cli.website.transport import _headers
 
 
 def observation(*headers, **overrides):
-    return replace(PageObservation(url="https://test.example/", status=200, headers=tuple(headers),
+    return replace(PageObservation(url="https://test.example/", status=200, headers=tuple(_headers(headers)),
                                    body="", body_truncated=False, tls_protocol="TLSv1.3",
                                    tls_expires=None, error=None), **overrides)
 
@@ -191,3 +192,67 @@ class HeaderReviewTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertFalse(check_headers(observation(HSTS, tls_expires=invalid)))
         self.assertFalse(check_headers(observation(HSTS, tls_expires=end, error="tls_verification_failed")))
+
+    def test_canonical_cookie_prefixes_report_attribute_contract_not_storage(self):
+        suffix = "; HttpOnly; SameSite=Lax"
+        for declaration, expected in (
+            ("__Host-secret=value; Secure; Path=/", set()),
+            ("__Secure-secret=value; Secure", set()),
+            ("__Host-secret=value; sECurE; paTH=/", set()),
+            ("__Host-secret=value; Path=/", {"website.cookie.host_prefix"}),
+            ("__Host-secret=value; Secure", {"website.cookie.host_prefix"}),
+            ("__Host-secret=value; Secure; Path=/area", {"website.cookie.host_prefix"}),
+            ("__Host-secret=value; Secure; Path=/; Domain=secret.example", {"website.cookie.host_prefix"}),
+            ("__Secure-secret=value", {"website.cookie.secure_prefix"}),
+            ("ordinary__Host-secret=value; Secure", set()),
+            ("__host-secret=value; Secure", set()),  # canonical server-side declarations only
+        ):
+            with self.subTest(declaration=declaration):
+                item = observation(HSTS, ("Set-Cookie", declaration + suffix))
+                self.assertEqual(ids(item), expected)
+                self.assertNotIn("secret", repr(check_headers(item)))
+
+    def test_prefixed_cookie_counts_do_not_include_explicit_deletions(self):
+        fields = [("Set-Cookie", value) for value in (
+            "__Host-private=x; Secure; HttpOnly; SameSite=Strict",
+            "__Host-private2=x; Secure; Domain=private; Path=/; HttpOnly; SameSite=Strict",
+            "__Host-private3=x; Max-Age=0",
+        )]
+        result = check_headers(observation(HSTS, *fields))
+        self.assertEqual([f.rule_id for f in result], ["website.cookie.host_prefix"])
+        self.assertIn("2 Set-Cookie", result[0].evidence)
+        self.assertNotIn("private", repr(result))
+
+    def test_cookie_expiry_is_conservative_and_max_age_takes_precedence(self):
+        from unittest.mock import patch
+
+        past = "Thu, 01 Jan 1970 00:00:00 GMT"
+        future = "Wed, 30 Dec 2037 12:00:00 GMT"
+        for suffix, active in (
+            ("Expires=" + past, False),
+            ("Expires=" + future, True),
+            ("Expires=unrecognized", True),
+            ("Expires=" + past + "; MAX-AGE=0001", True),
+            ("Max-Age=invalid; Expires=" + past, False),
+            ("Max-Age=0; Max-Age=invalid; Expires=" + future, False),
+            ("Max-Age=-1; Max-Age=001; Expires=" + past, True),
+            ("Expires=" + past + "; Expires=" + future, True),
+            ("Max-Age=" + "9" * 5000 + "; Expires=" + past, True),
+        ):
+            with self.subTest(suffix=suffix[:80]), patch("vulnora_cli.website.transport.time.time", return_value=100):
+                item = observation(HSTS, ("Set-Cookie", "name=value; " + suffix))
+                self.assertEqual("website.cookie.secure" in ids(item), active)
+
+    def test_clock_skew_and_ambiguous_date_do_not_hide_cookie_findings(self):
+        from unittest.mock import patch
+
+        cookie = ("Set-Cookie", "name=value; Expires=Thu, 02 Jan 2025 00:00:00 GMT")
+        after = ("Date", "Fri, 03 Jan 2025 00:00:00 GMT")
+        before = ("Date", "Wed, 01 Jan 2025 00:00:00 GMT")
+        with patch("vulnora_cli.website.transport.time.time", return_value=2_000_000_000):
+            for date_fields, active in (((before,), True), ((after,), False), ((after, before), True),
+                                        ((("Date", "unrecognized"),), True)):
+                with self.subTest(dates=date_fields):
+                    self.assertEqual("website.cookie.secure" in ids(observation(HSTS, cookie, *date_fields)), active)
+        with patch("vulnora_cli.website.transport.time.time", return_value=0):
+            self.assertIn("website.cookie.secure", ids(observation(HSTS, cookie, after)))

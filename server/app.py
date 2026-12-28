@@ -1490,14 +1490,29 @@ def _run_scan_job(job_id: str, target_raw: str) -> None:
             pass
 
 
+def _unique_website_fields(pairs: list) -> dict:
+    payload = dict(pairs)
+    if len(payload) != len(pairs):
+        raise ValueError("ambiguous website audit fields")
+    return payload
+
+
 async def _website_request_url(request: Request) -> str:
     # Parse AFTER auth (including CSRF), without a framework 422 that could
     # reflect a submitted URL, cookie or other body field. The ASGI middleware
     # caps even chunked request bodies; never swallow its body-limit exception.
-    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+    types = request.headers.getlist("content-type")
+    if len(types) != 1 or types[0].partition(";")[0].strip().lower() != "application/json":
         raise HTTPException(400, "website audits require a JSON request body")
+    # Enough for a fully JSON-escaped 4096-character ASCII URL. Stop reading
+    # before decoding, including when the client did not send Content-Length.
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 32 * 1024:
+            raise HTTPException(413, "website audit request is too large")
+        body.extend(chunk)
     try:
-        payload = await request.json()
+        payload = json.loads(body, object_pairs_hook=_unique_website_fields)
     except (ValueError, RecursionError):
         raise HTTPException(400, "malformed website audit request") from None
     if not isinstance(payload, dict) or set(payload) != {"url", "authorized"}:
@@ -1533,7 +1548,7 @@ def run_website_audit(url: str = Depends(_website_request_url)):
             raise HTTPException(400, "website audit URL is not permitted") from None
         # Validate and project the report before framework serialization. An
         # internal error must not expose exception text or raw observation data.
-        return WebsiteAuditReport.model_validate(report)
+        return WebsiteAuditReport.for_request(report, url)
     except HTTPException:
         raise
     except Exception:

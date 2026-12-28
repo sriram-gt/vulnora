@@ -652,3 +652,33 @@ Development verification against merged Phase 11 baseline `fd8499e`:
   a production security guarantee.
 
 - The TypeScript/Vite production build passed (the existing optional Inter font warning remains).
+
+
+## 14. Phase 13: passive audit hardening and report trust
+
+Development verification against merged Phase 12 baseline `3f519f8` (2026-12-28):
+
+- **244 website tests and 207 subtests passed** in the final integrated tree,
+  independently rerun using Python 3.12, FastAPI 0.169.1 and the existing
+  controlled HTTPS fixture. This covers bounded framing, safe cookie
+  projection, static HTML checks, explicit authorization, API request
+  limits, report validation and CLI failure/exit semantics.
+- A broader selected backend run reported **501 passed, 7 failed** and
+  207 subtests passed. All seven failures were reproduced on pristine
+  Phase 12 in the same environment: one assumes the checkout is inside
+  the home scan root; six depend on available real-scanner/cache state
+  (the Bubblewrap probe was unavailable). No isolation bypass was enabled.
+- **112 frontend tests passed** across 14 files (44 website tests), and the
+  TypeScript/Vite production build succeeded. A real-browser smoke run was
+  not completed because Chromium was unavailable. Existing optional font
+  and third-party deprecation warnings remain.
+- Python compilation, installable package, CLI help, missing-consent
+  refusal, dependency consistency and CI test-group inventory (48/48)
+  passed. Independent review found no remaining blocker in the changed
+  paths.
+
+The website tests use synthetic data and controlled loopback HTTPS only.
+The work does not contact public deployments, execute page content or add
+requests beyond the original authorized single GET. Full real-scanner
+verification and hosted CI are separate from these local results; this
+is not a production-security certification.

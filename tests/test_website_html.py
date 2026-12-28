@@ -238,3 +238,56 @@ def test_parser_failure_preserves_only_verified_findings_and_no_diagnostic(monke
     assert [f.rule_id for f in caught.value.findings] == [PASSWORD_GET]
     assert str(caught.value) == "Static HTML inspection was incomplete."
     assert "sample-private" not in repr(caught.value.findings)
+
+
+CSS_INTEGRITY = "WEB-HTML-STYLESHEET-INTEGRITY"
+
+
+def test_cross_origin_stylesheet_integrity_is_one_redacted_advisory():
+    markup = ('<link rel=" STYLESHEET " type="text/css" media="ALL" '
+              'href="https://cdn.example:444/private.css?signature=canary" integrity="   ">')
+    finding, = check_html(page(markup * 2))
+    assert finding.rule_id == CSS_INTEGRITY
+    assert finding.severity == "info"
+    assert "was not fetched or verified" in finding.evidence
+    assert all(value not in repr(finding) for value in ("cdn.example", "private.css", "canary"))
+    assert ids(replace(page(markup), url="http://site.example/")) == []
+
+
+@pytest.mark.parametrize("attrs", [
+    'href="/asset.css"',
+    'href="//cdn.example/asset.css"',
+    'href="https://SITE.example:443/asset.css"',
+    'href="https://user@cdn.example/asset.css"',
+    'href="https://cdn.example/asset.css" disabled',
+    'href="https://cdn.example/asset.css" type="application/json"',
+    'href="https://cdn.example/asset.css" media="print"',
+    'href="https://cdn.example/asset.css" title="Optional style"',
+    'href="https://cdn.example/asset.css" integrity="unverified-metadata"',
+    'href="https://site.example/asset.css" href="https://cdn.example/asset.css"',
+])
+def test_stylesheet_advisory_skips_ambiguous_conditional_or_already_declared(attrs):
+    assert ids(page(f'<link rel="stylesheet" {attrs}>')) == []
+
+
+@pytest.mark.parametrize("rel", ["alternate stylesheet", "preload", "preload stylesheet", "icon"])
+def test_stylesheet_advisory_skips_other_relations(rel):
+    assert ids(page(f'<link rel="{rel}" href="https://cdn.example/asset.css">')) == []
+
+
+def test_nested_html_template_slash_does_not_end_its_inert_context():
+    css = '<link rel="stylesheet" href="https://cdn.example/static.css">'
+    # The HTML slash is ignored on a template, unlike on a foreign SVG element.
+    assert ids(page(f'<template><template/></template>{css}</template>')) == []
+    assert ids(page(f'<template><template/></template></template><svg/>{css}')) == [CSS_INTEGRITY]
+
+
+def test_self_closing_textarea_in_template_does_not_end_outer_template_early():
+    css = '<link rel="stylesheet" href="https://cdn.example/static.css">'
+    assert ids(page(f'<template><textarea/></template></textarea>{css}</template>')) == []
+
+
+def test_stylesheet_advisory_respects_html_scope_and_complete_start_tag():
+    css = '<link rel="stylesheet" href="https://cdn.example/static.css">'
+    assert ids(replace(page(css[:-1]), body_truncated=True)) == []
+    assert ids(page(css, media="text/plain")) == []

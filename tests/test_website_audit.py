@@ -125,7 +125,7 @@ import runpy, sys
 from unittest.mock import patch
 from vulnora_cli.website import transport
 from vulnora_cli.website.model import PageObservation
-page = PageObservation("https://example.org/a/private-path-marker", 200,
+page = PageObservation(sys.argv[2], 200,
                        (("content-type", "text/html"),), "<p>private-body-marker</p>",
                        tls_protocol="TLSv1.3", tls_expires="Jan 01 00:00:00 2037 GMT")
 with patch.object(transport, "observe", return_value=page), patch("socket.socket", side_effect=AssertionError("network not allowed")):
@@ -276,3 +276,25 @@ with patch.object(transport, "observe", return_value=page), patch("socket.socket
         self.assertEqual(finding["confidence"], "limited-sample")
         self.assertIn("confirm the declaration in the full document", finding["evidence"])
         self.assertEqual(next(c["status"] for c in report["coverage"] if c["check"] == "page_markup"), "partial")
+
+
+    def test_cli_does_not_emit_inconsistent_or_private_report(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from vulnora_cli.__main__ import main
+
+        baseline = self.run_audit(PAGE)
+        for corrupted in (
+            {**baseline, "target": URL},
+            {**baseline, "coverage": []},
+            {**baseline, "findings": [{**baseline["findings"][0], "severity": "private-marker"}]},
+        ):
+            for output in ([], ["--json"]):
+                with self.subTest(output=output):
+                    stdout, stderr = StringIO(), StringIO()
+                    with patch.object(audit, "audit_website", return_value=corrupted), \
+                            redirect_stdout(stdout), redirect_stderr(stderr):
+                        code = main(["website-audit", URL, "--authorized", "--fail-on", "low", *output])
+                    self.assertEqual(code, 3)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertEqual(stderr.getvalue(), "error: website audit could not produce a report\n")

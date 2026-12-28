@@ -1,13 +1,12 @@
 """Coordinate one bounded website observation. Only safe summaries leave this module."""
 from __future__ import annotations
 
-import ipaddress
 import ssl
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
 
 from . import headers, html, transport
 from .model import PageObservation, WebsiteFinding
+from .report import origin_of_validated_url
 
 LIMITATIONS = (
     "At most one GET is sent, to the supplied URL only. Redirects, linked pages and assets are not followed.",
@@ -24,23 +23,6 @@ _FETCH_ERRORS = {
     "invalid_response": "A complete, usable HTTP response could not be read.",
     "connection_failed": "A connection to the public host could not be completed.",
 }
-
-
-def _origin(url: str) -> str:
-    """Use the validated transport URL. Paths can contain tokens and personal data."""
-    parts = urlsplit(url)
-    host = parts.hostname
-    if host is None or parts.scheme not in ("http", "https"):
-        raise ValueError("An absolute public HTTP or HTTPS URL is required.")
-    # Match the canonical browser origin for both expanded and compressed IP
-    # literals. Transport has already validated the target and default port.
-    try:
-        literal = ipaddress.ip_address(host)
-    except ValueError:
-        authority = host.lower()
-    else:
-        authority = f"[{literal.compressed}]" if literal.version == 6 else literal.compressed
-    return f"{parts.scheme}://{authority}"
 
 
 def _coverage(check: str, status: str, detail: str) -> dict:
@@ -118,7 +100,7 @@ def audit_website(url: str, *, authorized: bool = False) -> dict:
         # A malformed input can contain credentials; do not echo it or raw errors.
         raise ValueError("Use an allowed public HTTP or HTTPS URL on its default port, without credentials, query or fragment.") from None
 
-    origin = _origin(page.url)
+    origin = origin_of_validated_url(page.url)
     coverage: list[dict] = []
     findings: list[dict] = []
     report = {
