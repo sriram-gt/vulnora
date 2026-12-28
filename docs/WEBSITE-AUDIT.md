@@ -16,8 +16,7 @@ vulnora website-audit https://your-deployment.example/ --authorized --json --fai
 
 From the repository, use `PYTHONPATH=cli python -m vulnora_cli website-audit`
 instead of `vulnora website-audit`. Replace the example with the deployment URL.
-On Windows PowerShell, set `$env:PYTHONPATH = "cli"` first, then run
-`python -m vulnora_cli website-audit <URL> --authorized`.
+On Windows use a Linux shell under WSL2; the CLI imports Unix file-locking modules.
 
 **What happens:** Vulnora makes at most one ordinary HTTP GET to the exact URL,
 using no login, session cookies or browser. A request is visible to the server
