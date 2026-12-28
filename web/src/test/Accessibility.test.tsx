@@ -20,10 +20,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** WCAG relative luminance / contrast, per the WCAG 2.1 formula. */
+/** WCAG relative luminance and contrast for opaque sRGB color tokens. */
 function luminance(hex: string): number {
   const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
-  const f = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const f = (c: number) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
   return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
 }
 function contrast(a: string, b: string): number {
@@ -31,7 +31,23 @@ function contrast(a: string, b: string): number {
   return (hi + 0.05) / (lo + 0.05);
 }
 
-describe("accessibility — Phase 8 Milestone 9", () => {
+// Read the actual production palette. A copied test palette can pass while a
+// production token has become illegible. Fail loudly for an absent/non-hex
+// value rather than accidentally interpreting an unsupported color as black.
+function color(name: string): string {
+  const match = css.match(new RegExp(`--color-${name}:\\s*(#[0-9a-f]{6})\\s*;`, "i"));
+  if (!match) throw new Error(`Missing opaque sRGB token: --color-${name}`);
+  return match[1];
+}
+
+const surfaces = ["void", "abyss", "surface", "surface-2", "surface-3"];
+
+function checkContrast(foreground: string, background: string, minimum: number) {
+  expect(contrast(color(foreground), color(background)), `${foreground} on ${background}`)
+    .toBeGreaterThanOrEqual(minimum);
+}
+
+describe("workspace accessibility", () => {
   it("the shell has a skip link targeting the main landmark", async () => {
     stubFetch(() => ({ status: 200, body: [] }));
     const { container } = render(
@@ -53,19 +69,18 @@ describe("accessibility — Phase 8 Milestone 9", () => {
         <Shell />
       </MemoryRouter>
     );
-    // aria-hidden is allowed on decorative content only (the loading
-    // pulse dot); it must never sit on a link, button, input or select.
-    const hidden = container.querySelectorAll('[aria-hidden="true"]');
-    for (const el of hidden) {
-      expect(el.closest("a, button, input, select, textarea")).toBeNull();
-      expect(el.tagName).not.toMatch(/^(A|BUTTON|INPUT|SELECT|TEXTAREA)$/);
+    // A decorative icon can be hidden inside a named button. What must
+    // not be hidden is the interactive control itself (or an ancestor).
+    const controls = container.querySelectorAll("a[href], button, input, select, textarea");
+    for (const control of controls) {
+      expect(control.closest('[aria-hidden="true"]')).toBeNull();
     }
     // The nav is labelled and every nav link is reachable by name.
     expect(screen.getByRole("navigation", { name: "Main" })).toBeInTheDocument();
   });
 
   it("the stylesheet defines a visible focus indicator", () => {
-    expect(css).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--color-primary\)/);
+    expect(css).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--color-focus\)/);
     expect(css).toMatch(/\.vn-skip-link/);
   });
 
@@ -75,40 +90,29 @@ describe("accessibility — Phase 8 Milestone 9", () => {
     expect(css).toMatch(/transition-duration:\s*0\.01ms/);
   });
 
-  it("severity, status and body text all meet WCAG AA (4.5:1) on the dark surfaces", () => {
-    // Token values, copied from the @theme block in index.css
-    // (redesign palette: #050609 / #101725 / #141C2B surfaces).
-    const surfaces = { void: "#050609", surface: "#101725", surface2: "#141c2b" };
-    const text = {
-      critical: "#f87171",
-      high: "#fb923c",
-      medium: "#fde047",
-      low: "#60a5fa",
-      info: "#94a3b8",
-      ok: "#34d399",
-      warn: "#fcd34d",
-      primary: "#42b9ff",
-      secondary: "#9270ff",
-      riskCritical: "#c084fc",
-      riskLow: "#7fa3c7",
-      body: "#a1aabd",
-      muted: "#78849a",
-      ink: "#f4f6fc",
-    };
-    for (const [bgName, bg] of Object.entries(surfaces)) {
-      for (const [name, fg] of Object.entries(text)) {
-        expect(
-          contrast(fg, bg),
-          `${name} (${fg}) on ${bgName} (${bg})`
-        ).toBeGreaterThanOrEqual(4.5);
+  it("text and semantic labels meet normal-text AA on each workspace surface", () => {
+    const foregrounds = [
+      "ink", "ink-body", "ink-muted", "primary", "primary-bright", "secondary",
+      "ok", "warn", "danger", "sev-critical", "sev-high", "sev-medium", "sev-low", "sev-info",
+      "risk-critical", "risk-high", "risk-medium", "risk-low", "risk-minimal", "risk-unassessed",
+    ];
+    for (const background of surfaces) {
+      for (const foreground of foregrounds) checkContrast(foreground, background, 4.5);
+    }
+  });
+
+  it("filled actions retain readable text in default and hover states", () => {
+    for (const background of ["action", "action-hover"]) {
+      checkContrast("action-ink", background, 4.5);
+    }
+  });
+
+  it("focus indicators and control edges contrast against adjacent surfaces", () => {
+    for (const background of surfaces) {
+      for (const foreground of ["focus", "control-line", "action-edge"]) {
+        checkContrast(foreground, background, 3);
       }
     }
-    // The old muted grey (#64748b, slate-500) fails AA on every dark
-    // surface — it must not be a text colour in this system.
-    for (const bg of Object.values(surfaces)) {
-      expect(contrast("#64748b", bg)).toBeLessThan(4.5);
-    }
-    expect(css).not.toMatch(/text-slate-500/);
   });
 
   it("the design tokens are defined in the stylesheet", () => {

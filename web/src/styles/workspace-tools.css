@@ -1,0 +1,139 @@
+/* Local workbench pages: one set of surfaces for credentials, export actions,
+   environment readouts and scan comparisons. No network assets. */
+@layer components {
+  .vn-login-layout,
+  .vn-settings-pair,
+  .vn-snapshot-pair {
+    display: grid;
+    gap: 1rem;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vn-login-layout {
+    max-width: 57rem;
+    margin: clamp(1rem, 5vh, 4.5rem) auto;
+    gap: clamp(1.5rem, 5vw, 4rem);
+    align-items: start;
+  }
+  .vn-login-layout header { max-width: 32rem; }
+  .vn-workspace-label {
+    margin-bottom: .65rem;
+    font-size: .875rem;
+    font-weight: 600;
+    color: var(--color-ink-muted);
+  }
+  .vn-login-form,
+  .vn-settings-panel,
+  .vn-snapshot-pair {
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-card);
+    background: var(--color-abyss);
+    padding: clamp(1rem, 2.6vw, 1.75rem);
+    overflow-wrap: anywhere;
+  }
+  .vn-login-submit {
+    width: 100%;
+    min-height: 2.75rem;
+    margin-top: 1rem;
+    background: var(--color-action, var(--color-primary));
+    color: var(--color-action-ink, var(--color-primary-ink));
+  }
+  .vn-login-footnote,
+  .vn-workspace-help,
+  .vn-library-note {
+    font-size: .875rem;
+    line-height: 1.6;
+    color: var(--color-ink-muted);
+  }
+  .vn-login-footnote { margin-top: 1rem; }
+  .vn-workspace-help {
+    margin-top: 1rem;
+    border-top: 1px solid var(--color-line);
+  }
+  .vn-workspace-help summary {
+    cursor: pointer;
+    color: var(--color-ink-body);
+    font-weight: 600;
+    padding-block: .75rem;
+    min-height: 2.75rem;
+  }
+  .vn-settings-block {
+    margin-top: clamp(2rem, 4vw, 3rem);
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--color-line);
+    overflow-wrap: anywhere;
+  }
+  .vn-settings-block > .vn-lede { margin-top: .4rem; }
+  .vn-settings-block .vn-dl > div {
+    padding-block: .75rem;
+    border-top: 1px solid var(--color-line);
+  }
+  .vn-cache-commands { display: grid; gap: .8rem; margin-top: 1rem; }
+  .vn-cache-commands dt { font-size: .875rem; color: var(--color-ink-body); }
+  .vn-cache-commands code {
+    display: block;
+    margin-top: .35rem;
+    padding: .75rem 1rem;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-control);
+    background: var(--color-abyss);
+    color: var(--color-ink);
+    font-size: .8125rem;
+    overflow-wrap: anywhere;
+  }
+
+  .vn-library-tools,
+  .vn-report-actions,
+  .vn-compare-submit {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+  .vn-library-search { display: grid; gap: .3rem; width: min(100%, 20rem); }
+  .vn-library-search span { font-size: .8125rem; color: var(--color-ink-body); }
+  .vn-library-search input, .vn-snapshot-pair select { width: 100%; min-width: 0; min-height: 2.75rem; }
+  .vn-library-tools { padding-bottom: 1rem; align-items: end; }
+  .vn-report-list { list-style: none; }
+  .vn-report-row,
+  .vn-library-empty {
+    padding: clamp(1rem, 2.5vw, 1.6rem);
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-card);
+    background: var(--color-abyss);
+    overflow-wrap: anywhere;
+  }
+  .vn-report-row + .vn-report-row { margin-top: .75rem; }
+  .vn-report-actions {
+    justify-content: start;
+    gap: .4rem;
+    border-top: 1px solid var(--color-line);
+    margin-top: 1rem;
+    padding-top: .75rem;
+  }
+  .vn-report-actions > a { min-height: 2.75rem; display: inline-flex; align-items: center; }
+  .vn-report-detail { margin-inline-start: auto; }
+  .vn-library-note { margin-top: 1rem; }
+  .vn-snapshot-pair label { display: grid; min-width: 0; }
+  .vn-snapshot-pair dd + dd { margin-top: .25rem; }
+  .vn-compare-submit { margin-top: 1rem; }
+  .vn-comparison-totals {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+    gap: 1rem;
+    margin-top: 2rem;
+    border-block: 1px solid var(--color-line);
+    padding-block: 1.25rem;
+  }
+  @media (min-width: 42rem) {
+    .vn-login-layout { grid-template-columns: minmax(0, .88fr) minmax(0, 1.12fr); }
+    .vn-login-layout header { padding-block: 1rem; }
+    .vn-settings-pair, .vn-snapshot-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .vn-snapshot-pair > :nth-child(2) { padding-inline-start: 1.25rem; border-inline-start: 1px solid var(--color-line); }
+  }
+  @media (max-width: 32rem) {
+    .vn-report-detail { margin-inline-start: 0; }
+    .vn-library-search { width: 100%; }
+  }
+}

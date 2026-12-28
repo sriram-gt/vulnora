@@ -682,3 +682,32 @@ The work does not contact public deployments, execute page content or add
 requests beyond the original authorized single GET. Full real-scanner
 verification and hosted CI are separate from these local results; this
 is not a production-security certification.
+
+## 15. Phase 14: Dashboard and experience
+
+2026-12-28, merged Phase 13 base `b0706721f6b8176c39bb3e87f91946a25fabaf84`.
+
+The integrated changes are frontend and documentation only. API client, report
+validation, backend, scanner code, dependencies and CI workflows are unchanged.
+
+- Final `npm test -- --maxWorkers=1 --no-file-parallelism`: **127 passed,
+  15 test files**. This run used the existing test timeouts. Earlier parallel
+  runs had CPU-contention timeouts. A history fixture also found a reversed
+  chronological comparison link; the implementation now sorts by scan time
+  and passes the existing assertion, rather than changing that assertion.
+- TypeScript compilation and Vite production build: passed (65 transformed
+  modules). CI test inventory: 48 backend test files each referenced once.
+- Chromium 158: 36 screen-state/viewport checks (12 each at 320px, 390px
+  and 1440px), no detected axe-core 4.14.1 WCAG A/AA violations, exactly
+  one main heading and no document-level horizontal overflow. Verified
+  keyboard navigation, skip link, mobile menu dismissal and focus restoration.
+- Controlled website fixture: authorization required for each single API
+  submission, severity filtering and full redacted JSON download are local,
+  clearing results works, and there are no unexpected or external requests.
+  The local scan refusal state remains visible. No public sites were contacted.
+- Independent Chromium smoke used the actual loopback FastAPI backend and
+  a temporary SQLite database with a stored assessment fixture: protected
+  401, login, HttpOnly session cookie, no bearer token in browser storage,
+  navigation, and logout all passed. No new scan was run.
+- Exhaustive manual accessibility, cross-browser and live deployment
+  verification are not claimed. Hosted CI is separate from this local result.

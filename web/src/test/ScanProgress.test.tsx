@@ -61,12 +61,13 @@ describe("scan progress page", () => {
         scanner("vulnora-check", "ok", { findings: 0, duration_s: 0.1 }),
       ],
     });
-    let calls = 0;
+    // Hold the fixture in its running state until those assertions finish.
+    // The UI still has to poll normally to receive the partial result.
+    let finished = false;
     stubFetch((url) => {
       if (url === "/api/scan-jobs") return { status: 200, body: [] };
       if (url === `/api/scan-jobs/${JOB_ID}`) {
-        calls += 1;
-        return { status: 200, body: calls === 1 ? running : partial };
+        return { status: 200, body: finished ? partial : running };
       }
       return { status: 404, body: { error: "not found" } };
     });
@@ -79,6 +80,7 @@ describe("scan progress page", () => {
     expect(screen.getAllByText("Waiting for a result — not a claim it is running.")).toHaveLength(4);
     expect(screen.getByText("gitleaks")).toBeInTheDocument();
 
+    finished = true;
     // After the next poll the job is partial: PARTIAL banner names
     // trivy, trivy is shown unavailable (never ok), and the
     // assessment link is shown.
@@ -128,4 +130,16 @@ describe("scan progress page", () => {
     expect(await screen.findByText("No scans yet")).toBeInTheDocument();
     expect(screen.getByText(/Jobs are kept in memory only/)).toBeInTheDocument();
   });
+});
+
+it("validates an empty submitted path without starting a scan", async () => {
+  const mock = stubFetch((url) => url === "/api/scan-jobs"
+    ? { status: 200, body: [] } : { status: 404, body: {} });
+  renderScans(["/scans"]);
+  const path = screen.getByLabelText("Project path to scan");
+  expect(path).toHaveAccessibleDescription("Use a local repository path, not a website URL.");
+  fireEvent.change(path, { target: { value: "  " } });
+  fireEvent.submit(path.closest("form")!);
+  expect(await screen.findByText("Enter a local project path to scan.")).toBeInTheDocument();
+  expect(mock.mock.calls.some(([url, init]) => url === "/api/scans" && init?.method === "POST")).toBe(false);
 });

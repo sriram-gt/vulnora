@@ -1,3 +1,4 @@
+import "../styles/repository.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { ApiError, api, ScanJob } from "../api";
@@ -30,7 +31,7 @@ export default function Scans() {
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadJobs = useCallback(() => {
-    api.scanJobs().then(setJobs).catch((e) => setJobsError(String(e)));
+    api.scanJobs().then((rows) => { setJobs(rows); setJobsError(""); }).catch((e) => setJobsError(String(e)));
   }, []);
   useEffect(() => { loadJobs(); }, [loadJobs]);
 
@@ -46,6 +47,7 @@ export default function Scans() {
         .then((j) => {
           if (cancelled) return;
           setJob(j);
+          setJobError("");
           if ((j.status === "completed" || j.status === "partial" || j.status === "failed") && pollRef.current) {
             clearInterval(pollRef.current);
             pollRef.current = null;
@@ -99,46 +101,54 @@ export default function Scans() {
   }
 
   return (
-    <div className="vn-page">
+    <div className="vn-page repo-workspace">
       <PageHeader
         title="Scan a project"
         actions={<Link to="/website-audits" className="vn-link">Audit a deployed website →</Link>}
-        description="Start a scan of a local project and watch it live. Only one scan runs at a time; a second start is rejected with the running job named."
+        description="Choose a local folder, then follow each scanner as it reports. For a deployed page, use the separate website audit."
       />
 
-      <section className="vn-section vn-anim-in" aria-label="Run a scan">
-        <h2 className="vn-section-title !text-lg mb-1">Run a scan</h2>
-        <p className="vn-meta mb-4">Scanning runs the real CLI on this machine and can take a few minutes. Scanners run sandboxed and offline — Trivy and OSV use only their pre-cached databases, never the network.</p>
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="/path/to/project — e.g. fixtures/vulnerable-nextjs-supabase"
-            className="min-w-0 flex-1 vn-field py-3 text-base" aria-label="Project path to scan" />
-          <button onClick={runScan} disabled={starting}
-            className="vn-btn vn-btn-primary px-5 py-3 text-base">
-            {starting ? "Starting…" : "Scan project"}
-          </button>
+      <section className="repo-launch vn-anim-in" aria-label="Run a scan">
+        <div className="repo-launch-entry">
+          <h2 className="vn-section-title !text-lg mb-1">Run a scan</h2>
+          <p className="repo-hint">One project at a time. The path must be accessible to the machine running Vulnora.</p>
+          <form onSubmit={(event) => { event.preventDefault(); if (!starting) void runScan(); }}>
+            <label htmlFor="repo-scan-path" className="repo-label">Project path to scan</label>
+            <div className="repo-command-line">
+              <input id="repo-scan-path" autoComplete="off" spellCheck={false} aria-describedby="repo-scan-help" value={path} onChange={(e) => setPath(e.target.value)} placeholder="/path/to/project"
+                className="min-w-0 flex-1 vn-field py-3 text-base" />
+              <button type="submit" disabled={starting}
+                className="vn-btn vn-btn-primary px-5 py-3 text-base">
+                {starting ? "Starting…" : "Scan project"}
+              </button>
+            </div>
+            <p id="repo-scan-help" className="repo-footnote">Use a local repository path, not a website URL.</p>
+          </form>
+          {startError && (
+            <p className="text-sm text-danger mt-3" role="alert">
+              {startError}{" "}
+              {runningJobId && <Link to={`/scans/${runningJobId}`} className="vn-link">View the running scan →</Link>}
+            </p>
+          )}
+          {securityStatus && securityStatus.scan_roots.length > 0 && !securityStatus.scan_roots_error && (
+            <p className="text-xs text-ink-muted mt-3">
+              Allowed scan roots: {securityStatus.scan_roots.join(", ")}
+              {!securityStatus.scan_roots_env_set ? " (default: $HOME — VULNORA_SCAN_ROOTS is unset)" : ""}
+            </p>
+          )}
         </div>
-        {startError && (
-          <p className="text-sm text-danger mt-3" role="alert">
-            {startError}{" "}
-            {runningJobId && <Link to={`/scans/${runningJobId}`} className="vn-link">View the running scan →</Link>}
-          </p>
-        )}
-        {securityStatus && securityStatus.scan_roots.length > 0 && !securityStatus.scan_roots_error && (
-          <p className="text-xs text-ink-muted mt-3">
-            Allowed scan roots: {securityStatus.scan_roots.join(", ")}
-            {!securityStatus.scan_roots_env_set ? " (default: $HOME — VULNORA_SCAN_ROOTS is unset)" : ""}
-          </p>
-        )}
-        {/* Live security status (Phase 9 §10) — replaces the stale
-         * "isolation is NOT implemented" warning. */}
-        <div className="mt-4"><SecurityStatusBanner /></div>
+        <aside className="repo-launch-conditions" aria-label="Local scan conditions">
+          <h3 className="repo-subhead">Before you scan</h3>
+          <p className="repo-hint">Vulnora runs the CLI on this machine. Trivy and OSV use pre-cached databases, not the network.</p>
+          <SecurityStatusBanner />
+        </aside>
       </section>
 
       {jobId && (
-        <section className="mt-10 vn-anim-in" aria-label="Scan job">
+        <section className="repo-running mt-10 vn-anim-in" aria-label="Scan job">
           <h2 className="vn-section-title mb-4">Scan job <span className="font-mono text-base text-ink-muted break-all">{jobId}</span></h2>
           {jobError ? (
-            <ErrorState message={jobError} onRetry={() => api.scanJob(jobId).then(setJob).catch((e) => setJobError(String(e)))} />
+            <ErrorState message={jobError} onRetry={() => api.scanJob(jobId).then((j) => { setJob(j); setJobError(""); }).catch((e) => setJobError(String(e)))} />
           ) : !job ? (
             <LoadingState label="Loading scan job…" />
           ) : (
@@ -158,22 +168,22 @@ export default function Scans() {
             <p>Start one above. Jobs are kept in memory only — they do not survive a server restart.</p>
           </EmptyState>
         ) : (
-          <ul className="divide-y divide-line border-y border-line">
+          <ul className="repo-job-list">
             {jobs.map((j) => (
-              <li key={j.id} className="flex flex-wrap items-center gap-x-6 gap-y-2 py-4">
+              <li key={j.id} className="repo-job-row">
                 <div className="min-w-0">
-                  <p className="font-mono text-xs text-ink-muted break-all">{j.id}</p>
                   <p className="font-semibold text-ink break-words">{j.project_name}</p>
+                  <p className="font-mono text-xs text-ink-muted break-all">{j.id}</p>
                   <p className="vn-meta mt-0.5">
                     {j.started_at ? new Date(j.started_at).toLocaleString() : new Date(j.created_at).toLocaleString()}
                     {j.duration_s != null ? ` · took ${j.duration_s.toFixed(1)}s` : ""}
                   </p>
                 </div>
-                <span className={`ml-auto text-sm font-semibold ${jobStatusClass(j.status)}`}>{j.status}</span>
+                <span className={`repo-state ${jobStatusClass(j.status)}`}>{j.status}</span>
                 <span className="text-sm text-ink-body tabular-nums">
                   {j.summary ? `${j.summary.total} finding${j.summary.total === 1 ? "" : "s"}` : "—"}
                 </span>
-                <Link to={`/scans/${j.id}`} className="vn-link text-sm font-semibold">View →</Link>
+                <Link to={`/scans/${j.id}`} aria-label={`View scan job ${j.id} for ${j.project_name}`} className="vn-link text-sm font-semibold">View →</Link>
               </li>
             ))}
           </ul>

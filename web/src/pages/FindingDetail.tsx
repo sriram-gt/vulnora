@@ -1,3 +1,4 @@
+import "../styles/repository.css";
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
@@ -8,6 +9,7 @@ import {
 import { ConfidenceBadge, SeverityBadge } from "../components/SeverityBadge";
 import EvidenceViewer from "../components/EvidenceViewer";
 import RemediationPanel from "../components/RemediationPanel";
+import { LoadingState, ErrorState } from "../components/States";
 import RiskAssessmentPanel from "../components/RiskAssessmentPanel";
 
 /** Honest missing-value label (Phase 8 Milestone 4): a field the
@@ -19,12 +21,18 @@ function na(value: string | number | null | undefined): string {
 /** Section heading: a hairline above it separates the sections —
  * no card, no tinted panel. The rhythm is the same on every
  * section of the page. */
-function SectionTitle({ children }: { children: React.ReactNode }) {
-  return <h2 className="vn-section-title !text-lg mt-8 pt-5 border-t border-line mb-3">{children}</h2>;
+function SectionTitle({ children, id }: { children: React.ReactNode; id?: string }) {
+  return <h2 id={id} tabIndex={id ? -1 : undefined} className="vn-section-title !text-lg mt-8 pt-5 border-t border-line mb-3">{children}</h2>;
 }
 
 export default function FindingDetail() {
   const { aid, fid } = useParams<{ aid: string; fid: string }>();
+  // Draft notes and open requests belong to one finding, even when the route
+  // changes without unmounting the findings page.
+  return <FindingReview key={`${aid}:${fid}`} aid={aid} fid={fid} />;
+}
+
+function FindingReview({ aid, fid }: { aid?: string; fid?: string }) {
   const [f, setF] = useState<Finding | null>(null);
   const [error, setError] = useState("");
   const [target, setTarget] = useState<RemediationState | "">("");
@@ -69,15 +77,15 @@ export default function FindingDetail() {
     }
   }
 
-  if (error) return <div className="vn-page text-danger">Could not load finding: {error}</div>;
-  if (!f) return <div className="vn-page text-ink-muted">Loading finding…</div>;
+  if (error) return <div className="vn-page"><Link className="vn-link" to={`/assessments/${aid}`}>← Assessment</Link><ErrorState message={`Could not load finding: ${error}`} /></div>;
+  if (!f) return <div className="vn-page"><LoadingState label="Loading finding…" /></div>;
   const how = reachabilityFor(f);
   const isCanonical = !!f.canonical_id && f.canonical_id !== f.id;
   return (
-    <div className="vn-page">
+    <div className="vn-page repo-workspace">
       <Link to={`/assessments/${aid}`} className="vn-link text-sm">← Assessment</Link>
 
-      <header className="mt-4 vn-anim-in">
+      <header className="repo-finding-head vn-anim-in">
         <h1 className="vn-page-title">{f.title}</h1>
         <div className="flex gap-2 mt-3 flex-wrap items-center">
           <SeverityBadge severity={f.severity} />
@@ -85,6 +93,13 @@ export default function FindingDetail() {
           <span className="text-xs text-ink-muted">provenance: {f.provenance} · status: {f.status}</span>
         </div>
       </header>
+
+      <nav className="repo-jumps" aria-label="Finding sections">
+        <a href="#finding-evidence">View evidence</a>
+        <a href="#finding-asset">Affected location</a>
+        <a href="#finding-source">Scanner details</a>
+        <a href="#finding-remediation">Review remediation</a>
+      </nav>
 
       {/* Two columns on desktop (main + supporting column); one
        * column on mobile, ordered title → risk → evidence →
@@ -148,7 +163,7 @@ export default function FindingDetail() {
             <div><dt>Last seen</dt><dd>{na(f.last_seen)}</dd></div>
           </dl>
 
-          <SectionTitle>Affected asset &amp; location</SectionTitle>
+          <SectionTitle id="finding-asset">Affected asset &amp; location</SectionTitle>
           <dl className="vn-dl grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
             <div><dt>Asset</dt><dd className="break-all">{na(f.asset)}</dd></div>
             <div><dt>Location</dt><dd className="break-all">{f.evidence.length > 0 ? f.evidence.map((e) => `${e.file}${e.line ? `:${e.line}` : ""}`).join(", ") : "not available"}</dd></div>
@@ -156,7 +171,7 @@ export default function FindingDetail() {
             <div><dt>Fixed version</dt><dd>{na(f.fixed_version)}</dd></div>
           </dl>
 
-          <SectionTitle>Scanner provenance</SectionTitle>
+          <SectionTitle id="finding-source">Scanner provenance</SectionTitle>
           <dl className="vn-dl grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
             <div><dt>Source scanner</dt><dd>{na(f.source_scanner)}</dd></div>
             <div><dt>Rule</dt><dd>{na(f.rule_id)}</dd></div>
@@ -193,7 +208,7 @@ export default function FindingDetail() {
             <p className="text-ink-muted text-sm">No CVSS score recorded for this finding.</p>
           )}
 
-          <SectionTitle>Evidence</SectionTitle>
+          <SectionTitle id="finding-evidence">Evidence</SectionTitle>
           <EvidenceViewer evidence={f.evidence} />
 
           <SectionTitle>Impact</SectionTitle>
@@ -206,16 +221,18 @@ export default function FindingDetail() {
          * remediation panel (order 3) after the main column. ---- */}
         <aside className="contents lg:block lg:order-2 min-w-0 lg:sticky lg:top-24 lg:self-start lg:space-y-8 vn-anim-in">
           <RiskAssessmentPanel f={f} />
-          <RemediationPanel
-            f={f}
-            target={target}
-            setTarget={setTarget}
-            note={note}
-            setNote={setNote}
-            saving={saving}
-            saveMsg={saveMsg}
-            onSave={saveRemediationState}
-          />
+          <div id="finding-remediation" tabIndex={-1} className="repo-remediation order-3 min-w-0 w-full">
+            <RemediationPanel
+              f={f}
+              target={target}
+              setTarget={setTarget}
+              note={note}
+              setNote={setNote}
+              saving={saving}
+              saveMsg={saveMsg}
+              onSave={saveRemediationState}
+            />
+          </div>
         </aside>
       </div>
     </div>

@@ -1,3 +1,4 @@
+import "../styles/repository.css";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, Assessment, reachabilityFor } from "../api";
@@ -6,6 +7,7 @@ import { RiskBadge } from "../components/ScannerBadge";
 import { RiskDistribution, SeverityDistribution } from "../components/Distribution";
 import PageHeader from "../components/PageHeader";
 import { PartialBanner } from "../components/ScannerBadge";
+import { LoadingState, ErrorState, EmptyState } from "../components/States";
 import { ScannerCoverage } from "../components/ScannerCoverage";
 
 export default function AssessmentDetail() {
@@ -14,13 +16,19 @@ export default function AssessmentDetail() {
   const [error, setError] = useState("");
   const [sevFilter, setSevFilter] = useState("all");
   const [scannerFilter, setScannerFilter] = useState("all");
-  useEffect(() => { if (id) api.assessment(id).then(setA).catch((e) => setError(String(e))); }, [id]);
+  useEffect(() => {
+    let current = true;
+    setA(null); setError(""); setSevFilter("all"); setScannerFilter("all");
+    if (id) api.assessment(id).then((value) => { if (current) setA(value); })
+      .catch((e) => { if (current) setError(String(e)); });
+    return () => { current = false; };
+  }, [id]);
   const findings = useMemo(() => {
     if (!a) return [];
     return a.findings.filter((f) => (sevFilter === "all" || f.severity === sevFilter) && (scannerFilter === "all" || f.source_scanner === scannerFilter));
   }, [a, sevFilter, scannerFilter]);
-  if (error) return <div className="vn-page text-danger">Could not load assessment: {error}</div>;
-  if (!a) return <div className="vn-page text-ink-muted">Loading assessment…</div>;
+  if (error) return <div className="vn-page"><Link className="vn-link" to="/assessments">← Assessments</Link><ErrorState message={`Could not load assessment: ${error}`} /></div>;
+  if (!a) return <div className="vn-page"><LoadingState label="Loading assessment…" /></div>;
   const scanners = [...new Set(a.findings.map((f) => f.source_scanner))];
   const disc = a.discovery as Record<string, unknown>;
   const ls = a.lifecycle_summary;
@@ -42,7 +50,7 @@ export default function AssessmentDetail() {
   const total = a.summary?.total ?? a.total ?? a.findings.length;
   const unassessed = Math.max(0, total - Object.values(riskBands).reduce((s, v) => s + (v ?? 0), 0));
   return (
-    <div className="vn-page">
+    <div className="vn-page repo-workspace">
       <Link to="/assessments" className="vn-link text-sm">← Assessments</Link>
       <PageHeader
         title={a.project_name}
@@ -60,10 +68,15 @@ export default function AssessmentDetail() {
         }
       />
 
+      <nav className="repo-jumps" aria-label="Assessment sections">
+        <a href="#repo-posture">Summary</a>
+        <a href="#repo-coverage">Coverage</a>
+        <a href="#repo-findings">Findings</a>
+      </nav>
       <PartialBanner incompleteScanners={failed} context="this assessment" />
 
       {/* Posture strip: totals, severity + risk distributions, coverage */}
-      <section className="mt-6 border-y border-line py-6 vn-anim-in" aria-label="Assessment posture">
+      <section id="repo-posture" tabIndex={-1} className="repo-posture vn-anim-in" aria-label="Assessment posture">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           <div>
             <p className="text-sm text-ink-muted">Findings</p>
@@ -83,7 +96,7 @@ export default function AssessmentDetail() {
         </div>
       </section>
 
-      <section className="vn-section mt-8" aria-label="Scanner coverage">
+      <section id="repo-coverage" tabIndex={-1} className="vn-section mt-8" aria-label="Scanner coverage">
         <h2 className="vn-card-title mb-3">Scanner coverage</h2>
         <ScannerCoverage details={a.scanner_details} status={a.scanner_status} />
       </section>
@@ -110,8 +123,9 @@ export default function AssessmentDetail() {
         </section>
       )}
 
-      <div className="vn-banner-warn mt-6 text-sm text-ink-body">
-        <p className="font-semibold text-warn">How to read severity here</p>
+      <h2 id="repo-findings" tabIndex={-1} className="vn-section-title mt-10">Findings</h2>
+      <div className="repo-note mt-4 text-sm text-ink-body">
+        <p className="font-semibold text-ink">How to read severity here</p>
         <p className="mt-1">Severity is the vulnerability&rsquo;s severity (GHSA/CVSS where available) — not proof it is exploitable in this application. Dependency findings show the installed version is in the affected range; their reachability in this application is unproven unless app code is shown calling the vulnerable function. A critical dependency finding is therefore not a confirmed exploitable vulnerability.</p>
       </div>
 
@@ -126,7 +140,9 @@ export default function AssessmentDetail() {
       </div>
 
       {findings.length === 0 ? (
-        <p className="text-ink-muted mt-6">No findings match these filters.</p>
+        <EmptyState title={a.findings.length ? "No findings match these filters." : "No findings recorded"}>
+          <p>{a.findings.length ? "Change the severity or source to broaden the results." : "Check scanner coverage above to see which checks ran."}</p>
+        </EmptyState>
       ) : (
         <ul className="mt-4 border-b border-line">
           {findings.map((f) => (
