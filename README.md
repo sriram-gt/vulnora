@@ -16,7 +16,7 @@ Vulnora is a local-first application security auditor for individual developers 
 > unsafe mode** (`VULNORA_UNSAFE_NO_SANDBOX=1`, never the default).
 > Full detail: [docs/SCANNER-ISOLATION.md](docs/SCANNER-ISOLATION.md).
 
-**Status:** under active development — Phases 0–12 merged, including authorized passive deployed-page audits (PRs #11 and #12). Phase 13 strengthens the existing audit’s response parsing, evidence accuracy, report trust and dashboard workflow without broadening network scope or changing the repository scan. See [PLAN-PHASES.md](PLAN-PHASES.md). The frozen 2026-11-29 snapshot and its validation are recorded in [VALIDATION.md](VALIDATION.md) §§1–10; the Phase 10 update is §11 and website audit validation is §§12–14. This is not a production-security claim.
+**Status:** under active development — Phases 0–13 merged, including authorized passive website audits (PRs #11–#13). Phase 14 updates the dashboard layout and visual design without changing scanner behavior or network scope. See [PLAN-PHASES.md](PLAN-PHASES.md) and [VALIDATION.md](VALIDATION.md) for phase-by-phase verification. This is not a production-security claim.
 
 ---
 
@@ -516,45 +516,25 @@ severity (GHSA/CVSS where available) and is never changed by risk.
   names both versions in `risk_model_warning`, and reports no score
   comparison at all. Full detail: `docs/REPORTING.md`.
 
-## Premium UI & accessibility (Phase 8, Milestones 8–9)
+## Dashboard and accessibility (Phase 14)
 
-Visual only — no data, control, label or honesty wording changed.
-The design system lives in `web/src/index.css` as Tailwind v4
-`@theme` tokens plus a small set of component classes
-(`.vn-card`, `.vn-btn-primary`, `.vn-btn-ghost`, `.vn-field`,
-`.vn-link`, `.vn-table`, `.vn-banner-warn`, `.vn-banner-danger`,
-`.vn-panel-risk`).
+The interface uses a charcoal palette, warm off-white text, restrained crimson
+actions, and system fonts. Its shared Tailwind v4 tokens and component styles live
+in `web/src/index.css`; feature-specific layouts use local stylesheets.
 
-- **Surfaces:** AMOLED black page (`#04050a`), deep navy cards
-  (`#0b1220`), crisp 1px borders, 12px card / 8px control radii,
-  one subtle shadow. The only glass is the sticky nav's backdrop
-  blur; there are no decorative gradients and no neon.
-- **Accents:** electric blue primary (`#38bdf8`), violet secondary
-  (`#a78bfa`, used for the risk panel and risk-band bars).
-  Severity colours: critical `#f87171`, high `#fb923c`, medium
-  `#fde047`, low `#60a5fa`, info `#94a3b8`. Distribution bars are
-  coloured by the same severity/band hues as their badges.
-- **Typography:** self-hosted Inter Variable (`web/public/fonts/inter-var-latin.woff2`, no Google Fonts CDN, offline-safe). **Known discrepancy:** that font file is present in this working tree but is absent from GitHub `main` — the snapshot-push path carries UTF-8 only and has no binary upload — so a fresh checkout from `main` falls back to the system sans stack until the file is pushed from a local clone. Never substitute a fake font file.
-- **Layout:** sticky nav with a filled-pill active item; dense
-  readable pages (`16px` gutters at 360px, `24px` tablet, `32px`
-  desktop); one shared table style with row hover; every wide
-  table scrolls horizontally inside its own container instead of
-  overflowing the page; finding-detail definition lists stack to
-  one column below `640px`.
-- **Accessibility:** a skip link (first tab stop) to the `<main>`
-  landmark; a visible 2px electric-blue `:focus-visible` ring on
-  every focusable element; `prefers-reduced-motion` restrains all
-  animation/transition durations; every text colour in the system
-  meets WCAG AA (≥ 4.5:1) on the dark surfaces — the old
-  slate-500 (`#64748b`, 3.6:1) is no longer used for text anywhere.
-  Frontend tests in `web/src/test/Accessibility.test.tsx` assert
-  the skip link, the focus/reduced-motion rules, the token
-  definitions, the computed contrast ratios, and that no
-  interactive element is `aria-hidden`.
-- **What did not change:** every metric, chart, button, filter and
-  status is still backed by the same real data; PARTIAL banners,
-  coverage warnings, the D6 limitation text and "not available"
-  states keep their exact wording.
+- The desktop workspace has persistent navigation; the compact mobile navigation
+  supports keyboard access, dismissal and focus restoration.
+- Local repository findings and passive website observations have separate flows.
+  Source, coverage, confidence, and risk are kept distinct and never replaced by
+  a decorative score.
+- Reports and evidence are arranged for quick reading, with explicit empty,
+  loading and error states. Wide tables can scroll within their containers.
+- A skip link, visible focus indicators, reduced-motion rules, text labels and
+  contrast regression tests support keyboard and assistive-technology use.
+- No external font requests, hosted design assets or new scan endpoints are
+  required. Existing authentication and scan boundaries are unchanged.
+
+See [VALIDATION.md](VALIDATION.md) for tested behavior and limitations.
 
 ## Verified results
 

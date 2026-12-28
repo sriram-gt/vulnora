@@ -1269,3 +1269,25 @@ Acceptance:
 - Keep local repository scanning unchanged and test the integrated changes,
   including the existing security and local audit boundaries. Submit a separate
   feature branch for review; no direct changes to main.
+
+## Phase 14 — Interface and experience
+
+Requested on 2026-12-28. Redesign the dashboard around a restrained dark
+workspace, comfortable typography, clear navigation and an evidence-first
+layout. Apply the same visual language to local assessments, the passive
+website audit, findings, comparison, reports, settings and sign-in. Use
+system fonts and local styles rather than third-party design assets.
+
+Acceptance:
+- Every reachable dashboard route remains functional on desktop and mobile;
+  navigation, forms, results, loading, empty and error states remain legible
+  and keyboard-accessible. Preserve clear labels for security status,
+  severity, risk, coverage and confidence; color is not the only signal.
+- Respect reduced motion; maintain readable foreground/control contrast.
+  Test narrow viewports including long evidence strings and table widths.
+- Preserve every existing API, authentication, scan scope, consent and
+  redaction guarantee. This is a frontend-only phase; neither scanners nor
+  website-audit network behavior are extended.
+- Build and test the integrated UI from the merged Phase 13 base. Record
+  browser verification and any untested conditions; use controlled fixtures,
+  not public targets. Submit changes for review on a separate feature branch.

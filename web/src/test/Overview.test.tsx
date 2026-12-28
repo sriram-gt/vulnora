@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import Dashboard from "../pages/Dashboard";
 import type { Finding } from "../api";
@@ -59,6 +59,8 @@ describe("Overview page", () => {
     render(<MemoryRouter><Dashboard /></MemoryRouter>);
     expect(await screen.findByText("Severity distribution — 3 findings")).toBeInTheDocument();
     expect(screen.getByText("Risk-band distribution (risk-model-v1)")).toBeInTheDocument();
+    expect(screen.getByText(/not proof it is exploitable in this application/)).toBeVisible();
+    expect(screen.getByText(/reachability in this application is unproven/)).toBeVisible();
     // Scanner coverage comes from scanner_details, with the real failure shown.
     expect(screen.getByText("Scanner coverage — latest assessment")).toBeInTheDocument();
     expect(screen.getByText("trivy binary not found")).toBeInTheDocument();
@@ -69,7 +71,7 @@ describe("Overview page", () => {
     expect(screen.getByText("1 of 3 findings carry no risk assessment (pre-Phase-7 records).")).toBeInTheDocument();
     // Recent assessments table shows the same assessment.
     expect(screen.getByText("Recent assessments")).toBeInTheDocument();
-    expect(screen.getByText("vuln")).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Recent assessments" })).getByRole("link", { name: /vuln/ })).toHaveAttribute("href", "/assessments/aabbccddeeff");
   });
 
   it("shows an honest empty state with no assessments", async () => {
@@ -77,6 +79,9 @@ describe("Overview page", () => {
     render(<MemoryRouter><Dashboard /></MemoryRouter>);
     expect(await screen.findByText("No assessments yet")).toBeInTheDocument();
     expect(screen.queryByText(/Severity distribution/)).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Start a scan" })).toHaveAttribute("href", "/scans");
+    expect(screen.getByRole("link", { name: "Audit a website" })).toHaveAttribute("href", "/website-audits");
+    expect(screen.queryByText("Total findings")).not.toBeInTheDocument();
   });
 
   it("shows an error state when the backend is unreachable", async () => {
@@ -99,6 +104,24 @@ describe("Overview page", () => {
     });
     render(<MemoryRouter><Dashboard /></MemoryRouter>);
     expect(await screen.findByText("Severity distribution — 3 findings")).toBeInTheDocument();
+  });
+
+  it("recovers the latest assessment on retry without reloading history or starting scans", async () => {
+    let attempts = 0;
+    const fetch = stubFetch((url) => {
+      if (url === "/api/assessments") return { status: 200, body: LIST };
+      if (url === "/api/assessments/aabbccddeeff") {
+        if (++attempts === 1) return { status: 503, body: { detail: "unavailable" } };
+        return { status: 200, body: DETAIL };
+      }
+      return { status: 404, body: {} };
+    });
+    render(<MemoryRouter><Dashboard /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Severity distribution — 3 findings")).toBeInTheDocument();
+    expect(screen.queryByText("Could not load data")).not.toBeInTheDocument();
+    expect(fetch.mock.calls.filter(([url]) => url === "/api/assessments")).toHaveLength(1);
+    expect(fetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
   });
 
   it("shows an error state when the latest assessment fails to load", async () => {

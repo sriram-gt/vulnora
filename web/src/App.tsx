@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
-import AppHeader from "./components/AppHeader";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import AppHeader, { workspaceTitle } from "./components/AppHeader";
 import LoginPage from "./components/LoginPage";
 import { ErrorState, LoadingState } from "./components/States";
 import { ApiError, api, onAuthEvent } from "./api";
@@ -15,13 +15,8 @@ import Scans from "./pages/Scans";
 import WebsiteAudit from "./pages/WebsiteAudit";
 import Settings from "./pages/Settings";
 
-/** App shell (redesign §3 + Phase 9 §5/§10 auth gate).
- *
- * The header is AppHeader — sticky, translucent, text-link nav with
- * an underline active indicator on desktop and a drawer on mobile.
- * The skip link (first tab stop) and the <main id="main-content">
- * landmark are unchanged, so keyboard users bypass the nav on every
- * page. Routes are unchanged from Phase 8.
+/** The rail and mobile disclosure share navigation links. Route changes
+ * focus the content landmark after render; hash-only changes remain native.
  *
  * Auth gate: before any page renders, the shell probes the backend.
  * A protected call (GET /api/security-status) succeeding means the
@@ -36,6 +31,16 @@ import Settings from "./pages/Settings";
 type AuthState = "checking" | "authed" | "login" | "unreachable";
 
 export function Shell() {
+  const { pathname } = useLocation();
+  const main = useRef<HTMLElement>(null);
+  const previousPath = useRef(pathname);
+  useEffect(() => {
+    document.title = `${workspaceTitle(pathname)} · Vulnora`;
+    if (previousPath.current !== pathname) {
+      previousPath.current = pathname;
+      main.current?.focus();
+    }
+  }, [pathname]);
   const [auth, setAuth] = useState<AuthState>("checking");
   const [sessionExpired, setSessionExpired] = useState(false);
   const [unreachableError, setUnreachableError] = useState("");
@@ -100,10 +105,10 @@ export function Shell() {
   }
 
   return (
-    <div className="min-h-screen bg-void text-ink-body">
+    <div className="vn-workspace min-h-screen bg-void text-ink-body">
       <a href="#main-content" className="vn-skip-link">Skip to main content</a>
       <AppHeader onLogout={auth === "authed" ? logout : undefined} />
-      <main id="main-content">
+      <main id="main-content" tabIndex={-1} ref={main}>
         {auth === "checking" && (
           <div className="vn-page"><LoadingState label="Checking session…" /></div>
         )}
@@ -136,7 +141,7 @@ export function Shell() {
             <Route path="/assessments/:aid/findings/:fid" element={<FindingDetail />} />
             {/* The old /projects page folded into Assessments. */}
             <Route path="/projects" element={<Navigate to="/assessments" replace />} />
-            <Route path="*" element={<div className="vn-page">Page not found.</div>} />
+            <Route path="*" element={<div className="vn-page"><h1 className="vn-page-title">Page not found</h1><p className="vn-lede mt-3">Choose a page from the workspace navigation.</p></div>} />
           </Routes>
         )}
       </main>

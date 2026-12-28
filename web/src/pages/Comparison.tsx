@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, AssessmentSummary, ComparisonFinding, ComparisonResult } from "../api";
 import { EmptyState, ErrorState, LoadingState } from "../components/States";
+import "../styles/workspace-tools.css";
 import PageHeader from "../components/PageHeader";
 import { SeverityBadge } from "../components/SeverityBadge";
 import { RiskBadge } from "../components/ScannerBadge";
@@ -76,6 +77,12 @@ export default function Comparison() {
   const [params] = useSearchParams();
   const a = params.get("a") ?? "";
   const b = params.get("b") ?? "";
+  // A navigation between comparison pairs must not keep the previous pair's
+  // outcome in view while the new request is in flight.
+  return <ComparisonView key={JSON.stringify([a, b])} a={a} b={b} />;
+}
+
+function ComparisonView({ a, b }: { a: string; b: string }) {
   const [result, setResult] = useState<ComparisonResult | null>(null);
   const [error, setError] = useState("");
   const [items, setItems] = useState<AssessmentSummary[] | null>(null);
@@ -83,12 +90,14 @@ export default function Comparison() {
   const [pickB, setPickB] = useState("");
 
   useEffect(() => {
-    if (!a || !b) {
-      api.assessments().then(setItems).catch((e) => setError(String(e)));
-      return;
+    let active = true;
+    const fail = (e: unknown) => { if (active) setError(String(e)); };
+    if (a && b) {
+      api.compare(a, b).then((data) => { if (active) setResult(data); }).catch(fail);
+    } else {
+      api.assessments().then((data) => { if (active) setItems(data); }).catch(fail);
     }
-    setError("");
-    api.compare(a, b).then(setResult).catch((e) => setError(String(e)));
+    return () => { active = false; };
   }, [a, b]);
 
   const picked = useMemo(() => {
@@ -103,23 +112,27 @@ export default function Comparison() {
     return { pa, pb, sameProject: (pa.project_id ?? pa.target) === (pb.project_id ?? pb.target) };
   }, [items, pickA, pickB]);
 
+  const canCompare = picked?.sameProject && pickA !== pickB;
+
   if (a && b) {
     if (error) return <div className="vn-page"><ErrorState message={error} onRetry={() => window.location.reload()} /></div>;
     if (!result) return <div className="vn-page"><LoadingState label="Comparing assessments…" /></div>;
     return (
       <div className="vn-page">
         <Link to="/assessments" className="vn-link text-sm">← Assessments</Link>
-        <PageHeader
-          title="Assessment comparison"
-          description={
-            <span>
-              Baseline: {result.baseline.project_name} · {result.baseline.id} · {new Date(result.baseline.created_at).toLocaleString()} · {result.baseline.total} findings
-              {" "}→ Later: {result.comparison.id} · {new Date(result.comparison.created_at).toLocaleString()} · {result.comparison.total} findings
-            </span>
-          }
-        />
+        <PageHeader title="Assessment comparison" description="What changed between two scans of the same project." />
+        <dl className="vn-snapshot-pair">
+          {([["Baseline", result.baseline], ["Later scan", result.comparison]] as const).map(([label, scan]) => (
+            <div key={label}>
+              <dt className="text-sm text-ink-muted">{label}</dt>
+              <dd className="vn-card-title">{scan.project_name}</dd>
+              <dd className="text-sm text-ink-body"><time dateTime={scan.created_at}>{new Date(scan.created_at).toLocaleString()}</time></dd>
+              <dd className="vn-meta"><code>{scan.id}</code> · {scan.total} {scan.total === 1 ? "finding" : "findings"}</dd>
+            </div>
+          ))}
+        </dl>
         {result.swapped && (
-          <p className="text-ink-muted text-sm -mt-4 mb-4">Note: the ids were given in reverse chronological order, so the earlier assessment is shown as the baseline.</p>
+          <p className="text-ink-muted text-sm mt-3 mb-4">Note: the ids were given in reverse chronological order, so the earlier assessment is shown as the baseline.</p>
         )}
         {result.risk_model_warning && (
           <div className="vn-banner-warn mt-4 text-sm text-warn">
@@ -128,7 +141,7 @@ export default function Comparison() {
           </div>
         )}
         <section className="vn-section mt-8 text-sm">
-          <p className="font-semibold text-ink">Scanner coverage</p>
+          <h2 className="vn-card-title">Scanner coverage</h2>
           <p className="text-ink-muted mt-1">
             Baseline incomplete: {result.scanner_coverage.incomplete_scanners_baseline.join(", ") || "none"} ·{" "}
             Later incomplete: {result.scanner_coverage.incomplete_scanners_comparison.join(", ") || "none"}
@@ -146,7 +159,7 @@ export default function Comparison() {
 
         {/* Headline deltas: introduced / resolved / not observed —
          * one flat strip, numbers coloured by tone, labels plain. */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 mt-8 border-y border-line py-5">
+        <div className="vn-comparison-totals">
           <div>
             <p className="vn-stat-value text-danger">{result.introduced.length}</p>
             <p className="text-sm text-ink-muted mt-1">Introduced</p>
@@ -245,28 +258,32 @@ export default function Comparison() {
         <LoadingState label="Loading assessments…" />
       ) : items.length < 2 ? (
         <EmptyState title="Need two assessments to compare">
-          <p>Run at least two scans of the same project first.</p>
+          <p><Link className="vn-link" to="/scans">Run a scan</Link> to record another assessment of the same project.</p>
         </EmptyState>
       ) : (
-        <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
-          <select value={pickA} onChange={(e) => setPickA(e.target.value)} className="vn-field min-w-0 flex-1" aria-label="Baseline assessment">
-            <option value="">Baseline…</option>
-            {items.map((x) => <option key={x.id} value={x.id}>{x.project_name} · {x.id} · {new Date(x.created_at).toLocaleString()}</option>)}
-          </select>
-          <select value={pickB} onChange={(e) => setPickB(e.target.value)} className="vn-field min-w-0 flex-1" aria-label="Later assessment">
-            <option value="">Later…</option>
-            {items.map((x) => <option key={x.id} value={x.id}>{x.project_name} · {x.id} · {new Date(x.created_at).toLocaleString()}</option>)}
-          </select>
-          {picked && !picked.sameProject && (
-            <span className="text-warn text-sm">These are different projects — comparison only works within one project.</span>
-          )}
-          <Link
-            to={picked && picked.sameProject ? `/compare?a=${pickA}&b=${pickB}` : "#"}
-            aria-disabled={!picked || !picked.sameProject}
-            className={`vn-btn ${picked && picked.sameProject ? "vn-btn-ghost vn-link" : "vn-btn-ghost pointer-events-none opacity-50"}`}
-          >
-            Compare →
-          </Link>
+        <div className="vn-compare-picker">
+          <div className="vn-snapshot-pair">
+            {([{ label: "Baseline assessment", value: pickA, change: setPickA },
+              { label: "Later assessment", value: pickB, change: setPickB }]).map(({ label, value, change }) => (
+              <label key={label}>
+                <span className="vn-card-title">{label}</span>
+                <select value={value} onChange={(e) => change(e.target.value)} className="vn-field mt-2 w-full">
+                  <option value="">Choose an assessment…</option>
+                  {items.map((x) => <option key={x.id} value={x.id}>{x.project_name} · {x.id} · {new Date(x.created_at).toLocaleString()}</option>)}
+                </select>
+              </label>
+            ))}
+          </div>
+          <div className="vn-compare-submit">
+            <p className="text-sm text-ink-muted" aria-live="polite">
+              {picked && !picked.sameProject ? "These are different projects. Choose two assessments of the same project."
+                : picked && pickA === pickB ? "Choose two different assessments."
+                : "Only assessments from the same project can be compared."}
+            </p>
+            {canCompare
+              ? <Link to={`/compare?${new URLSearchParams({ a: pickA, b: pickB })}`} className="vn-btn vn-btn-primary">Compare →</Link>
+              : <button type="button" disabled className="vn-btn vn-btn-primary">Compare →</button>}
+          </div>
         </div>
       )}
     </div>

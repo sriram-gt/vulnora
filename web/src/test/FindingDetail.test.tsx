@@ -158,3 +158,14 @@ describe("FindingDetail (Phase 8 Milestones 4-5)", () => {
     });
   });
 });
+
+it("provides keyboard-focusable destinations for evidence, location, provenance and remediation", async () => {
+  renderDetail(detail());
+  const jumpList = await screen.findByRole("navigation", { name: "Finding sections" });
+  const links = Array.from(jumpList.querySelectorAll("a"));
+  expect(links).toHaveLength(4);
+  for (const link of links) {
+    const id = link.hash.slice(1);
+    expect(document.getElementById(id)).toHaveAttribute("tabindex", "-1");
+  }
+});

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, AssessmentSummary } from "../api";
+import "../styles/workspace-tools.css";
 import PageHeader from "../components/PageHeader";
 import { SecurityConfiguration } from "../components/SecurityStatus";
 import { EmptyState, ErrorState, LoadingState } from "../components/States";
@@ -31,76 +32,71 @@ export default function Settings() {
   const projects = items ? new Set(items.map((a) => a.project_id ?? a.target)).size : 0;
 
   return (
-    <div className="vn-page">
+    <div className="vn-page vn-workspace-settings">
       <PageHeader
         title="Settings"
-        description="Server status and the controls that actually exist. There are no user accounts, no cloud settings, and no scan defaults — the server is loopback-only by construction."
+        description="Inspect your local server, its scanner configuration, and the data stored on this machine."
       />
 
-      <section className="vn-anim-in" aria-label="Server">
-        <h2 className="vn-section-title mb-3">Server</h2>
-        {healthError ? (
-          <ErrorState message={healthError} />
-        ) : !health ? (
-          <LoadingState label="Checking server…" />
-        ) : (
-          <div className="border-t border-line pt-4">
-            <dl className="vn-dl grid gap-4 sm:grid-cols-3">
-              <div>
-                <dt>Status</dt>
-                <dd className="font-semibold text-ok">{health.status}</dd>
-              </div>
-              <div>
-                <dt>Version</dt>
-                <dd className="font-mono text-sm">{health.version}</dd>
-              </div>
-              <div>
-                <dt>Mode</dt>
-                <dd className="font-mono text-sm">{health.mode}</dd>
-              </div>
-            </dl>
-            <p className="text-sm text-ink-muted mt-4">The backend binds 127.0.0.1:8000 only and the dashboard proxies /api to it. Authentication is on (Phase 9 §5): every data route requires a session — the server token is exchanged once at login for an HttpOnly session cookie plus an in-memory CSRF token. The session lasts 12 hours; use the Log out button in the header to end it.</p>
-          </div>
-        )}
-      </section>
+      <div className="vn-settings-pair">
+        <section className="vn-settings-panel" aria-label="Server">
+          <h2 className="vn-section-title mb-3">Server</h2>
+          {healthError ? (
+            <ErrorState message={healthError} />
+          ) : !health ? (
+            <LoadingState label="Checking server…" />
+          ) : (
+            <div className="mt-4">
+              <dl className="vn-dl grid gap-4 sm:grid-cols-3">
+                <div>
+                  <dt>Status</dt>
+                  <dd className={health.status === "ok" ? "font-semibold text-ok" : "font-semibold text-ink"}>{health.status}</dd>
+                </div>
+                <div>
+                  <dt>Version</dt>
+                  <dd className="font-mono text-sm">{health.version}</dd>
+                </div>
+                <div>
+                  <dt>Mode</dt>
+                  <dd className="font-mono text-sm">{health.mode}</dd>
+                </div>
+              </dl>
+              <p className="text-sm text-ink-muted mt-4">The backend listens on <code>127.0.0.1:8000</code>. Dashboard sessions last up to 12 hours; log out to end yours sooner.</p>
+            </div>
+          )}
+        </section>
 
-      <section className="mt-10" aria-label="Stored data">
-        <h2 className="vn-section-title mb-3">Stored data</h2>
-        {itemsError ? (
-          <ErrorState message={itemsError} />
-        ) : !items ? (
-          <LoadingState label="Loading counts…" />
-        ) : items.length === 0 ? (
-          <EmptyState title="Nothing stored yet">
-            <p>No assessments are in the server database.</p>
-          </EmptyState>
-        ) : (
-          <div className="border-t border-line pt-4">
-            <p className="text-sm text-ink-body">{items.length} assessment{items.length === 1 ? "" : "s"} stored across {projects} project{projects === 1 ? "" : "s"}.</p>
-            <p className="text-sm text-ink-muted mt-2">Assessment records live in the CLI&rsquo;s per-project <code className="vn-code">.vulnora/assessments/</code> files; the server SQLite database is a projection of them (see docs/STORE-RECONCILIATION.md).</p>
-          </div>
-        )}
-      </section>
-
-      <section className="mt-10" aria-label="Scanner cache">
-        <h2 className="vn-section-title mb-3">Scanner cache (CLI)</h2>
-        <div className="border-t border-line pt-4">
-          <p className="text-sm text-ink-body">The scanner cache lives per project under <code className="vn-code">.vulnora/cache/</code> and is managed by the CLI, not the dashboard — there is no server endpoint for it. Run these on the machine hosting the project:</p>
-          <pre className="rounded-md bg-abyss p-3 mt-3 text-xs overflow-x-auto text-ink-body">
-{`python -m vulnora_cli scan --cache-info /path/to/project
-python -m vulnora_cli scan --clear-cache /path/to/project`}
-          </pre>
-          <p className="text-sm text-ink-muted mt-3">A cache entry is only served when its key matches (missing scanner binary invalidates it); failed, timed-out, unavailable and invalid-output results are never cached.</p>
-        </div>
-      </section>
-
-      {/* Security configuration (Phase 9 §10): auth, scan roots,
-       * sandbox probe, integrity manifest and offline-DB state —
-       * all read live from GET /api/security-status. This replaces
-       * the stale "isolation is NOT implemented" warning. */}
-      <section className="mt-10" aria-label="Security configuration">
-        <h2 className="vn-section-title mb-3">Security configuration</h2>
+        <section className="vn-settings-panel" aria-label="Stored data">
+          <h2 className="vn-section-title mb-3">Stored data</h2>
+          {itemsError ? (
+            <ErrorState message={itemsError} />
+          ) : !items ? (
+            <LoadingState label="Loading counts…" />
+          ) : items.length === 0 ? (
+            <EmptyState title="Nothing stored yet">
+              <p>No assessments are in the server database.</p>
+            </EmptyState>
+          ) : (
+            <div className="mt-4">
+              <p className="text-sm text-ink-body">{items.length} assessment{items.length === 1 ? "" : "s"} stored across {projects} project{projects === 1 ? "" : "s"}.</p>
+              <p className="text-sm text-ink-muted mt-2">The project keeps its assessment files in <code>.vulnora/assessments/</code>. The dashboard reads a local database built from those files.</p>
+            </div>
+          )}
+        </section>
+      </div>
+      <section className="vn-settings-block" aria-labelledby="vn-security-title">
+        <h2 id="vn-security-title" className="vn-section-title">Security configuration</h2>
+        <p className="vn-lede mb-5">Active scan boundaries and scanner availability, as reported by the server.</p>
         <SecurityConfiguration />
+      </section>
+      <section className="vn-settings-block" aria-labelledby="vn-cache-title">
+        <h2 id="vn-cache-title" className="vn-section-title">Scanner cache (CLI)</h2>
+        <p className="vn-lede">Run these commands on the machine hosting the project. Replace the example path with your project directory.</p>
+        <dl className="vn-cache-commands">
+          <div><dt>Inspect the project cache</dt><dd><code>python -m vulnora_cli scan --cache-info /path/to/project</code></dd></div>
+          <div><dt>Clear the project cache</dt><dd><code>python -m vulnora_cli scan --clear-cache /path/to/project</code></dd></div>
+        </dl>
+        <p className="text-sm text-ink-muted mt-3">The CLI manages <code>.vulnora/cache/</code>. Failed, timed-out, unavailable, and invalid-output results are never cached.</p>
       </section>
     </div>
   );

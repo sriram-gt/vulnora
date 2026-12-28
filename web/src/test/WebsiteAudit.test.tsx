@@ -109,6 +109,28 @@ describe("deployed website audit", () => {
     expect(mock.mock.calls.every(([u]) => u.startsWith("/api/"))).toBe(true);
   });
 
+  it("explains scope before consent and offers a local jump only when a report exists", async () => {
+    const mock = stubFetch(() => ({ status: 200, body: complete }));
+    renderPage();
+    const scope = screen.getByRole("complementary", { name: "Audit scope" });
+    expect(scope).toHaveTextContent("at most one read-only GET request");
+    expect(scope).toHaveTextContent("does not follow redirects");
+    expect(form().consent).not.toBeChecked();
+    expect(screen.queryByRole("link", { name: "View audit result" })).not.toBeInTheDocument();
+    expect(mock).not.toHaveBeenCalled();
+    submit(target + "/private-path");
+    const result = await screen.findByRole("region", { name: "Audit result" });
+    expect(screen.getByRole("link", { name: "View audit result" })).toHaveAttribute("href", "#" + result.id);
+    expect(result).toHaveAttribute("tabindex", "-1");
+    expect(within(result).getByRole("region", { name: "Coverage" })).toHaveTextContent("4 of 4");
+    expect(within(result).getByRole("region", { name: "Configuration observations" })).toHaveTextContent("not a security clearance");
+    expect(within(result).getByRole("region", { name: "Limits of this report" })).toHaveTextContent(complete.limitations[0]);
+    expect(result).not.toHaveTextContent("private-path");
+    fireEvent.click(screen.getByRole("button", { name: "Clear from page" }));
+    expect(screen.queryByRole("link", { name: "View audit result" })).not.toBeInTheDocument();
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+
   it("resets permission and stale results when the target changes; duplicate submission cannot run while pending", async () => {
     let finish!: (r: { status: number; body: unknown }) => void;
     const mock = stubFetch(() => new Promise(resolve => { finish = resolve; }));
@@ -273,6 +295,9 @@ describe("deployed website audit", () => {
     submit(raw);
     expect(mock).not.toHaveBeenCalled();
     expect(screen.getByRole("alert")).toHaveTextContent("Leave out credentials");
+    expect(form().url).toHaveAttribute("aria-invalid", "true");
+    setTarget();
+    expect(form().url).not.toHaveAttribute("aria-invalid");
   });
 
   it.each([

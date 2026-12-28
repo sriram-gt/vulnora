@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ApiError, api } from "../api";
+import "../styles/workspace-tools.css";
 
 /** Login / first-run setup screen (Phase 9 §5/§10).
  *
@@ -49,11 +50,11 @@ export default function LoginPage({
         setRateLimited(true);
         setError("Too many failed logins — the server is rate-limiting login attempts. Wait 60 seconds and try again.");
       } else if (e instanceof ApiError && e.status === 401) {
-        setError("That token was not accepted. Check the token the server printed once at startup and try again — if it was lost, restart the server to mint a fresh one.");
+        setError("That token was not accepted. Check the token from your server and try again.");
       } else if (e instanceof ApiError && e.status === 0) {
-        setError(`Could not reach the backend: ${e.message} Is the server running on 127.0.0.1:8000?`);
+        setError("Could not reach the backend. Check that the local server is running and try again.");
       } else {
-        setError(`Could not log in: ${String(e)}`);
+        setError("Could not log in. Check the local server and try again.");
       }
     } finally {
       setSubmitting(false);
@@ -61,59 +62,45 @@ export default function LoginPage({
   }
 
   return (
-    <div className="vn-page">
-      <div className="vn-card mx-auto max-w-xl vn-anim-in" aria-label="Log in to Vulnora">
-        <h1 className="vn-hero-title" style={{ fontSize: "1.75rem" }}>
-          {sessionExpired ? "Your session expired" : "Log in to Vulnora"}
-        </h1>
-        <p className="vn-lede mt-3">
-          {sessionExpired
-            ? "Your dashboard session ended (sessions last 12 hours, and end on logout, token rotation, or a server restart). Log in again — you will return to the page you were on."
-            : "This is the first run on this browser session. Enter the server token to start a dashboard session."}
-        </p>
-        <p className="mt-3 text-sm text-ink-muted">
-          The token is printed <strong className="text-ink-body">once</strong> when the server starts
-          (or set by the operator as <code className="vn-code">VULNORA_API_TOKEN</code>). It is exchanged
-          for a session and never stored in the browser. If the token was lost, restart the server —
-          it mints a fresh one and prints it once.
-        </p>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void submit();
-          }}
-          className="mt-6"
-        >
-          <label htmlFor="vn-server-token" className="text-sm font-semibold text-ink-muted">
-            Server token
-          </label>
-          <input
-            id="vn-server-token"
-            type="password"
-            autoComplete="current-password"
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            placeholder="vulnora_…"
-            disabled={submitting}
-            className="vn-field mt-2 w-full py-3 font-mono text-sm"
-            aria-label="Server token"
-            aria-describedby={error ? "vn-login-error" : undefined}
-          />
-          {error && (
-            <p id="vn-login-error" className="mt-3 text-sm text-danger" role="alert">
-              {error}
+    <div className="vn-page vn-login">
+      <section className="vn-login-layout vn-anim-in" aria-labelledby="vn-login-title">
+        <header>
+          <p className="vn-workspace-label">Workspace access</p>
+          <h1 id="vn-login-title" className="vn-page-title">
+            {sessionExpired ? "Your session expired" : "Log in to Vulnora"}
+          </h1>
+          <p className="vn-lede mt-3">
+            {sessionExpired
+              ? "Log in again to return to the page you were on."
+              : "Connect to the Vulnora server running on your machine."}
+          </p>
+        </header>
+        <div className="vn-login-form">
+          <form onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+            <label htmlFor="vn-server-token" className="vn-card-title">Server token</label>
+            <p id="vn-token-hint" className="text-sm text-ink-body mt-1">
+              Paste the token from the terminal where Vulnora started.
             </p>
-          )}
-          {rateLimited && (
-            <p className="mt-2 text-xs text-ink-muted">
-              The limit is 10 failed logins per 60 seconds; a correct token is also refused inside that window.
-            </p>
-          )}
-          <button type="submit" disabled={submitting} className="vn-btn vn-btn-primary mt-5 px-5 py-3">
-            {submitting ? "Logging in…" : "Log in"}
-          </button>
-        </form>
-      </div>
+            <input
+              id="vn-server-token" type="password" autoComplete="current-password"
+              autoCapitalize="none" spellCheck={false}
+              value={token} onChange={(e) => setToken(e.target.value)} disabled={submitting}
+              className="vn-field w-full mt-3 font-mono" placeholder="vulnora_…"
+              aria-describedby={error ? "vn-token-hint vn-login-error" : "vn-token-hint"}
+            />
+            {error && <p id="vn-login-error" className="mt-3 text-sm text-danger" role="alert">{error}</p>}
+            {rateLimited && <p className="mt-2 text-sm text-ink-muted">The server allows 10 failed attempts per 60 seconds. Even a correct token is refused during that window.</p>}
+            <button type="submit" disabled={submitting} className="vn-btn vn-btn-primary vn-login-submit">
+              {submitting ? "Logging in…" : "Log in"}
+            </button>
+          </form>
+          <p className="vn-login-footnote">Vulnora exchanges your token for a 12-hour session. The dashboard does not save your token.</p>
+          <details className="vn-workspace-help">
+            <summary>Where do I find my token?</summary>
+            <p>A newly generated token is printed once at startup. If your server uses <code>VULNORA_API_TOKEN</code>, use the value set by its operator. Restarting does not reveal an existing token.</p>
+          </details>
+        </div>
+      </section>
     </div>
   );
 }

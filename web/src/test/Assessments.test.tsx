@@ -69,6 +69,12 @@ describe("project identity, not project name (F5)", () => {
     const selects = screen.getAllByRole("combobox");
     const firstOptions = [...(selects[0] as HTMLSelectElement).options].map((o) => o.value);
     expect(firstOptions).toEqual(["aaaaaaaaaaab", "aaaaaaaaaaaa"]);
+    // The initial comparison reads forward, from the previous scan to the latest.
+    expect(selects[0]).toHaveValue(PROJ_A.id);
+    expect(selects[1]).toHaveValue(PROJ_A2.id);
+    expect(screen.getAllByRole("link", { name: "Compare →" })[0]).toHaveAttribute(
+      "href", `/compare?a=${PROJ_A.id}&b=${PROJ_A2.id}`,
+    );
   });
 
   it("Comparison picker refuses two same-name, different-project assessments", async () => {

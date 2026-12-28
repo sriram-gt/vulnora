@@ -7,185 +7,186 @@ import { RiskDistribution, SeverityDistribution } from "../components/Distributi
 import { ScannerCoverage } from "../components/ScannerCoverage";
 import { EmptyState, ErrorState, LoadingState } from "../components/States";
 
-const SEVERITIES = ["critical", "high", "medium", "low", "info"] as const;
-const RISK_BANDS = ["critical", "high", "medium", "low", "minimal"] as const;
+function WorkspaceIntro() {
+  return (
+    <header className="vn-overview-mast">
+      <svg className="vn-overview-art" viewBox="0 0 280 220" preserveAspectRatio="xMaxYMid slice" aria-hidden="true" focusable="false">
+        <path className="fold" d="M56-24h47l77 138-24 42z M187-17h47L91 237H44z" />
+        <path className="edge" d="m10-24 120 213 M34-24l109 193 M56-24l100 180 M104-24l76 138 M190-21 42 242 M212-18 66 242 M235-20 90 240 M258-18 111 242 M282-18 137 240" />
+        <path className="spine" d="M216-20h4L72 242h-4z" />
+      </svg>
+      <div className="vn-overview-content">
+        <p className="vn-overview-kicker">Vulnora workspace</p>
+        <h1>Security overview</h1>
+        <p className="vn-overview-copy">
+          Scan a repository on this machine, or check one public page you’re authorized to audit.
+        </p>
+        <div className="mt-5 flex flex-wrap gap-2">
+          <Link to="/scans" className="vn-btn vn-btn-primary">Start a scan</Link>
+          <Link to="/website-audits" className="vn-btn vn-btn-ghost">Audit a website</Link>
+        </div>
+      </div>
+    </header>
+  );
+}
 
-/** Overview (Phase 10 quality correction): an editorial page,
- * not a grid of identical cards. A compact heading opens the
- * page, a flat posture strip carries the headline numbers, and
- * the severity and risk distributions are kept SEPARATE — risk
- * is a ranking, never a severity. Every number comes from
- * api.assessments() / api.assessment() only; nothing here is
- * invented. */
+function LatestAssessment({ latest, summary }: { latest: Assessment; summary: AssessmentSummary }) {
+  const bySeverity = latest.summary?.by_severity ?? latest.by_severity ?? {};
+  const total = latest.summary?.total ?? latest.total ?? latest.findings.length;
+  const risk = useMemo(() => {
+    const counts: Record<string, number> = {};
+    let withRisk = 0;
+    for (const finding of latest.findings) {
+      if (finding.risk) {
+        counts[finding.risk.band] = (counts[finding.risk.band] ?? 0) + 1;
+        withRisk++;
+      }
+    }
+    return { counts, withRisk, total: latest.findings.length };
+  }, [latest]);
+  return (
+    <>
+      <section className="vn-latest" aria-label="Security posture">
+        <div className="vn-latest-head">
+          <div>
+            <h2 className="text-sm font-medium text-ink-body">Latest assessment</h2>
+            <p className="vn-latest-title">{summary.project_name}</p>
+            <p className="vn-latest-meta">
+              <code>{summary.target}</code>
+              <time dateTime={summary.created_at}>{new Date(summary.created_at).toLocaleString()}</time>
+            </p>
+          </div>
+          <Link to={`/assessments/${summary.id}`} className="vn-btn vn-btn-ghost">View latest assessment</Link>
+        </div>
+        {(latest.incomplete_scanners?.length ?? 0) > 0 && (
+          <div className="mt-5">
+            <PartialBanner incompleteScanners={latest.incomplete_scanners ?? []} context="latest assessment" osvUnavailable={osvUnavailable(latest.scanner_details, latest.scanner_status)} />
+          </div>
+        )}
+        <dl>
+          <div><dt>Total findings</dt><dd className="vn-stat-value mt-1">{total}</dd></div>
+          <div><dt>Critical</dt><dd className="vn-stat-value mt-1 text-sev-critical">{bySeverity.critical ?? 0}</dd></div>
+          <div><dt>High</dt><dd className="vn-stat-value mt-1 text-sev-high">{bySeverity.high ?? 0}</dd></div>
+        </dl>
+      </section>
+      <section className="vn-overview-section" aria-labelledby="ov-findings">
+        <h2 id="ov-findings" className="vn-section-title mb-4">Finding breakdown</h2>
+        <div className="grid gap-8 md:grid-cols-2">
+          <SeverityDistribution
+            title={`Severity distribution — ${total} findings`}
+            counts={bySeverity}
+            note={<p className="mt-3 text-xs leading-relaxed text-ink-muted">
+              A vulnerability's severity is not proof it is exploitable in this application. A dependency finding means the installed
+              version is affected; reachability in this application is unproven.
+            </p>}
+          />
+          {risk.total > 0 && risk.withRisk === 0 ? (
+            <div>
+              <h3 className="vn-card-title mb-3">Risk-band distribution (risk-model-v1)</h3>
+              <p className="text-sm text-ink-muted">This assessment predates risk scoring. Re-scan the project to get risk bands.</p>
+            </div>
+          ) : (
+            <RiskDistribution title="Risk-band distribution (risk-model-v1)" counts={risk.counts}
+              unassessed={risk.total - risk.withRisk}
+              note={<>
+                {risk.withRisk < risk.total && <p className="mt-3 text-xs leading-relaxed text-ink-muted">
+                  {risk.total - risk.withRisk} of {risk.total} findings carry no risk assessment (pre-Phase-7 records).
+                </p>}
+                <p className="mt-2 text-xs leading-relaxed text-ink-muted">
+                  Risk ranks findings by applicability, reachability, confidence and exposure. A critical-severity finding can have a lower risk band.
+                </p>
+              </>}
+            />
+          )}
+        </div>
+      </section>
+      <section className="vn-overview-section vn-section" aria-labelledby="ov-coverage">
+        <h2 id="ov-coverage" className="vn-section-title mb-4">Scanner coverage — latest assessment</h2>
+        <ScannerCoverage details={latest.scanner_details} status={latest.scanner_status} />
+      </section>
+    </>
+  );
+}
+
+function RecentAssessments({ items }: { items: AssessmentSummary[] }) {
+  return (
+    <section className="vn-overview-section" aria-labelledby="ov-history">
+      <div className="vn-overview-rail">
+        <h2 id="ov-history" className="vn-section-title">Recent assessments</h2>
+        <Link to="/assessments" className="vn-link text-sm">View all assessments</Link>
+      </div>
+      <ul className="vn-recent-list">
+        {items.slice(0, 5).map((a) => (
+          <li key={a.id}>
+            <Link to={`/assessments/${a.id}`} className="vn-recent-row">
+              <span>
+                <span className="font-semibold">{a.project_name}</span>
+                <time dateTime={a.created_at}>{new Date(a.created_at).toLocaleString()}</time>
+              </span>
+              <span className="vn-recent-numbers">
+                <span>{a.total} finding{a.total === 1 ? "" : "s"}</span>
+                <span className="text-sev-critical">{a.by_severity.critical ?? 0} critical</span>
+                <span className="text-sev-high">{a.by_severity.high ?? 0} high</span>
+                {(a.incomplete_scanners?.length ?? 0) > 0 && <span className="text-warn">Partial</span>}
+              </span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export default function Dashboard() {
   const [items, setItems] = useState<AssessmentSummary[] | null>(null);
   const [itemsError, setItemsError] = useState("");
   const [latest, setLatest] = useState<Assessment | null>(null);
   const [latestError, setLatestError] = useState("");
+  const [listAttempt, retryList] = useState(0);
+  const [detailAttempt, retryDetail] = useState(0);
+  const latestId = items?.[0]?.id;
 
-  const loadList = () => {
-    setItemsError("");
-    api.assessments().then(setItems).catch((e) => setItemsError(String(e)));
-  };
-  useEffect(() => { loadList(); }, []);
   useEffect(() => {
-    if (!items || items.length === 0) { setLatest(null); return; }
+    let active = true;
+    setItemsError("");
+    api.assessments().then((result) => { if (active) setItems(result); })
+      .catch((e) => { if (active) setItemsError(String(e)); });
+    return () => { active = false; };
+  }, [listAttempt]);
+  useEffect(() => {
+    let active = true;
+    setLatest(null);
     setLatestError("");
-    api.assessment(items[0].id).then(setLatest).catch((e) => setLatestError(String(e)));
-  }, [items]);
-
-  const bySeverity = latest?.summary?.by_severity ?? latest?.by_severity ?? {};
-  // GET /api/assessments/{id} carries the total only inside summary
-  // (the list endpoint has a top-level total); fall back to the
-  // findings array so the headline stat never renders blank.
-  const total = latest?.summary?.total ?? latest?.total ?? latest?.findings.length ?? 0;
-  const riskCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    let withRisk = 0;
-    for (const f of latest?.findings ?? []) {
-      if (f.risk) { counts[f.risk.band] = (counts[f.risk.band] ?? 0) + 1; withRisk += 1; }
+    if (latestId) {
+      api.assessment(latestId).then((result) => { if (active) setLatest(result); })
+        .catch((e) => { if (active) setLatestError(String(e)); });
     }
-    return { counts, withRisk, total: latest?.findings.length ?? 0 };
-  }, [latest]);
-
-  const latestId = items && items.length > 0 ? items[0].id : null;
+    return () => { active = false; };
+  }, [latestId, detailAttempt]);
 
   return (
     <div className="vn-page">
-      <header className="vn-hero vn-anim-in">
-        <h1 className="vn-hero-title max-w-3xl">Your application&rsquo;s security, understood.</h1>
-        <p className="vn-lede mt-3 max-w-2xl">
-          Local project scanning only. No source uploads, no DAST, no cloud AI. Findings come from
-          real scanner runs or labelled Vulnora checks — audited on this machine, under your control.
-        </p>
-        <div className="mt-5 flex flex-wrap gap-2">
-          <Link to="/scans" className="vn-btn vn-btn-primary">Start a scan</Link>
-          {latestId && (
-            <Link to={`/assessments/${latestId}`} className="vn-btn vn-btn-ghost">View latest assessment</Link>
-          )}
-        </div>
-      </header>
-
-      {/* Live security status (Phase 9 §10): the sandbox probe,
-       * OSV-DB state and integrity state read from the backend —
-       * replaces the stale "isolation is NOT implemented" warning. */}
-      <SecurityStatusBanner />
-
+      <WorkspaceIntro />
+      <div className="vn-overview-status"><SecurityStatusBanner /></div>
       {itemsError ? (
-        <div className="mt-6"><ErrorState message={itemsError} onRetry={loadList} /></div>
+        <ErrorState message={itemsError} onRetry={() => retryList((n) => n + 1)} />
       ) : !items ? (
-        <div className="mt-6"><LoadingState label="Loading assessments…" /></div>
+        <LoadingState label="Loading assessments…" />
       ) : items.length === 0 ? (
-        <div className="mt-6">
-          <EmptyState title="No assessments yet">
-            <p>Run a scan from the <Link to="/scans" className="vn-link">Scans page</Link>, or from the CLI: <code className="text-primary-bright">python -m vulnora_cli scan fixtures/vulnerable-nextjs-supabase</code></p>
-          </EmptyState>
-        </div>
+        <EmptyState title="No assessments yet">
+          <p>Run your first local scan to see findings, scanner coverage and assessment history here.
+            Website audits are separate and don’t create repository assessments.</p>
+        </EmptyState>
       ) : (
         <>
           {latestError ? (
-            <div className="mt-6"><ErrorState message={latestError} onRetry={() => api.assessment(items[0].id).then(setLatest).catch((e) => setLatestError(String(e)))} /></div>
-          ) : !latest ? (
-            <div className="mt-6"><LoadingState label="Loading latest assessment…" /></div>
+            <ErrorState message={latestError} onRetry={() => retryDetail((n) => n + 1)} />
+          ) : latest ? (
+            <LatestAssessment latest={latest} summary={items[0]} />
           ) : (
-            <>
-              {(latest.incomplete_scanners?.length ?? 0) > 0 && (
-                <div className="mt-6"><PartialBanner incompleteScanners={latest.incomplete_scanners ?? []} context="latest assessment" osvUnavailable={osvUnavailable(latest.scanner_details, latest.scanner_status)} /></div>
-              )}
-
-              {/* Posture: a flat strip with the headline numbers,
-               * separated from the hero and the distributions by
-               * hairlines — not a panel. */}
-              <section aria-label="Security posture" className="vn-anim-in mt-6 border-y border-line py-5">
-                <p className="text-sm text-ink-body">
-                  {items[0].project_name} · <span className="break-all">{items[0].target}</span> ·{" "}
-                  {new Date(items[0].created_at).toLocaleString()}
-                  {" · "}
-                  <Link to={`/assessments/${items[0].id}`} className="vn-link">View →</Link>
-                </p>
-                <dl className="mt-4 grid grid-cols-3 gap-4">
-                  <div>
-                    <dt className="text-sm text-ink-muted">Total findings</dt>
-                    <dd className="vn-stat-value mt-1">{total}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-sm text-ink-muted">Critical</dt>
-                    <dd className="vn-stat-value mt-1 text-sev-critical">{bySeverity.critical ?? 0}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-sm text-ink-muted">High</dt>
-                    <dd className="vn-stat-value mt-1 text-sev-high">{bySeverity.high ?? 0}</dd>
-                  </div>
-                </dl>
-              </section>
-
-              <div className="mt-6 grid gap-8 md:grid-cols-2">
-                <div>
-                  <SeverityDistribution
-                    title={`Severity distribution — ${total} findings`}
-                    counts={bySeverity}
-                    note={
-                      <p className="mt-3 text-xs leading-relaxed text-ink-muted">Severity is the vulnerability&rsquo;s severity (GHSA/CVSS where available), not proof it is exploitable in this application. Dependency findings: the installed version is in the affected range, but reachability in this application is unproven. A critical dependency finding is not a confirmed exploitable vulnerability.</p>
-                    }
-                  />
-                </div>
-                <div>
-                  {riskCounts.total > 0 && riskCounts.withRisk === 0 ? (
-                    <>
-                      <h3 className="vn-card-title mb-3">Risk-band distribution (risk-model-v1)</h3>
-                      <p className="text-sm text-ink-muted">Risk data is not available for this assessment — it was scanned before Phase 7 added the risk engine. Re-scan the project to get risk bands.</p>
-                    </>
-                  ) : (
-                    <RiskDistribution
-                      title="Risk-band distribution (risk-model-v1)"
-                      counts={riskCounts.counts}
-                      unassessed={riskCounts.total - riskCounts.withRisk}
-                      note={
-                        <>
-                          {riskCounts.withRisk < riskCounts.total && (
-                            <p className="mt-3 text-xs leading-relaxed text-ink-muted">{riskCounts.total - riskCounts.withRisk} of {riskCounts.total} findings carry no risk assessment (pre-Phase-7 records).</p>
-                          )}
-                          <p className="mt-2 text-xs leading-relaxed text-ink-muted">
-                            Risk is a ranking, not a severity: a critical-severity finding can sit in a lower band when
-                            it is not applicable in this configuration. See the finding detail for the applicability,
-                            reachability, confidence and exposure behind each score.
-                          </p>
-                        </>
-                      }
-                    />
-                  )}
-                </div>
-              </div>
-
-              <div className="vn-section mt-8">
-                <h3 className="vn-card-title mb-3">Scanner coverage — latest assessment</h3>
-                <ScannerCoverage details={latest.scanner_details} status={latest.scanner_status} />
-              </div>
-            </>
+            <LoadingState label="Loading latest assessment…" />
           )}
-
-          <h2 className="vn-section-title mt-10 mb-4">Recent assessments</h2>
-          <ul className="divide-y divide-line border-y border-line">
-            {items.slice(0, 5).map((a) => (
-              <li key={a.id} className="flex flex-wrap items-center gap-x-6 gap-y-1 py-3">
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium text-ink">{a.project_name}</span>
-                  <span className="block text-xs text-ink-muted">{new Date(a.created_at).toLocaleString()}</span>
-                </span>
-                <span className="text-sm text-ink-body tabular-nums">
-                  {a.total} finding{a.total === 1 ? "" : "s"}
-                  {" · "}
-                  <span className="text-sev-critical">{a.by_severity.critical ?? 0} critical</span>
-                  {" · "}
-                  <span className="text-sev-high">{a.by_severity.high ?? 0} high</span>
-                </span>
-                <Link to={`/assessments/${a.id}`} className="vn-link text-sm">View →</Link>
-              </li>
-            ))}
-          </ul>
-          {items.length > 5 && (
-            <p className="mt-3 text-sm text-ink-muted"><Link to="/assessments" className="vn-link">All {items.length} assessments →</Link></p>
-          )}
+          <RecentAssessments items={items} />
         </>
       )}
     </div>

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import Findings from "../pages/Findings";
 import type { Finding, PagedFindings } from "../api";
@@ -147,5 +147,44 @@ describe("Findings table (Phase 8 Milestone 4)", () => {
     });
     render(<MemoryRouter><Findings /></MemoryRouter>);
     expect(await screen.findByText("No findings match these filters.")).toBeInTheDocument();
+  });
+});
+
+describe("repository review toolbar", () => {
+  it("keeps applied criteria visible when collapsed and clears them without resetting sort", async () => {
+    const mock = stubFindings();
+    render(<MemoryRouter><Findings /></MemoryRouter>);
+    await screen.findByText(CANONICAL.title);
+    fireEvent.change(screen.getByLabelText("Sort findings"), { target: { value: "title:asc" } });
+    fireEvent.change(screen.getByLabelText("Filter by severity"), { target: { value: "high" } });
+    await waitFor(() => expect(screen.queryByText(CANONICAL.title)).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /Filters \(1\)/ }));
+    expect(screen.queryByLabelText("Filter by severity")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear search and filters" }));
+    await screen.findByText(CANONICAL.title);
+    const calls = mock.mock.calls.filter(([url]) => url.startsWith("/api/findings"));
+    const params = new URLSearchParams(calls[calls.length - 1][0].split("?")[1]);
+    expect(params.get("severity")).toBeNull();
+    expect(params.get("sort_by")).toBe("title");
+    expect(params.get("page")).toBe("1");
+  });
+
+  it("ignores a slow response for a previous selection", async () => {
+    let resolveSlow!: (value: { status: number; body: PagedFindings }) => void;
+    stubFetch((url) => {
+      if (url === "/api/assessments") return { status: 200, body: [] };
+      const severity = new URLSearchParams(url.split("?")[1]).get("severity");
+      if (severity === "critical") return new Promise((resolve) => { resolveSlow = resolve; });
+      return { status: 200, body: pageBody(severity ? [DEP] : [CANONICAL, DEP]) };
+    });
+    render(<MemoryRouter><Findings /></MemoryRouter>);
+    await screen.findByText(CANONICAL.title);
+    const select = screen.getByLabelText("Filter by severity");
+    fireEvent.change(select, { target: { value: "critical" } });
+    fireEvent.change(select, { target: { value: "high" } });
+    await waitFor(() => expect(screen.queryByText(CANONICAL.title)).not.toBeInTheDocument());
+    await act(async () => resolveSlow({ status: 200, body: pageBody([CANONICAL]) }));
+    expect(screen.getByText(DEP.title)).toBeInTheDocument();
+    expect(screen.queryByText(CANONICAL.title)).not.toBeInTheDocument();
   });
 });
