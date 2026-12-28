@@ -59,6 +59,8 @@ describe("Overview page", () => {
     render(<MemoryRouter><Dashboard /></MemoryRouter>);
     expect(await screen.findByText("Severity distribution — 3 findings")).toBeInTheDocument();
     expect(screen.getByText("Risk-band distribution (risk-model-v1)")).toBeInTheDocument();
+    expect(screen.getByText(/not proof it is exploitable in this application/)).toBeVisible();
+    expect(screen.getByText(/reachability in this application is unproven/)).toBeVisible();
     // Scanner coverage comes from scanner_details, with the real failure shown.
     expect(screen.getByText("Scanner coverage — latest assessment")).toBeInTheDocument();
     expect(screen.getByText("trivy binary not found")).toBeInTheDocument();

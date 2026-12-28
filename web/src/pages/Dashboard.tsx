@@ -76,7 +76,7 @@ function LatestAssessment({ latest, summary }: { latest: Assessment; summary: As
             title={`Severity distribution — ${total} findings`}
             counts={bySeverity}
             note={<p className="mt-3 text-xs leading-relaxed text-ink-muted">
-              Severity describes the vulnerability, not proof of exploitation. A dependency finding means the installed
+              A vulnerability's severity is not proof it is exploitable in this application. A dependency finding means the installed
               version is affected; reachability in this application is unproven.
             </p>}
           />
